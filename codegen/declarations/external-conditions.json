@@ -1,0 +1,278 @@
+{
+  "schema": "atproto-external-conditions@1",
+  "sources": [
+    {
+      "repository": "bluesky-social/atproto-website",
+      "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+      "path": "src/app/[locale]/specs/xrpc/en.mdx",
+      "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+    }
+  ],
+  "conditions": [
+    {
+      "id": "request-content-type",
+      "kind": "header",
+      "statement": "A request body should have a Content-Type header indicating its content type.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Summary of HTTP Headers",
+          "lines",
+          "151",
+          "151"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:request-content-type"
+    },
+    {
+      "id": "error-response-json",
+      "kind": "header",
+      "statement": "An unsuccessful response should use application/json and the standard XRPC error body.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Error Responses",
+          "lines",
+          "27",
+          "31"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:error-response-json"
+    },
+    {
+      "id": "http-401",
+      "kind": "transport",
+      "statement": "HTTP 401 indicates authentication is required and should include WWW-Authenticate; this generic status does not determine an operation authentication basis.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Summary of HTTP Status Codes",
+          "lines",
+          "165",
+          "165"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:http-401"
+    },
+    {
+      "id": "http-403",
+      "kind": "permission",
+      "statement": "HTTP 403 indicates the client lacks permission for the endpoint.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Summary of HTTP Status Codes",
+          "lines",
+          "167",
+          "167"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:http-403"
+    },
+    {
+      "id": "http-429",
+      "kind": "rate-limit",
+      "statement": "HTTP 429 indicates a resource limit; clients should back off and may receive Retry-After.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Summary of HTTP Status Codes",
+          "lines",
+          "173",
+          "173"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:http-429"
+    },
+    {
+      "id": "proxy-service-resolution",
+      "kind": "proxy",
+      "statement": "The proxy target requires a resolvable DID, a well-formed DID document and a matching service entry.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Service Proxying",
+          "lines",
+          "141",
+          "141"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:proxy-service-resolution"
+    },
+    {
+      "id": "proxy-endpoint-path",
+      "kind": "proxy",
+      "statement": "A proxied endpoint path requires /xrpc/ followed by a valid NSID and endpoint name.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Service Proxying",
+          "lines",
+          "142",
+          "142"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:proxy-endpoint-path"
+    },
+    {
+      "id": "proxy-active-authenticated-account",
+      "kind": "proxy",
+      "statement": "A proxy request requires an authenticated user with an active account on the PDS.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Service Proxying",
+          "lines",
+          "143",
+          "143"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:proxy-active-authenticated-account"
+    },
+    {
+      "id": "proxy-rate-limit",
+      "kind": "rate-limit",
+      "statement": "PDS rate limits apply to proxied requests.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Service Proxying",
+          "lines",
+          "144",
+          "144"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:proxy-rate-limit"
+    },
+    {
+      "id": "access-refresh-token-domain",
+      "kind": "authentication",
+      "statement": "Access and refresh JWTs require domain separation using at+jwt and refresh+jwt token types.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Authentication",
+          "lines",
+          "58",
+          "58"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:access-refresh-token-domain"
+    },
+    {
+      "id": "service-token-method",
+      "kind": "authentication",
+      "statement": "Authenticated XRPC service requests require an lxm token field naming the endpoint.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Inter-Service Authentication (JWT)",
+          "lines",
+          "101",
+          "101"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:service-token-method"
+    },
+    {
+      "id": "service-token-audience",
+      "kind": "authentication",
+      "statement": "A receiving service verifies the JWT audience against its DID and service type.",
+      "specification": {
+        "source": {
+          "repository": "bluesky-social/atproto-website",
+          "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+          "path": "src/app/[locale]/specs/xrpc/en.mdx",
+          "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+        },
+        "locator": [
+          "section",
+          "Inter-Service Authentication (JWT)",
+          "lines",
+          "111",
+          "111"
+        ]
+      },
+      "failure_type": "neco.atproto.xrpc#errorBody@/defs/errorBody",
+      "outcome_id": "external:service-token-audience"
+    }
+  ],
+  "bindings": []
+}

@@ -1,0 +1,152 @@
+import { bytesToHex, decodeDrisl, decodeDrislPrefix, decodeFailure, normalizeFailure, type DecodeContext, type DecodeFailure, type DrislValue, type NormalizedJson } from './drisl.js';
+import { semanticValues as S } from 'necoherence';
+import * as adapter from './adapter.js';
+import { normalizedJsonString } from './drisl.js';
+
+export interface RawStreamFrame {
+  readonly kind: 'frame';
+  readonly op: number | bigint;
+  readonly t: string | null;
+  readonly payload: Uint8Array;
+}
+export type StreamVariant = `#${string}`;
+export type StreamMessage =
+  | { readonly kind: 'message'; readonly variant: StreamVariant; readonly value: NormalizedJson }
+  | { readonly kind: 'error'; readonly error: string; readonly message: string | null }
+  | { readonly kind: 'ignored'; readonly op: number | bigint; readonly t: string | null };
+export type MessageFailure =
+  | { readonly kind: 'failure'; readonly tag: 'Structural'; readonly failure: DecodeFailure }
+  | { readonly kind: 'failure'; readonly tag: 'SchemaFailure'; readonly path: string; readonly condition: 'schema_violation'; readonly type_id: string; readonly source_evidence: readonly adapter.Origin[]; readonly failure: S.ValueFailure }
+  | { readonly kind: 'failure'; readonly tag: 'CodecFailure'; readonly path: ''; readonly condition: 'UnknownSubscription' | 'NonCodec' | 'UnknownType'; readonly failure: unknown };
+function structuralFailure(failure: DecodeFailure): MessageFailure {
+  return { kind: 'failure', tag: 'Structural', failure };
+}
+const operation = 'com.atproto.sync.subscribeRepos';
+const streamSource = 'src/app/[locale]/specs/event-stream/en.mdx';
+function safeInteger(value: bigint): number | bigint {
+  return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
+}
+export function decodeFrame(bytes: Uint8Array): RawStreamFrame | DecodeFailure {
+  const context: DecodeContext = { operation, phase: 'frame_header', profile: 'drisl' };
+  const header = decodeDrislPrefix(bytes, 0, bytes.length, context);
+  if (header.kind === 'failure') return header;
+  if (header.value.kind !== 'map') return decodeFailure(context, 'invalid_frame_header', null, streamSource, [52, 57]);
+  const op = header.value.value.get('op');
+  const t = header.value.value.get('t');
+  if (op?.kind !== 'integer' || (t !== undefined && t.kind !== 'string')) return decodeFailure(context, 'invalid_frame_header', null, streamSource, [52, 57]);
+  if (op.value === 1n && t === undefined) return decodeFailure(context, 'missing_type', null, streamSource, [57, 57]);
+  const payloadContext: DecodeContext = { operation, phase: 'frame_payload', profile: 'drisl' };
+  const payload = decodeDrislPrefix(bytes, header.end, bytes.length, payloadContext);
+  if (payload.kind === 'failure') return payload;
+  if (payload.end !== bytes.length) return decodeFailure(payloadContext, 'trailing_bytes', payload.end, streamSource, [50, 59]);
+  return { kind: 'frame', op: safeInteger(op.value), t: t?.kind === 'string' ? t.value : null, payload: bytes.subarray(header.end) };
+}
+function baseEncode(bytes: Uint8Array, alphabet: string, bits: number): string {
+  let accumulator = 0;
+  let available = 0;
+  let result = '';
+  for (const byte of bytes) {
+    accumulator = (accumulator << 8) | byte;
+    available += 8;
+    while (available >= bits) {
+      available -= bits;
+      result += alphabet[(accumulator >>> available) & ((1 << bits) - 1)];
+    }
+    accumulator &= (1 << available) - 1;
+  }
+  if (available !== 0) result += alphabet[(accumulator << (bits - available)) & ((1 << bits) - 1)];
+  return result;
+}
+export interface AtDataModelValue { readonly kind: 'model'; readonly value: NormalizedJson }
+export function toAtDataModel(value: DrislValue): AtDataModelValue | DecodeFailure {
+  const context = { operation, phase: 'message' } as const;
+  const fail = (condition: string, lines: readonly [number, number]) => decodeFailure(context, condition, null, 'src/app/[locale]/specs/data-model/en.mdx', lines);
+  const output: { value: NormalizedJson } = { value: null };
+  type Work = { value: DrislValue; assign: (value: NormalizedJson) => void };
+  const pending: Work[] = [{ value, assign: item => { output.value = item; } }];
+  while (pending.length !== 0) {
+    const item = pending.pop()!;
+    const node = item.value;
+    switch (node.kind) {
+      case 'null': item.assign(null); break;
+      case 'boolean': case 'string': item.assign(node.value); break;
+      case 'integer':
+        if (node.value < -(1n << 63n) || node.value >= 1n << 63n) return fail('integer_range', [35, 46]);
+        item.assign(safeInteger(node.value));
+        break;
+      case 'float': return fail('float_not_allowed', [60, 66]);
+      case 'bytes': item.assign({ $bytes: baseEncode(node.value, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', 6) }); break;
+      case 'link':
+        if (node.value.length !== 36 || node.value[0] !== 1 || (node.value[1] !== 0x71 && node.value[1] !== 0x55) || node.value[2] !== 0x12 || node.value[3] !== 0x20) return fail('cid_profile', [134, 145]);
+        item.assign({ $link: 'b' + baseEncode(node.value, 'abcdefghijklmnopqrstuvwxyz234567', 5) });
+        break;
+      case 'list': {
+        const array: NormalizedJson[] = new Array(node.value.length);
+        item.assign(array);
+        for (let index = node.value.length - 1; index >= 0; index--) pending.push({ value: node.value[index], assign: child => { array[index] = child; } });
+        break;
+      }
+      case 'map': {
+        const object: { [key: string]: NormalizedJson } = Object.create(null);
+        item.assign(object);
+        const entries = Array.from(node.value.entries());
+        for (let index = entries.length - 1; index >= 0; index--) {
+          const [key, child] = entries[index];
+          object[key] = null;
+          pending.push({ value: child, assign: result => { object[key] = result; } });
+        }
+        break;
+      }
+    }
+  }
+  return { kind: 'model', value: output.value };
+}
+export function decodeMessage(frame: RawStreamFrame): StreamMessage | MessageFailure {
+  const message = frame.op === 1 || frame.op === 1n;
+  if (!message && frame.op !== -1 && frame.op !== -1n) return { kind: 'ignored', op: frame.op, t: frame.t };
+  const subscription = adapter.subscription(operation);
+  const selected = subscription === undefined ? null : adapter.codec(subscription.message.type_id);
+  if (message) {
+    if (subscription === undefined || selected === null) return { kind: 'failure', tag: 'CodecFailure', path: '', condition: 'UnknownSubscription', failure: operation };
+    if (selected.tag !== 'Codec') return { kind: 'failure', tag: 'CodecFailure', path: '', condition: selected.tag, failure: selected };
+    if (frame.t === null || !selected.codec.descriptor.wire_tags.includes(operation + frame.t)) return { kind: 'ignored', op: frame.op, t: frame.t };
+  }
+  const context: DecodeContext = { operation, phase: 'message', profile: 'drisl' };
+  const payload = decodeDrisl(frame.payload, context);
+  if (payload.kind === 'failure') return structuralFailure(payload);
+  const converted = toAtDataModel(payload);
+  if (converted.kind === 'failure') return structuralFailure(converted);
+  if (payload.kind !== 'map') return structuralFailure(decodeFailure(context, 'invalid_payload', null, streamSource, [61, 68]));
+  if (frame.op === -1 || frame.op === -1n) {
+    const error = payload.value.get('error');
+    const message = payload.value.get('message');
+    if (error?.kind !== 'string' || (message !== undefined && message.kind !== 'string')) return structuralFailure(decodeFailure(context, 'invalid_error', null, streamSource, [61, 64]));
+    return { kind: 'error', error: error.value, message: message?.kind === 'string' ? message.value : null };
+  }
+  if (subscription === undefined || selected === null) return { kind: 'failure', tag: 'CodecFailure', path: '', condition: 'UnknownSubscription', failure: operation };
+  if (selected.tag !== 'Codec') return { kind: 'failure', tag: 'CodecFailure', path: '', condition: selected.tag, failure: selected };
+  try {
+    const tagged = { ...(converted.value as { readonly [key: string]: NormalizedJson }), $type: operation + frame.t };
+    selected.codec.decode(normalizedJsonString(tagged));
+  } catch (error) {
+    if (!(error instanceof S.SemanticValueError)) throw error;
+    const path = error.failure.path.map(part => '/' + String(part).replace(/~/g, '~0').replace(/\//g, '~1')).join('');
+    return { kind: 'failure', tag: 'SchemaFailure', path, condition: 'schema_violation', type_id: subscription.message.type_id, source_evidence: adapter.origins_for(subscription.message.type_id), failure: error.failure };
+  }
+  return { kind: 'message', variant: frame.t as StreamVariant, value: converted.value };
+}
+export function normalizeFrame(value: RawStreamFrame | DecodeFailure): NormalizedJson {
+  if (value.kind === 'failure') return normalizeFailure(value);
+  return { kind: 'frame', op: value.op, t: value.t, payload: bytesToHex(value.payload) };
+}
+export function normalizeMessage(value: StreamMessage | MessageFailure): NormalizedJson {
+  if (value.kind === 'failure') {
+    if (value.tag === 'Structural') return normalizeFailure(value.failure);
+    return { kind: 'failure', operation, phase: 'message', condition: value.condition, offset: null, path: value.path };
+  }
+  switch (value.kind) {
+    case 'message': return { kind: 'message', variant: value.variant, value: value.value };
+    case 'error': return { kind: 'error', error: value.error, message: value.message };
+    case 'ignored': return { kind: 'ignored', op: value.op, t: value.t };
+  }
+}

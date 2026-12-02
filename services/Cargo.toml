@@ -1,0 +1,26 @@
+[package]
+name = "neco-atproto-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "at protocol server layer umbrella crate"
+repository = "https://github.com/barineco/neco-atproto"
+readme = "README.md"
+documentation = "https://docs.rs/neco-atproto-server"
+keywords = ["atproto", "xrpc", "server", "pds"]
+categories = ["web-programming", "network-programming"]
+
+[features]
+default = ["core"]
+core = ["dep:neco-atproto-server-core"]
+bgs = ["dep:neco-atproto-relay", "core", "sync"]
+pds = ["dep:neco-atproto-pds", "core", "sync"]
+sync = ["dep:neco-atproto-sync"]
+full = ["core", "bgs", "pds", "sync"]
+
+[dependencies]
+neco-atproto-server-core = { path = "core", version = "0.1.0", optional = true }
+neco-atproto-relay = { path = "relay", version = "0.1.0", optional = true }
+neco-atproto-pds = { path = "pds", version = "0.1.0", optional = true }
+neco-atproto-sync = { path = "../protocol/sync", version = "0.1.0", optional = true }

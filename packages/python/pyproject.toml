@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neco-atproto"
+version = "0.1.0"
+description = "AT Protocol Lexicon types, codecs, DRISL/CAR, permission sets, and goal catalog for Python"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.14"
+dependencies = ["necoherence==0.3.0", "necoherence-http-adapter==0.3.0"]
+
+[project.urls]
+Homepage = "https://github.com/barineco/neco-atproto"
+Repository = "https://github.com/barineco/neco-atproto"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+neco_atproto = ["goals_catalog.json.gz"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

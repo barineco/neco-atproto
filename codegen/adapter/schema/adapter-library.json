@@ -1,0 +1,1084 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:atproto:adapter-library:1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "atproto-adapter-library@1"
+    },
+    "identity": {
+      "type": "string",
+      "minLength": 1
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Source"
+      }
+    },
+    "definitions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Definition"
+      }
+    },
+    "values": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "identity": {
+            "type": "string",
+            "minLength": 1
+          },
+          "type_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "identity",
+          "type_id",
+          "kind"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "identity": {
+            "type": "string",
+            "minLength": 1
+          },
+          "type_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "key_rule": {
+            "type": "string",
+            "minLength": 1
+          },
+          "wire_tag": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "identity",
+          "type_id",
+          "key_rule",
+          "wire_tag"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "tokens": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "identity": {
+            "type": "string",
+            "minLength": 1
+          },
+          "wire_symbol": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "identity",
+          "wire_symbol"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Operation"
+      }
+    },
+    "subscriptions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Subscription"
+      }
+    },
+    "permission_sets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "identity": {
+            "type": "string",
+            "minLength": 1
+          },
+          "marker_type": {
+            "type": "string",
+            "minLength": 1
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Permission"
+            }
+          }
+        },
+        "required": [
+          "identity",
+          "marker_type",
+          "permissions"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "unsupported_attributes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Unsupported"
+      }
+    },
+    "semantic_issues": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Issue"
+      }
+    },
+    "constraints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "type_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "pointer": {
+            "type": "string",
+            "minLength": 1
+          },
+          "condition": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source": {
+            "$ref": "#/$defs/Origin"
+          }
+        },
+        "required": [
+          "type_id",
+          "pointer",
+          "condition",
+          "owner",
+          "source"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "external": {
+      "$ref": "#/$defs/External"
+    }
+  },
+  "required": [
+    "schema",
+    "identity",
+    "revision",
+    "sources",
+    "definitions",
+    "values",
+    "records",
+    "tokens",
+    "operations",
+    "subscriptions",
+    "permission_sets",
+    "unsupported_attributes",
+    "semantic_issues",
+    "constraints",
+    "external"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "Source": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        }
+      },
+      "required": [
+        "repository",
+        "revision",
+        "path",
+        "content_digest"
+      ],
+      "additionalProperties": false
+    },
+    "Origin": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/Source"
+        },
+        "locator": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "source",
+        "locator"
+      ],
+      "additionalProperties": false
+    },
+    "ExternalOrigin": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/Source"
+        },
+        "locator": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "const": "section"
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "const": "lines"
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          ],
+          "minItems": 5,
+          "maxItems": 5
+        }
+      },
+      "required": [
+        "source",
+        "locator"
+      ],
+      "additionalProperties": false
+    },
+    "Auth": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "required",
+            "optional",
+            "none"
+          ]
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "origins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Origin"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "status",
+        "owner",
+        "evidence",
+        "origins"
+      ],
+      "additionalProperties": false
+    },
+    "Permission": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "understood",
+            "pending",
+            "ignored",
+            "declared-data"
+          ]
+        },
+        "reason": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "const": "known-resource"
+                }
+              },
+              "required": [
+                "reason"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "const": "outside-grammar"
+                }
+              },
+              "required": [
+                "reason"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "const": "unknown-fields"
+                },
+                "detail": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              "required": [
+                "reason",
+                "detail"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "reason": {
+                  "enum": [
+                    "unsupported-resource",
+                    "invalid"
+                  ]
+                },
+                "detail": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "reason",
+                "detail"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "declaration": {
+          "$ref": "#/$defs/ExactJson"
+        },
+        "unknown": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ExactJson"
+          }
+        },
+        "understood": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "resource": {
+                      "const": "repo"
+                    },
+                    "collections": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "actions": {
+                      "type": "array",
+                      "items": {
+                        "enum": [
+                          "create",
+                          "update",
+                          "delete"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "resource",
+                    "collections",
+                    "actions"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "resource": {
+                      "const": "rpc"
+                    },
+                    "methods": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "audience": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "enum": [
+                                "any",
+                                "inherit"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "kind"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "const": "service"
+                            },
+                            "value": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "value"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "resource",
+                    "methods",
+                    "audience"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "declaration",
+        "unknown",
+        "understood"
+      ],
+      "additionalProperties": false
+    },
+    "ExternalCondition": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "header",
+            "authentication",
+            "permission",
+            "rate-limit",
+            "proxy",
+            "transport"
+          ]
+        },
+        "statement": {
+          "type": "string",
+          "minLength": 1
+        },
+        "specification": {
+          "$ref": "#/$defs/ExternalOrigin"
+        },
+        "failure_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome_id": {
+          "type": "string",
+          "pattern": "^external:.+$"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "statement",
+        "specification",
+        "failure_type",
+        "outcome_id"
+      ],
+      "additionalProperties": false
+    },
+    "Binding": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "condition_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "root": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "operation",
+        "condition_id",
+        "root"
+      ],
+      "additionalProperties": false
+    },
+    "External": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "atproto-external-conditions@1"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Source"
+          }
+        },
+        "conditions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExternalCondition"
+          }
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Binding"
+          }
+        }
+      },
+      "required": [
+        "schema",
+        "sources",
+        "conditions",
+        "bindings"
+      ],
+      "additionalProperties": false
+    },
+    "Unsupported": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pointer": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/ExactJson"
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$ref": "#/$defs/Origin"
+        },
+        "status": {
+          "const": "pending"
+        }
+      },
+      "required": [
+        "target",
+        "key",
+        "pointer",
+        "value",
+        "owner",
+        "evidence",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "Issue": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string"
+        },
+        "condition": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Origin"
+          },
+          "minItems": 1
+        },
+        "status": {
+          "const": "pending"
+        }
+      },
+      "required": [
+        "target",
+        "path",
+        "condition",
+        "owner",
+        "evidence",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "Definition": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "boolean",
+            "integer",
+            "string",
+            "bytes",
+            "cid-link",
+            "blob",
+            "object",
+            "params",
+            "array",
+            "ref",
+            "union",
+            "record",
+            "unknown",
+            "token",
+            "query",
+            "procedure",
+            "subscription",
+            "permission-set",
+            "permission"
+          ]
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "$ref": "#/$defs/Origin"
+        },
+        "semantic_status": {
+          "enum": [
+            "accepted",
+            "pending"
+          ]
+        },
+        "unsupported_attributes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Unsupported"
+          }
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Issue"
+          }
+        }
+      },
+      "required": [
+        "identity",
+        "kind",
+        "group",
+        "source",
+        "semantic_status",
+        "unsupported_attributes",
+        "issues"
+      ],
+      "additionalProperties": false
+    },
+    "Body": {
+      "type": "object",
+      "properties": {
+        "type_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "encoding": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type_id",
+        "encoding"
+      ],
+      "additionalProperties": false
+    },
+    "Error": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outcome_id": {
+          "type": "string",
+          "pattern": "^error:.+$"
+        },
+        "type_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "$ref": "#/$defs/Origin"
+        }
+      },
+      "required": [
+        "name",
+        "outcome_id",
+        "type_id",
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "Operation": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "query",
+            "procedure"
+          ]
+        },
+        "effect_class": {
+          "const": "http-request-response"
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "POST"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/xrpc/"
+        },
+        "params": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input": {
+          "$ref": "#/$defs/Body"
+        },
+        "output": {
+          "$ref": "#/$defs/Body"
+        },
+        "declared_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Error"
+          }
+        },
+        "source": {
+          "$ref": "#/$defs/Origin"
+        },
+        "auth_basis": {
+          "$ref": "#/$defs/Auth"
+        },
+        "external_outcomes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "identity",
+        "kind",
+        "effect_class",
+        "method",
+        "path",
+        "params",
+        "input",
+        "output",
+        "declared_errors",
+        "source",
+        "auth_basis",
+        "external_outcomes"
+      ],
+      "additionalProperties": false
+    },
+    "Subscription": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "method": {
+          "const": "GET"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^/xrpc/"
+        },
+        "params": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "$ref": "#/$defs/Body"
+        },
+        "declared_errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Error"
+          }
+        },
+        "source": {
+          "$ref": "#/$defs/Origin"
+        },
+        "auth_basis": {
+          "$ref": "#/$defs/Auth"
+        }
+      },
+      "required": [
+        "identity",
+        "method",
+        "path",
+        "params",
+        "message",
+        "declared_errors",
+        "source",
+        "auth_basis"
+      ],
+      "additionalProperties": false
+    },
+    "ExactJson": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "null"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "boolean"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "integer"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^(0|-?[1-9][0-9]*)$"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "decimal"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?$"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "array"
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ExactJson"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "object"
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ExactMember"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ExactMember": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/ExactJson"
+        }
+      },
+      "required": [
+        "key",
+        "value"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

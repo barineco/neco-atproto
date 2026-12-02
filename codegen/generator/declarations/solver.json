@@ -1,0 +1,569 @@
+{
+  "identity": "neco.atproto.recipe",
+  "types": {
+    "session.input": "com.atproto.server.createSession@/defs/main/input/schema",
+    "session.output": "com.atproto.server.createSession@/defs/main/output/schema",
+    "create.input": "com.atproto.repo.createRecord@/defs/main/input/schema",
+    "create.output": "com.atproto.repo.createRecord@/defs/main/output/schema",
+    "get.params": "com.atproto.repo.getRecord@/defs/main/parameters",
+    "get.output": "com.atproto.repo.getRecord@/defs/main/output/schema",
+    "create.repo": "com.atproto.repo.createRecord@/defs/main/input/schema/properties/repo",
+    "create.collection": "com.atproto.repo.createRecord@/defs/main/input/schema/properties/collection",
+    "create.rkey": "com.atproto.repo.createRecord@/defs/main/input/schema/properties/rkey",
+    "create.record": "com.atproto.repo.createRecord@/defs/main/input/schema/properties/record",
+    "get.repo": "com.atproto.repo.getRecord@/defs/main/parameters/properties/repo",
+    "get.collection": "com.atproto.repo.getRecord@/defs/main/parameters/properties/collection",
+    "get.rkey": "com.atproto.repo.getRecord@/defs/main/parameters/properties/rkey",
+    "get.cid": "com.atproto.repo.getRecord@/defs/main/parameters/properties/cid",
+    "post.record": "app.bsky.feed.post@/defs/main/record",
+    "error.body": "neco.atproto.xrpc#errorBody@/defs/errorBody"
+  },
+  "supplies": {
+    "I1": {
+      "kind": "initial",
+      "input": "I1",
+      "path": []
+    },
+    "I2": {
+      "kind": "initial",
+      "input": "I2",
+      "path": []
+    },
+    "I3": {
+      "kind": "initial",
+      "input": "I3",
+      "path": []
+    },
+    "I4": {
+      "kind": "initial",
+      "input": "I4",
+      "path": []
+    },
+    "I3-prime": {
+      "kind": "initial",
+      "input": "I3-prime",
+      "path": []
+    },
+    "session.did": {
+      "kind": "produced",
+      "site": "session",
+      "outcome": "success",
+      "port": "output",
+      "path": [
+        "did"
+      ]
+    },
+    "session.handle": {
+      "kind": "produced",
+      "site": "session",
+      "outcome": "success",
+      "port": "output",
+      "path": [
+        "handle"
+      ]
+    },
+    "create.cid": {
+      "kind": "produced",
+      "site": "create",
+      "outcome": "success",
+      "port": "output",
+      "path": [
+        "cid"
+      ]
+    }
+  },
+  "initial_types": {
+    "I1": "session.input",
+    "I2": "create.collection",
+    "I3": "create.rkey",
+    "I4": "post.record",
+    "I3-prime": "create.rkey"
+  },
+  "operations": [
+    {
+      "site": "session",
+      "definition": "com.atproto.server.createSession",
+      "input": "session.input"
+    },
+    {
+      "site": "create",
+      "definition": "com.atproto.repo.createRecord",
+      "input": "create.input"
+    },
+    {
+      "site": "get",
+      "definition": "com.atproto.repo.getRecord",
+      "input": "get.params"
+    }
+  ],
+  "projections": [
+    {
+      "source": "session.output",
+      "path": [
+        "did"
+      ]
+    },
+    {
+      "source": "session.output",
+      "path": [
+        "handle"
+      ]
+    },
+    {
+      "source": "create.output",
+      "path": [
+        "cid"
+      ]
+    }
+  ],
+  "constructions": [
+    {
+      "identity": "create-input",
+      "type": "create.input",
+      "bindings": {
+        "repo": "create.repo",
+        "collection": "create.collection",
+        "rkey": "create.rkey",
+        "record": "create.record"
+      }
+    },
+    {
+      "identity": "get-params",
+      "type": "get.params",
+      "bindings": {
+        "repo": "get.repo",
+        "collection": "get.collection",
+        "rkey": "get.rkey",
+        "cid": "get.cid"
+      }
+    }
+  ],
+  "goal": {
+    "type": "get.output",
+    "source": {
+      "kind": "produced",
+      "site": "get",
+      "outcome": "success",
+      "port": "output",
+      "path": []
+    }
+  },
+  "problems": [
+    {
+      "identity": "S1",
+      "initials": [
+        "I1",
+        "I2",
+        "I3",
+        "I4"
+      ],
+      "bindings": {
+        "session.input": {
+          "source": "I1",
+          "presence": "Required"
+        },
+        "create.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "get.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "create.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "get.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "create.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "get.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "create.record": {
+          "source": "I4",
+          "presence": "Required"
+        },
+        "get.cid": {
+          "source": "create.cid",
+          "presence": "Required"
+        }
+      },
+      "selection_policy": "RequireUnique",
+      "max_expanded_states": null
+    },
+    {
+      "identity": "S2",
+      "initials": [
+        "I1",
+        "I2",
+        "I3",
+        "I4"
+      ],
+      "bindings": {
+        "session.input": {
+          "source": "I1",
+          "presence": "Required"
+        },
+        "create.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "get.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "create.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "get.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "create.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "get.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "create.record": {
+          "source": "I4",
+          "presence": "Required"
+        },
+        "get.cid": {
+          "source": "session.handle",
+          "presence": "Required"
+        }
+      },
+      "selection_policy": "RequireUnique",
+      "max_expanded_states": null
+    },
+    {
+      "identity": "S3",
+      "initials": [
+        "I2",
+        "I3",
+        "I4"
+      ],
+      "bindings": {
+        "create.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "get.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "create.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "get.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "create.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "get.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "create.record": {
+          "source": "I4",
+          "presence": "Required"
+        },
+        "get.cid": {
+          "source": "create.cid",
+          "presence": "Required"
+        }
+      },
+      "selection_policy": "RequireUnique",
+      "max_expanded_states": null
+    },
+    {
+      "identity": "S4",
+      "initials": [
+        "I1",
+        "I2",
+        "I3",
+        "I4",
+        "I3-prime"
+      ],
+      "bindings": {
+        "session.input": {
+          "source": "I1",
+          "presence": "Required"
+        },
+        "create.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "get.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "create.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "get.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "create.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "create.record": {
+          "source": "I4",
+          "presence": "Required"
+        },
+        "get.cid": {
+          "source": "create.cid",
+          "presence": "Required"
+        }
+      },
+      "selection_policy": "RequireUnique",
+      "max_expanded_states": null
+    },
+    {
+      "identity": "S5",
+      "initials": [
+        "I1",
+        "I2",
+        "I3",
+        "I4"
+      ],
+      "bindings": {
+        "session.input": {
+          "source": "I1",
+          "presence": "Required"
+        },
+        "create.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "get.repo": {
+          "source": "session.did",
+          "presence": "Required"
+        },
+        "create.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "get.collection": {
+          "source": "I2",
+          "presence": "Required"
+        },
+        "create.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "get.rkey": {
+          "source": "I3",
+          "presence": "Required"
+        },
+        "create.record": {
+          "source": "I4",
+          "presence": "Required"
+        },
+        "get.cid": {
+          "source": "create.cid",
+          "presence": "Required"
+        }
+      },
+      "selection_policy": "RequireUnique",
+      "max_expanded_states": 1
+    }
+  ],
+  "goal_catalog": {
+    "identity": "neco.atproto.goal-catalog",
+    "defaults": {
+      "source": "sdk-selection.json",
+      "exclude": [
+        "app.bsky.actor.putPreferences",
+        "com.atproto.repo.importRepo"
+      ]
+    },
+    "recipes": [
+      {
+        "goal": "profile.current",
+        "id": "profile.current.with-session",
+        "sites": [
+          {
+            "id": "profile",
+            "operation": "app.bsky.actor.getProfile",
+            "ports": {
+              "params": {
+                "construct": {
+                  "actor": {
+                    "initial": "selected-did",
+                    "type_from": [
+                      "com.atproto.server.createSession",
+                      "output",
+                      "did"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "return": {
+          "site": "profile",
+          "path": []
+        },
+        "effects": {
+          "profile": "none"
+        }
+      },
+      {
+        "goal": "profile.current",
+        "id": "profile.current.with-login",
+        "sites": [
+          {
+            "id": "login",
+            "operation": "com.atproto.server.createSession"
+          },
+          {
+            "id": "profile",
+            "operation": "app.bsky.actor.getProfile",
+            "ports": {
+              "params": {
+                "construct": {
+                  "actor": {
+                    "site": "login",
+                    "path": [
+                      "did"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "return": {
+          "site": "profile",
+          "path": []
+        },
+        "effects": {
+          "login": "install-session",
+          "profile": "none"
+        }
+      },
+      {
+        "goal": "session.current",
+        "id": "session.current.acquire",
+        "sites": [
+          {
+            "id": "acquire",
+            "operation": "com.atproto.server.createSession"
+          }
+        ],
+        "return": {
+          "site": "acquire",
+          "path": []
+        },
+        "effects": {
+          "acquire": "install-session"
+        }
+      },
+      {
+        "goal": "session.current",
+        "id": "session.current.refresh",
+        "sites": [
+          {
+            "id": "refresh",
+            "operation": "com.atproto.server.refreshSession"
+          }
+        ],
+        "return": {
+          "site": "refresh",
+          "path": []
+        },
+        "effects": {
+          "refresh": "refresh-session"
+        }
+      },
+      {
+        "goal": "video.status",
+        "id": "video.upload.status",
+        "sites": [
+          {
+            "id": "login",
+            "operation": "com.atproto.server.createSession"
+          },
+          {
+            "id": "service-auth",
+            "operation": "com.atproto.server.getServiceAuth"
+          },
+          {
+            "id": "upload",
+            "operation": "app.bsky.video.uploadVideo"
+          },
+          {
+            "id": "status",
+            "operation": "app.bsky.video.getJobStatus",
+            "ports": {
+              "params": {
+                "construct": {
+                  "jobId": {
+                    "site": "upload",
+                    "path": [
+                      "jobStatus",
+                      "jobId"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "return": {
+          "site": "status",
+          "path": [
+            "jobStatus"
+          ]
+        },
+        "explicit_order": [
+          [
+            "login",
+            "service-auth"
+          ],
+          [
+            "service-auth",
+            "upload"
+          ]
+        ],
+        "effects": {
+          "login": "install-session",
+          "service-auth": "acquire-service",
+          "upload": "none",
+          "status": "none"
+        },
+        "input_ownership": {
+          "service-auth.params": {
+            "Lexicon": "Caller",
+            "BlueskyVideoUpload": "ProviderDerived"
+          }
+        }
+      }
+    ],
+    "credential_effects": {
+      "com.atproto.server.createSession": "install-session",
+      "com.atproto.server.refreshSession": "refresh-session",
+      "com.atproto.server.deleteSession": "clear-session"
+    }
+  }
+}

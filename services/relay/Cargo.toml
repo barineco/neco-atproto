@@ -1,0 +1,35 @@
+[package]
+name = "neco-atproto-relay"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "big graph service relay for at protocol"
+repository = "https://github.com/barineco/neco-atproto"
+readme = "README.md"
+keywords = ["atproto", "bgs", "server", "firehose"]
+categories = ["network-programming", "web-programming"]
+
+[features]
+test-fixtures = ["neco-atproto-pds/test-fixtures"]
+
+[dependencies]
+neco-atproto = { path = "../../packages/rust", version = "0.1.0" }
+necoherence = { version = "0.3.2" }
+serde_json = "1"
+neco-atproto-core = { path = "../../protocol/core", version = "0.1.0" }
+neco-atproto-datum = { path = "../../protocol/datum", version = "0.1.0" }
+neco-atproto-repo = { path = "../../protocol/repo", version = "0.1.0" }
+neco-atproto-server-core = { path = "../core", version = "0.1.0", features = ["host-adapter"] }
+neco-atproto-sync = { path = "../../protocol/sync", version = "0.1.0", features = ["websocket"] }
+neco-atproto-xrpc = { path = "../../protocol/xrpc", version = "0.1.0" }
+futures-channel = "0.3"
+futures-util = "0.3"
+
+[dev-dependencies]
+neco-atproto-pds = { path = "../pds", version = "0.1.0" }
+neco-atproto-sync = { path = "../../protocol/sync", version = "0.1.0" }
+neco-cbor = { version = "0.2.0" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio-tungstenite = "0.28"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

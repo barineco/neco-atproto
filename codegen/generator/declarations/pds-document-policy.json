@@ -1,0 +1,40 @@
+{
+  "schema": "atproto-document-policy@1",
+  "entries": [
+    {
+      "library_identity": "neco-atproto-pds-contracts",
+      "source": {
+        "repository": "lexicon-community/lexicon",
+        "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+        "path": "community/lexicon/preference/ai.json",
+        "content_digest": "52c647eb365668be965c6865ae0199ab55b34a4fcaff770eed68685fb6a428dc"
+      },
+      "document": "community.lexicon.preference.ai",
+      "definition": "community.lexicon.preference.ai#globalScope",
+      "pointer": "/defs/globalScope/properties",
+      "condition": "MissingRequiredAttribute",
+      "treatment": "EmptyProductPending",
+      "owner": "lexicon-community/lexicon",
+      "evidence": [
+        {
+          "source": {
+            "repository": "bluesky-social/atproto-website",
+            "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+            "path": "src/app/[locale]/specs/lexicon/en.mdx",
+            "content_digest": "3c893eb2eb94c50c12ad491d9b75f3965af49d8328be5140bea628126969be55"
+          },
+          "locator": ["section", "object", "lines", "195", "203"]
+        },
+        {
+          "source": {
+            "repository": "lexicon-community/lexicon",
+            "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+            "path": "community/lexicon/preference/ai.json",
+            "content_digest": "52c647eb365668be965c6865ae0199ab55b34a4fcaff770eed68685fb6a428dc"
+          },
+          "locator": ["pointer", "/defs/globalScope"]
+        }
+      ]
+    }
+  ]
+}

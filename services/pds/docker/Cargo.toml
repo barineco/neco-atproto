@@ -1,0 +1,32 @@
+[package]
+name = "neco-atproto-docker-pds"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "docker entrypoint for the atproto personal data server"
+repository = "https://github.com/barineco/neco-atproto"
+readme = "README.md"
+keywords = ["atproto", "pds", "docker", "server"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+
+[features]
+test-fixtures = ["neco-atproto-pds/test-fixtures"]
+
+[[bin]]
+name = "pds"
+path = "src/main.rs"
+
+[dependencies]
+neco-atproto-pds = { path = ".." }
+neco-atproto-core = { path = "../../../protocol/core" }
+neco-atproto-identity = { path = "../../../protocol/identity" }
+neco-atproto-xrpc = { path = "../../../protocol/xrpc" }
+ureq = { version = "3", features = ["platform-verifier"] }
+necoherence = { version = "0.3.2" }
+
+[dev-dependencies]
+neco-sha2 = { version = "0.2" }
+serde_json = "1"
+tempfile = "3"

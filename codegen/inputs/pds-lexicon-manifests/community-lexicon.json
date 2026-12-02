@@ -1,0 +1,24 @@
+{
+  "namespace": "community.lexicon",
+  "source": {
+    "type": "github",
+    "repo": "lexicon-community/lexicon",
+    "path": "community/lexicon",
+    "ref": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+    "branch": "main"
+  },
+  "files": [
+    "community/lexicon/bookmarks/bookmark.json",
+    "community/lexicon/bookmarks/getActorBookmarks.json",
+    "community/lexicon/calendar/event.json",
+    "community/lexicon/calendar/rsvp.json",
+    "community/lexicon/interaction/like.json",
+    "community/lexicon/location/address.json",
+    "community/lexicon/location/fsq.json",
+    "community/lexicon/location/geo.json",
+    "community/lexicon/location/hthree.json",
+    "community/lexicon/payments/webMonetization.json",
+    "community/lexicon/preference/ai.json"
+  ],
+  "notes": "Community working group for shared atproto lexicons (bookmarks / calendar / location etc). 11 files across 6 sub-namespaces. Path within repo is community/lexicon/ (not lexicons/); this prefix differs from the bluesky-social/atproto convention."
+}

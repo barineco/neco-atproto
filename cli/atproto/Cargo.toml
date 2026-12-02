@@ -1,0 +1,17 @@
+[package]
+name = "neco-atproto-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+neco-atproto = { path = "../../packages/rust" }
+neco-atproto-cli-interaction = { path = "../interaction" }
+neco-atproto-core = { path = "../../protocol/core" }
+neco-atproto-identity = { path = "../../protocol/identity" }
+neco-atproto-xrpc = { path = "../../protocol/xrpc" }
+necoherence = "0.3.2"
+url = "2"
+serde_json = "1"
+
+tempfile = "3"

@@ -1,0 +1,24 @@
+[package]
+name = "neco-atproto-datum"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+description = "secondary index engine for at protocol records"
+repository = "https://github.com/barineco/neco-atproto"
+readme = "README.md"
+keywords = ["atproto", "index", "mst", "pds"]
+categories = ["database", "data-structures"]
+
+[dependencies]
+neco-atproto-core = { path = "../core", version = "0.1.0" }
+neco-atproto-repo = { path = "../repo", version = "0.1.0" }
+neco-cid = { version = "0.3.0" }
+neco-car = { version = "0.2.0" }
+neco-ecc = { version = "0.1" }
+neco-gf256 = { version = "0.1" }
+
+[dev-dependencies]
+tempfile = "3"
+neco-cid = { version = "0.3.0" }
+neco-secp = { version = "0.2" }

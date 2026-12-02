@@ -1,0 +1,38 @@
+[workspace]
+members = [
+    "protocol/core",
+    "protocol/xrpc",
+    "protocol/identity",
+    "protocol/repo",
+    "protocol/datum",
+    "protocol/sync",
+    "packages/rust",
+    "services",
+    "services/core",
+    "services/pds",
+    "services/pds/docker",
+    "services/relay",
+    "cli/interaction",
+    "cli/atproto",
+    "cli/pds",
+    "codegen/adapter",
+    "codegen/generator",
+]
+default-members = [
+    "protocol/core",
+    "protocol/xrpc",
+    "protocol/identity",
+    "protocol/repo",
+    "protocol/datum",
+    "protocol/sync",
+    "packages/rust",
+    "services",
+    "services/core",
+    "services/pds",
+    "services/pds/docker",
+    "services/relay",
+    "cli/interaction",
+    "cli/atproto",
+    "cli/pds",
+]
+resolver = "2"

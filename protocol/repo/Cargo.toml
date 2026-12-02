@@ -1,0 +1,25 @@
+[package]
+name = "neco-atproto-repo"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+description = "repository primitives for at protocol"
+repository = "https://github.com/barineco/neco-atproto"
+readme = "README.md"
+documentation = "https://docs.rs/neco-atproto-repo"
+keywords = ["atproto", "repo", "record", "cid"]
+categories = ["encoding", "data-structures"]
+
+[dependencies]
+neco-atproto-core = { path = "../core", version = "0.1.0" }
+neco-cbor = { version = "0.2.0" }
+neco-car = { version = "0.2.0" }
+neco-cid = { version = "0.3.0" }
+neco-secp = { version = "0.2", default-features = false }
+neco-p256 = { version = "0.2" }
+neco-sha2 = { version = "0.2" }
+
+[dev-dependencies]
+neco-json = "0.2"
+neco-secp = { version = "0.2", default-features = false, features = ["getrandom"] }

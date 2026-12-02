@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 0 ]; then
+    printf '%s\n' 'Usage: install-neco-atproto-cli' >&2
+    exit 2
+fi
+: "${HOME:?HOME must be set}"
+script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)
+repository_root=$(CDPATH= cd "$script_dir/../../.." && pwd)
+source_revision=$(git -C "$repository_root" rev-parse HEAD)
+(cd "$repository_root" && NECO_ATPROTO_SOURCE_REVISION="$source_revision" cargo build --locked --release --package neco-atproto-cli --jobs 4)
+metadata=$(cd "$repository_root" && cargo metadata --locked --format-version 1 --no-deps)
+target_directory=$(printf '%s\n' "$metadata" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+if [ -z "$target_directory" ]; then
+    printf '%s\n' 'could not resolve Cargo target directory' >&2
+    exit 1
+fi
+destination="$HOME/.local/bin"
+mkdir -p "$destination"
+temporary=$(mktemp "$destination/.neco-atproto-cli.XXXXXX")
+trap 'rm -f "$temporary"' EXIT HUP INT TERM
+install -m 755 "$target_directory/release/neco-atproto-cli" "$temporary"
+if [ "$(uname -s)" = Darwin ]; then
+    codesign --force --sign - "$temporary"
+fi
+mv -f "$temporary" "$destination/neco-atproto-cli"
+trap - EXIT HUP INT TERM
+printf '%s\n' "$destination/neco-atproto-cli"

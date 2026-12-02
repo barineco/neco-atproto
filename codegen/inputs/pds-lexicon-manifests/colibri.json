@@ -1,0 +1,23 @@
+{
+  "namespace": "social.colibri",
+  "source": {
+    "type": "ts-inline",
+    "repo": "colibri-social/colibri.social",
+    "source-file": "src/utils/atproto/lexicons.ts",
+    "ref": "69822a44f2a39eaff1b033025818fcc3113bdf55",
+    "branch": "main"
+  },
+  "lexicon-docs": [
+    "social.colibri.actor.data",
+    "social.colibri.community",
+    "social.colibri.category",
+    "social.colibri.channel",
+    "social.colibri.channel.read",
+    "social.colibri.message",
+    "social.colibri.reaction",
+    "social.colibri.richtext.facet",
+    "social.colibri.membership",
+    "social.colibri.approval"
+  ],
+  "notes": "Colibri = next-gen social chat app on atproto (Discord-style communities/channels/messages). Lexicons are not distributed as JSON files; they live as LexiconDoc objects inline in src/utils/atproto/lexicons.ts. Vendoring extracts the TS object literals to JSON under vendored-lexicon/json/social/colibri/<name>.json. Org github.com/colibri-social has two repos: colibri.social (frontend and lexicon source of truth) and appview (Rust backfill/jetstream). 10 LexiconDoc entries total."
+}

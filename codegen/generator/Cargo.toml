@@ -1,0 +1,18 @@
+[package]
+name = "neco-atproto-generator"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+necoherence = "0.3.2"
+necoherence-generator = "0.3.2"
+necoherence-composition-solver = "0.3.2"
+neco-quotient-certificate = "0.2.0"
+neco-atproto-adapter = { path = "../adapter" }
+num-bigint = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha1 = "0.10"
+sha2 = "0.10"

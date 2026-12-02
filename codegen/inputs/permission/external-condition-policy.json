@@ -1,0 +1,24 @@
+{
+  "schema": "atproto-031-external-condition-policy@1",
+  "source": {
+    "repository": "bluesky-social/atproto-website",
+    "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+    "path": "src/app/[locale]/specs/xrpc/en.mdx",
+    "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+  },
+  "conditions": [
+    {"id":"request-content-type","kind":"header","lines":[151,151],"section":"Summary of HTTP Headers","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:request-content-type"},
+    {"id":"error-response-json","kind":"header","lines":[27,31],"section":"Error Responses","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:error-response-json"},
+    {"id":"http-401","kind":"transport","lines":[165,165],"section":"Summary of HTTP Status Codes","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:http-401"},
+    {"id":"http-403","kind":"permission","lines":[167,167],"section":"Summary of HTTP Status Codes","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:http-403"},
+    {"id":"http-429","kind":"rate-limit","lines":[173,173],"section":"Summary of HTTP Status Codes","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:http-429"},
+    {"id":"proxy-service-resolution","kind":"proxy","lines":[141,141],"section":"Service Proxying","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:proxy-service-resolution"},
+    {"id":"proxy-endpoint-path","kind":"proxy","lines":[142,142],"section":"Service Proxying","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:proxy-endpoint-path"},
+    {"id":"proxy-active-authenticated-account","kind":"proxy","lines":[143,143],"section":"Service Proxying","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:proxy-active-authenticated-account"},
+    {"id":"proxy-rate-limit","kind":"rate-limit","lines":[144,144],"section":"Service Proxying","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:proxy-rate-limit"},
+    {"id":"access-refresh-token-domain","kind":"authentication","lines":[58,58],"section":"Authentication","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:access-refresh-token-domain"},
+    {"id":"service-token-method","kind":"authentication","lines":[101,101],"section":"Inter-Service Authentication (JWT)","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:service-token-method"},
+    {"id":"service-token-audience","kind":"authentication","lines":[111,111],"section":"Inter-Service Authentication (JWT)","failure_type":"neco.atproto.xrpc#errorBody@/defs/errorBody","outcome_id":"external:service-token-audience"}
+  ],
+  "bindings": []
+}

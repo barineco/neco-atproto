@@ -1,0 +1,1162 @@
+{
+  "adapter_sha256": "6fe913e7c85a123e83fb63390eb3ee5033105c0b613b522b7db86084cf4c9a02",
+  "closure_documents": 82,
+  "definitions": 239,
+  "identity": "neco-atproto-pds-contracts",
+  "input_documents": 83,
+  "manifests": [
+    {
+      "path": "codegen/inputs/pds-lexicon-manifests/atproto.json",
+      "sha256": "fbc7e91a733d12bec004fee7fd4124c3abd2059967c015d434ec0ffa363c21d1",
+      "source": {
+        "branch": "main",
+        "path": "lexicons/com/atproto",
+        "ref": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+        "repo": "bluesky-social/atproto",
+        "type": "github"
+      }
+    },
+    {
+      "path": "codegen/inputs/pds-lexicon-manifests/bsky.json",
+      "sha256": "6ceea0e5e6c15e68bfc0f3f0872dcb1d1e7b6541231214dad145f92864bf760e",
+      "source": {
+        "branch": "main",
+        "path": "lexicons/app/bsky",
+        "ref": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+        "repo": "bluesky-social/atproto",
+        "type": "github"
+      }
+    },
+    {
+      "path": "codegen/inputs/pds-lexicon-manifests/chat-bsky.json",
+      "sha256": "23ccaadb8cbbc8a1467aff815b494cd1e28c3104a2ce941e2582ef3bf98e0daa",
+      "source": {
+        "branch": "main",
+        "path": "lexicons/chat/bsky",
+        "ref": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+        "repo": "bluesky-social/atproto",
+        "type": "github"
+      }
+    },
+    {
+      "path": "codegen/inputs/pds-lexicon-manifests/ozone.json",
+      "sha256": "c21c3b3a893540b11a854d9519f74bfc50b10928fc748d47b0c651e3c26146fc",
+      "source": {
+        "branch": "main",
+        "path": "lexicons/tools/ozone",
+        "ref": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+        "repo": "bluesky-social/atproto",
+        "type": "github"
+      }
+    },
+    {
+      "path": "codegen/inputs/pds-lexicon-manifests/community-lexicon.json",
+      "sha256": "f3a8591cb63e891858bb4afd8eff20e9d596748faa803627fa8710b4f485662f",
+      "source": {
+        "branch": "main",
+        "path": "community/lexicon",
+        "ref": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+        "repo": "lexicon-community/lexicon",
+        "type": "github"
+      }
+    },
+    {
+      "path": "codegen/inputs/pds-lexicon-manifests/colibri.json",
+      "sha256": "b44fcecf07b37f3fe601dfab13a9431865237a681dcdeb13ce9e0310935eb523",
+      "source": {
+        "branch": "main",
+        "ref": "69822a44f2a39eaff1b033025818fcc3113bdf55",
+        "repo": "colibri-social/colibri.social",
+        "source-file": "src/utils/atproto/lexicons.ts",
+        "type": "ts-inline"
+      }
+    }
+  ],
+  "operation_eligibility": [
+    {
+      "definition": "app.bsky.actor.getPreferences",
+      "eligible": true
+    },
+    {
+      "definition": "app.bsky.actor.getProfile",
+      "eligible": true
+    },
+    {
+      "definition": "app.bsky.actor.putPreferences",
+      "eligible": true
+    },
+    {
+      "definition": "app.bsky.feed.getAuthorFeed",
+      "eligible": true
+    },
+    {
+      "definition": "app.bsky.feed.getPostThread",
+      "eligible": true
+    },
+    {
+      "definition": "app.bsky.feed.getTimeline",
+      "eligible": true
+    },
+    {
+      "definition": "app.bsky.notification.listNotifications",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.identity.getRecommendedDidCredentials",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.identity.requestPlcOperationSignature",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.identity.resolveHandle",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.identity.signPlcOperation",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.identity.submitPlcOperation",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.applyWrites",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.createRecord",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.deleteRecord",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.describeRepo",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.getRecord",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.importRepo",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.listMissingBlobs",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.listRecords",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.putRecord",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.repo.uploadBlob",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.activateAccount",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.checkAccountStatus",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.createAccount",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.createSession",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.deactivateAccount",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.deleteAccount",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.deleteSession",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.describeServer",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.getSession",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.refreshSession",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.requestAccountDelete",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.server.reserveSigningKey",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.sync.getBlob",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.sync.getRecord",
+      "eligible": true
+    },
+    {
+      "definition": "com.atproto.sync.getRepo",
+      "eligible": true
+    }
+  ],
+  "operation_roots": [
+    "app.bsky.actor.getPreferences",
+    "app.bsky.actor.getProfile",
+    "app.bsky.actor.putPreferences",
+    "app.bsky.feed.getAuthorFeed",
+    "app.bsky.feed.getPostThread",
+    "app.bsky.feed.getTimeline",
+    "app.bsky.notification.listNotifications",
+    "com.atproto.identity.getRecommendedDidCredentials",
+    "com.atproto.identity.requestPlcOperationSignature",
+    "com.atproto.identity.resolveHandle",
+    "com.atproto.identity.signPlcOperation",
+    "com.atproto.identity.submitPlcOperation",
+    "com.atproto.repo.applyWrites",
+    "com.atproto.repo.createRecord",
+    "com.atproto.repo.deleteRecord",
+    "com.atproto.repo.describeRepo",
+    "com.atproto.repo.getRecord",
+    "com.atproto.repo.importRepo",
+    "com.atproto.repo.listMissingBlobs",
+    "com.atproto.repo.listRecords",
+    "com.atproto.repo.putRecord",
+    "com.atproto.repo.uploadBlob",
+    "com.atproto.server.activateAccount",
+    "com.atproto.server.checkAccountStatus",
+    "com.atproto.server.createAccount",
+    "com.atproto.server.createSession",
+    "com.atproto.server.deactivateAccount",
+    "com.atproto.server.deleteAccount",
+    "com.atproto.server.deleteSession",
+    "com.atproto.server.describeServer",
+    "com.atproto.server.getSession",
+    "com.atproto.server.refreshSession",
+    "com.atproto.server.requestAccountDelete",
+    "com.atproto.server.reserveSigningKey",
+    "com.atproto.sync.getBlob",
+    "com.atproto.sync.getRecord",
+    "com.atproto.sync.getRepo"
+  ],
+  "pending": [
+    {
+      "condition": "MissingRequiredAttribute",
+      "definition": "community.lexicon.preference.ai#globalScope",
+      "evidence": [
+        {
+          "locator": [
+            "section",
+            "object",
+            "lines",
+            "195",
+            "203"
+          ],
+          "source": {
+            "content_digest": "3c893eb2eb94c50c12ad491d9b75f3965af49d8328be5140bea628126969be55",
+            "path": "src/app/[locale]/specs/lexicon/en.mdx",
+            "repository": "bluesky-social/atproto-website",
+            "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15"
+          }
+        },
+        {
+          "locator": [
+            "pointer",
+            "/defs/globalScope"
+          ],
+          "source": {
+            "content_digest": "52c647eb365668be965c6865ae0199ab55b34a4fcaff770eed68685fb6a428dc",
+            "path": "community/lexicon/preference/ai.json",
+            "repository": "lexicon-community/lexicon",
+            "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa"
+          }
+        }
+      ],
+      "owner": "lexicon-community/lexicon",
+      "path": "/defs/globalScope/properties",
+      "status": "Pending"
+    }
+  ],
+  "pending_definitions": [
+    {
+      "definition": "community.lexicon.preference.ai",
+      "pointer": "/defs/main",
+      "source": {
+        "content_digest": "52c647eb365668be965c6865ae0199ab55b34a4fcaff770eed68685fb6a428dc",
+        "path": "community/lexicon/preference/ai.json",
+        "repository": "lexicon-community/lexicon",
+        "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa"
+      }
+    },
+    {
+      "definition": "community.lexicon.preference.ai#globalScope",
+      "pointer": "/defs/globalScope",
+      "source": {
+        "content_digest": "52c647eb365668be965c6865ae0199ab55b34a4fcaff770eed68685fb6a428dc",
+        "path": "community/lexicon/preference/ai.json",
+        "repository": "lexicon-community/lexicon",
+        "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa"
+      }
+    }
+  ],
+  "preset": {
+    "content_digest": "fd9932c6520dec75975131d25ad0d5624c4f8979e035ee15eee9381008c95af2",
+    "identity": "atproto-data-model",
+    "revision": "1"
+  },
+  "record_roots": [
+    {
+      "active": true,
+      "definition": "app.bsky.actor.profile",
+      "type_id": "app.bsky.actor.profile@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.actor.status",
+      "type_id": "app.bsky.actor.status@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.feed.generator",
+      "type_id": "app.bsky.feed.generator@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.feed.like",
+      "type_id": "app.bsky.feed.like@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.feed.post",
+      "type_id": "app.bsky.feed.post@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.feed.postgate",
+      "type_id": "app.bsky.feed.postgate@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.feed.repost",
+      "type_id": "app.bsky.feed.repost@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.feed.threadgate",
+      "type_id": "app.bsky.feed.threadgate@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.graph.block",
+      "type_id": "app.bsky.graph.block@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.graph.follow",
+      "type_id": "app.bsky.graph.follow@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.graph.list",
+      "type_id": "app.bsky.graph.list@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.graph.listblock",
+      "type_id": "app.bsky.graph.listblock@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.graph.listitem",
+      "type_id": "app.bsky.graph.listitem@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.graph.starterpack",
+      "type_id": "app.bsky.graph.starterpack@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.graph.verification",
+      "type_id": "app.bsky.graph.verification@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.labeler.service",
+      "type_id": "app.bsky.labeler.service@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "app.bsky.notification.declaration",
+      "type_id": "app.bsky.notification.declaration@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "chat.bsky.actor.declaration",
+      "type_id": "chat.bsky.actor.declaration@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "com.atproto.lexicon.schema",
+      "type_id": "com.atproto.lexicon.schema@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "community.lexicon.bookmarks.bookmark",
+      "type_id": "community.lexicon.bookmarks.bookmark@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "community.lexicon.calendar.event",
+      "type_id": "community.lexicon.calendar.event@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "community.lexicon.calendar.rsvp",
+      "type_id": "community.lexicon.calendar.rsvp@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "community.lexicon.interaction.like",
+      "type_id": "community.lexicon.interaction.like@/defs/main"
+    },
+    {
+      "active": true,
+      "definition": "community.lexicon.payments.webMonetization",
+      "type_id": "community.lexicon.payments.webMonetization@/defs/main"
+    },
+    {
+      "active": false,
+      "definition": "community.lexicon.preference.ai",
+      "type_id": "community.lexicon.preference.ai@/defs/main"
+    }
+  ],
+  "revision": "0.1.0",
+  "route_source": {
+    "content_digest": "24a3da76d627a68f97cad60cef1d9f03adb9074e745386cef508756853cf016b",
+    "path": "services/pds/src/routes.rs",
+    "repository": "barineco/neco-atproto",
+    "revision": "0.1.0"
+  },
+  "routes": [
+    {
+      "auth": "Access",
+      "method": "GET",
+      "nsid": "app.bsky.actor.getPreferences"
+    },
+    {
+      "auth": "Access",
+      "method": "GET",
+      "nsid": "app.bsky.actor.getProfile"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "app.bsky.actor.putPreferences"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "app.bsky.feed.getAuthorFeed"
+    },
+    {
+      "auth": "Access",
+      "method": "GET",
+      "nsid": "app.bsky.feed.getTimeline"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "app.bsky.feed.getPostThread"
+    },
+    {
+      "auth": "Access",
+      "method": "GET",
+      "nsid": "app.bsky.notification.listNotifications"
+    },
+    {
+      "auth": "Access",
+      "method": "GET",
+      "nsid": "com.atproto.identity.getRecommendedDidCredentials"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.identity.requestPlcOperationSignature"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "com.atproto.identity.resolveHandle"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.identity.signPlcOperation"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.identity.submitPlcOperation"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.repo.createRecord"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.repo.deleteRecord"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "com.atproto.repo.describeRepo"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "com.atproto.repo.getRecord"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "com.atproto.repo.listRecords"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.repo.putRecord"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.repo.applyWrites"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.repo.uploadBlob"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.repo.importRepo"
+    },
+    {
+      "auth": "Access",
+      "method": "GET",
+      "nsid": "com.atproto.repo.listMissingBlobs"
+    },
+    {
+      "auth": "None",
+      "method": "POST",
+      "nsid": "com.atproto.server.createAccount"
+    },
+    {
+      "auth": "None",
+      "method": "POST",
+      "nsid": "com.atproto.server.reserveSigningKey"
+    },
+    {
+      "auth": "None",
+      "method": "POST",
+      "nsid": "com.atproto.server.createSession"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.server.activateAccount"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.server.deactivateAccount"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.server.deleteAccount"
+    },
+    {
+      "auth": "Access",
+      "method": "GET",
+      "nsid": "com.atproto.server.checkAccountStatus"
+    },
+    {
+      "auth": "Access",
+      "method": "POST",
+      "nsid": "com.atproto.server.requestAccountDelete"
+    },
+    {
+      "auth": "Refresh",
+      "method": "POST",
+      "nsid": "com.atproto.server.deleteSession"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "com.atproto.server.describeServer"
+    },
+    {
+      "auth": "Access",
+      "method": "GET",
+      "nsid": "com.atproto.server.getSession"
+    },
+    {
+      "auth": "Refresh",
+      "method": "POST",
+      "nsid": "com.atproto.server.refreshSession"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "com.atproto.sync.getBlob"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "com.atproto.sync.getRepo"
+    },
+    {
+      "auth": "None",
+      "method": "GET",
+      "nsid": "com.atproto.sync.getRecord"
+    }
+  ],
+  "signatures_sha256": "b4255899c0e569b5a680d52e0ab419faa4e8332b4722655961c74d78bce33128",
+  "sources": [
+    {
+      "path": "lexicons/app/bsky/actor/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "dcaeb7e509e1f4587dd9f25d321909be53ef87f3fe40ccfdd7fd2f0baf51ae9e"
+    },
+    {
+      "path": "lexicons/app/bsky/actor/getPreferences.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "4d7f456f41eb76a0d39b909c7fe4fd22d811293054669f54080392c3f9c53598"
+    },
+    {
+      "path": "lexicons/app/bsky/actor/getProfile.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "281ff31854b04c6838da2c9a395f957811e150e98a112270e9c41515b4f91434"
+    },
+    {
+      "path": "lexicons/app/bsky/actor/profile.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "b6f4de76b2e516db6532de4c97963b70e9d9eae205808328d0a45f4bd0941234"
+    },
+    {
+      "path": "lexicons/app/bsky/actor/putPreferences.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "ce0b29359dd1a2a9f773b7fd380610faa8e0c3247cbe0072f1dd35e72c2e6e83"
+    },
+    {
+      "path": "lexicons/app/bsky/actor/status.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "749b7ab41d30782f58c52fa20f9b2cc4fc94a7a8ff43412dda87d69cf0fb698d"
+    },
+    {
+      "path": "lexicons/app/bsky/embed/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "c9db5f67269836b6f1c147eb507685548f0cdbe2ac6bbd31f1d0c9eb796fd42e"
+    },
+    {
+      "path": "lexicons/app/bsky/embed/external.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "b267c15e9b1e6fcf20ccf2c8550a3397157bfb82b25d996fdaafb67f86481bfb"
+    },
+    {
+      "path": "lexicons/app/bsky/embed/images.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "06491ead4a1bec37271a517d3c8ff2baa47ab5996d25819df471a6f68dd5d912"
+    },
+    {
+      "path": "lexicons/app/bsky/embed/record.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "a809ec2d714292ace7b18cb2f9b8f66297fd5e59eed7387f1e612b4fcf148510"
+    },
+    {
+      "path": "lexicons/app/bsky/embed/recordWithMedia.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "630e9b611b5d9200ce26c6fa83c8e81af346a0c50f4986312103ec6ff8225a14"
+    },
+    {
+      "path": "lexicons/app/bsky/embed/video.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "98215ac1d796baee820036348d2fc5bea704cf229cf0002f82fbdc4cd9302692"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "274b40c3b1d9a80017b9461d38b832d1f1524ff0607d30171a1fbf5d13a9a151"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/generator.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "2a031114731e71de2eacdc848fb12b3d3893f7ff6be4a01959e9fcc08564ae3c"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/getAuthorFeed.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "670c4d729908f6b36c7271cdb44bbeffe9aaba921fb02fe2e59771f65b7a3f73"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/getPostThread.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "fe068e102cdcc828eafce2605e6cfe494f39614db0556147b70279a574d16966"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/getTimeline.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "112147161d2317a139e9823faf7d842966ad9762c18b6adc5e30255bababdaa8"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/like.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "4a231472b92d83030962cb9f10f2d0dcc7814e625763720fe48ecbb134ace554"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/post.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "e778bc6e46ad7170dae7cbc56ed4605e2deb2cacdd5ffab86f1289a92777d984"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/postgate.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "81eb46aa4e9de85f181ff2cdc4fdcf0c895074db9c68e34c9501ffa8d6e97266"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/repost.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "ad7a400ee3bf3b2fc0f370e28d38871fa0a7f376fe5b2d9f773c8d8838a5afd2"
+    },
+    {
+      "path": "lexicons/app/bsky/feed/threadgate.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "5984ec8e72a857658c7365ec2d2fded495423f41ee68c9bb421e31dad64c9607"
+    },
+    {
+      "path": "lexicons/app/bsky/graph/block.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "27aef5410649c578cc39106df9b01e8ed7917425e27b01672530dce82a7b7d6f"
+    },
+    {
+      "path": "lexicons/app/bsky/graph/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "a209b80cc25f4193c68e241895c2b121429529b275cf00d62b7bb1975d4bea35"
+    },
+    {
+      "path": "lexicons/app/bsky/graph/follow.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "507790a01b646d511277f09385c6712b6e986b6fa8f60abd4ad2a4d9b01b0723"
+    },
+    {
+      "path": "lexicons/app/bsky/graph/list.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "7ac0d373060411c99a9fb1d506ad9c8c11ae386fda22d2ac51acf727636723d2"
+    },
+    {
+      "path": "lexicons/app/bsky/graph/listblock.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "8a3cf5c76be066f82c681f054cd14b9730a79394245a244b0cb67e9e27a0f26a"
+    },
+    {
+      "path": "lexicons/app/bsky/graph/listitem.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "c006a45deec145a9bcb40fd068d66c32580666d6b4e911aabdff30f41565b6b7"
+    },
+    {
+      "path": "lexicons/app/bsky/graph/starterpack.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "af5c94e192de725c9781b9e97408a2670b960db01bdb5062940b8c20cf129daf"
+    },
+    {
+      "path": "lexicons/app/bsky/graph/verification.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "baa911bbc03cdbdf8f00d3965f51b3c9d517ba8a712fbf0a05fe65d81342b389"
+    },
+    {
+      "path": "lexicons/app/bsky/labeler/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "197735c58b3a54233bf38fa22ed19772f5658149f29c3f1037ab7dacf39f34fc"
+    },
+    {
+      "path": "lexicons/app/bsky/labeler/service.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "b63871a2c89b908d8468949147a1b1cc7eb12267839f1068aa1b73d23088711e"
+    },
+    {
+      "path": "lexicons/app/bsky/notification/declaration.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "2872a7ddefbaf74fb9cdc7cf7e40be48d9bae5b8801cfec09dac2a5473528a11"
+    },
+    {
+      "path": "lexicons/app/bsky/notification/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "6a6167d02db0c4c04c1c12da130b3b6a76f58d19434e920ae51f98d09940d8f8"
+    },
+    {
+      "path": "lexicons/app/bsky/notification/listNotifications.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "0ef78b334676a7e14bc66c14b4d859bf77fdc7ef3ba707a42788a6b5f4cd91b9"
+    },
+    {
+      "path": "lexicons/app/bsky/richtext/facet.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "ef44635c7fc3ab095bc02d29ecc2af6c410b4d5a4a82fd3a971a93674092ff8f"
+    },
+    {
+      "path": "lexicons/chat/bsky/actor/declaration.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "5f14f05a38c98de3796cfb6bc80bdc267f5535d9eaa2631e12422f9cc8ee992b"
+    },
+    {
+      "path": "lexicons/com/atproto/identity/getRecommendedDidCredentials.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "f222de8a6a87aa75760b658fc0d061ad8b533cf49eb4e52631043f3d9a9300d3"
+    },
+    {
+      "path": "lexicons/com/atproto/identity/requestPlcOperationSignature.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "90f4faaa6cf88a35b3ad5d1bad50be4a72cf9350ca6cec117c98175ef2faa39a"
+    },
+    {
+      "path": "lexicons/com/atproto/identity/resolveHandle.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "d1cdbbc2a1a89d905228e0dc65546a140bd96262c60c4756e51027597ec5ebea"
+    },
+    {
+      "path": "lexicons/com/atproto/identity/signPlcOperation.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "33595630e559b08cb1d421ab2d3cfb8787a200ffd30676c338fd0a08ba2da266"
+    },
+    {
+      "path": "lexicons/com/atproto/identity/submitPlcOperation.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "85b03138ecb20308d468ca492332e95d9765c100b88694493600139ee4d13753"
+    },
+    {
+      "path": "lexicons/com/atproto/label/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "b20ed39fa5530ff62a6b4bfbbd7a3648dd57896db7c9c7ac379e1bfc64d1f724"
+    },
+    {
+      "path": "lexicons/com/atproto/lexicon/schema.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "eb0f6c4e61712255523a8b6fe45620cbde91aa0ca1527000db10f43816ba058f"
+    },
+    {
+      "path": "lexicons/com/atproto/moderation/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "bf9c47c751a0d1ed9d28227292e4913f6e7390f26a76e5bf2c41de505aab7fc9"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/applyWrites.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "ee3d49d4b289200d2a6d48c931dc19956ed2e5fb937ec341ebbf023c35697aa9"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/createRecord.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "33280437597bf6dd8232a8ebd1b001a151e9b52817f9812abe1b505b0b192dac"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/defs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "9806986fa3b0bca206b52e2869fb4a586441253139bff4189d2e526d1a2306df"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/deleteRecord.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "4b7fa4d5907da32bc53897200e0197c63eba6a7e9411a9031ac1b6a4828e6276"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/describeRepo.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "e9fa5f3461cbf1e9bfae4aab4c64893a0211125855371734ea4ab387e59f621b"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/getRecord.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "d61aee451f284dd251b3451d16826e75f2bf8a6af32705120e1f67a3db4df8ff"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/importRepo.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "242a447ae3932f87839a358464cc2980fff4b02f9b61b80550cac6c757337444"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/listMissingBlobs.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "6ecb53e7cc67061b1abc35758e9f7f58edcfa4dd453b65032b297cfe4102b7b8"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/listRecords.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "d862390bf7b25d7f41b113570380320ce96ada19a529b4f50d88f509a7b20b5c"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/putRecord.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "3132c3b46ba530c367dc066ce263e6e1d405c4f2e91ed995bfc2d2fb654e50d7"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/strongRef.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "2d27ecc2a09a86b5065c36e36b987ef726a814023c5e198a1eda8e4c283714e0"
+    },
+    {
+      "path": "lexicons/com/atproto/repo/uploadBlob.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "ca55fcb2572db51556488a5c0f3912ab192369904c25d142a46a41052552ced0"
+    },
+    {
+      "path": "lexicons/com/atproto/server/activateAccount.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "0d50bac92845f7ef9609ed864391833ce1f7e76e88e46d3357108789617ce6c6"
+    },
+    {
+      "path": "lexicons/com/atproto/server/checkAccountStatus.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "d694f1cfba0a5f0669a30d8f8b692dbf1a5401475ba8940647940b7a010d22fd"
+    },
+    {
+      "path": "lexicons/com/atproto/server/createAccount.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "e05e794757311175199ec9a7c8fe37a9d240f3a538c6eec032edc86438f2bb05"
+    },
+    {
+      "path": "lexicons/com/atproto/server/createSession.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "1b2f2f0e4957722924c4adcca7d87d64f1684ad2a49c4f2e4546083148b54fd0"
+    },
+    {
+      "path": "lexicons/com/atproto/server/deactivateAccount.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "6d54c0cf63050de6b6a0253a5a9869fbf577f14db5e19570b547fa4cb3e0c0ab"
+    },
+    {
+      "path": "lexicons/com/atproto/server/deleteAccount.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "291bcefb62da099a80cabeff03177cdb1f4fda499a278f4ec9d21e6cc1a86bfe"
+    },
+    {
+      "path": "lexicons/com/atproto/server/deleteSession.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "053f557f3210f318c2932b027be3e32243bd76501409cd0886603934d24ec8aa"
+    },
+    {
+      "path": "lexicons/com/atproto/server/describeServer.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "cea72367bd022877cf103b88585c0c6f5973dbd1629e8a19162d114a14be8b35"
+    },
+    {
+      "path": "lexicons/com/atproto/server/getSession.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "506d84a1d66206ed35505402824dfae8fc2e106cd88cbed1652954506e413eb9"
+    },
+    {
+      "path": "lexicons/com/atproto/server/refreshSession.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "d2de6665d92e4ee055ab400a54484ab24530baedfb5b9b35bb19329f27141437"
+    },
+    {
+      "path": "lexicons/com/atproto/server/requestAccountDelete.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "d1ad16786c18d19df962c041a0c1da456e0af912eed8caa523243da8ef4b8f10"
+    },
+    {
+      "path": "lexicons/com/atproto/server/reserveSigningKey.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "eb471699702c317e9515be5a98124ea7e53a58e831228a7acad174533b67f5f7"
+    },
+    {
+      "path": "lexicons/com/atproto/sync/getBlob.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "aaed9c4f39fe76a0eec90afd8635e5e2a655575e85f752cb6d8ae50be4057421"
+    },
+    {
+      "path": "lexicons/com/atproto/sync/getRecord.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "1d5a50caf428c87b87922e0adf021956c719af589cb89c7a3dc513875df13cdb"
+    },
+    {
+      "path": "lexicons/com/atproto/sync/getRepo.json",
+      "repository": "bluesky-social/atproto",
+      "revision": "877e6293b93b2c32342b2023ab4f0c0e1cce643a",
+      "sha256": "c16b1b22bef031f0456d90cd4b4f648bc12ea1b3b9918eeb53177362875ee5fa"
+    },
+    {
+      "path": "community/lexicon/bookmarks/bookmark.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "3aab6d2c267f266b0e56adddf9247eaf7a80858f7261c68a8293a12ee3fda573"
+    },
+    {
+      "path": "community/lexicon/calendar/event.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "57c02e5358d85e592c40915c3b60bf322e51021423eb7903bf0ef940c876afaa"
+    },
+    {
+      "path": "community/lexicon/calendar/rsvp.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "dae48afef85730fdace6b2fb4d5fcba6c9c5bc07c9dbd3469b36d1b4aa9f7c52"
+    },
+    {
+      "path": "community/lexicon/interaction/like.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "d25b60490eaa0c12fc08d386ce4fd3bededa6bc5a8ffe4acab7a2d8d6c4ec5c2"
+    },
+    {
+      "path": "community/lexicon/location/address.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "2e5e404e8ce05d6b447fbd55272c0572224d3518c259733b03216a08ae0ac8ab"
+    },
+    {
+      "path": "community/lexicon/location/fsq.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "a1656d55746d122aab592ed90d40d2cf241b41af1d091d8db77c4a13a38cf263"
+    },
+    {
+      "path": "community/lexicon/location/geo.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "b02c5312aa36cb038407e4ab7cfd28d213120f22dbd085d733073f800393a43f"
+    },
+    {
+      "path": "community/lexicon/location/hthree.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "da72b5cbdb42be22f98a6d843cd4d2c3e0c9e7cbf21d1adc4a8445851624c810"
+    },
+    {
+      "path": "community/lexicon/payments/webMonetization.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "7777387bd52f3b5fca69c52a4b017e5846a14b0e9ee37bbc504a07b9fb265933"
+    },
+    {
+      "path": "community/lexicon/preference/ai.json",
+      "repository": "lexicon-community/lexicon",
+      "revision": "02044ea36d15267e2e4f14c712dd148d8aca01aa",
+      "sha256": "52c647eb365668be965c6865ae0199ab55b34a4fcaff770eed68685fb6a428dc"
+    },
+    {
+      "path": "codegen/declarations/xrpc.json",
+      "repository": "barineco/neco-atproto",
+      "revision": "0.1.0",
+      "sha256": "d9a9c3c6acb6d81588b1695d90de860b2b16405960d1cdc10844f1a22b1991b9"
+    }
+  ],
+  "translation_policy": {
+    "path": "codegen/generator/declarations/pds-document-policy.json",
+    "repository": "barineco/neco-atproto",
+    "revision": "0.1.0",
+    "sha256": "ba1877236aefbc3ecc14d9be5af9bc52e5ed47657450e5fa9e3bfff2c702920c",
+    "source_policy": {
+      "path": "codegen/inputs/permission/document-policy.json",
+      "sha256": "315593049a0828ab2f91a7fd85d575e1ab0046952324316e8d6e4c948eda3f79"
+    }
+  },
+  "types": 1634
+}

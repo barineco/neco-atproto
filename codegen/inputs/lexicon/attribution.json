@@ -1,0 +1,14 @@
+{
+  "schema": "atproto-030a-attribution@1",
+  "creator": "Bluesky Social PBC, and Contributors",
+  "copyright": "Copyright (c) 2022-2026 Bluesky Social PBC, and Contributors",
+  "source_changes": "The cached Lexicon JSON and website MDX files retain the exact pinned upstream bytes. The selection, pointer inventory and acceptance contract are derived records; they are not upstream documents.",
+  "lexicon_license_choice": "MIT",
+  "website_document_license": "CC-BY",
+  "notices": [
+    {"repository":"bluesky-social/atproto","revision":"7a857989751ae31518509d69ab7194a922064f3d","path":"LICENSE.txt","cache":"licenses/atproto/LICENSE.txt","bytes":529,"sha256":"6187b4a0ac575f87358486c3aafcfbe08148e012ef76a2f6c6ea58f661703285","git_blob_sha1":"e0f0d96075f6a97fb0bb5225d3f2c328b9edba32"},
+    {"repository":"bluesky-social/atproto","revision":"7a857989751ae31518509d69ab7194a922064f3d","path":"LICENSE-MIT.txt","cache":"licenses/atproto/LICENSE-MIT.txt","bytes":1036,"sha256":"508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1","git_blob_sha1":"9cf106272ac3b56b0c4c80218e8fc10a664ca5f4"},
+    {"repository":"bluesky-social/atproto-website","revision":"ad5b0c7e299ac5f749f656d02f5a3e66895e6e15","path":"LICENSE.txt","cache":"licenses/website/LICENSE.txt","bytes":661,"sha256":"e74c9e14f3a27f18d9747654d6aa5db21f58278b121bf104d4be224818a82949","git_blob_sha1":"af5e4afa3b4e30c16ba4d1371d3567a959d94b80"},
+    {"repository":"bluesky-social/atproto-website","revision":"ad5b0c7e299ac5f749f656d02f5a3e66895e6e15","path":"LICENSE-CC-BY.txt","cache":"licenses/website/LICENSE-CC-BY.txt","bytes":15674,"sha256":"dbc0920450915d21780fa4cbf050a8b56ed9f824818c17daeb18fe929bb3ef25","git_blob_sha1":"90074ad90b1c37004db242af0258fb1f8c0e16c0"}
+  ]
+}

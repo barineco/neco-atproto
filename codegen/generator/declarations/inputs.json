@@ -1,0 +1,6 @@
+{
+  "source_manifest_sha256": "f80d5ab683470fe8f948813b00075ad02cd03c0345b3be5a437ed907e01f6282",
+  "selection_sha256": "0713acaaf118bddf8b61d14225329f1966700b71d006d0dcba0af318be128eba",
+  "sdk_selection": "sdk-selection.json",
+  "protocol_manifest_sha256": "d3d71af39f81796c219c1487177eae68c4051c67baa4374113c667a6b6769548"
+}

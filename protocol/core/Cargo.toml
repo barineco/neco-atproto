@@ -1,0 +1,21 @@
+[package]
+name = "neco-atproto-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+description = "core identifier and protocol primitives for at protocol"
+repository = "https://github.com/barineco/neco-atproto"
+readme = "README.md"
+documentation = "https://docs.rs/neco-atproto-core"
+keywords = ["atproto", "bluesky", "did", "at-uri"]
+categories = ["encoding", "web-programming"]
+exclude = ["tests/atproto-interop"]
+
+[dependencies]
+neco-cid = "0.3.0"
+serde = "1"
+
+[dev-dependencies]
+neco-json = "0.2"
+serde_json = "1"

@@ -1,0 +1,27 @@
+[package]
+name = "neco-atproto-xrpc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "minimal xrpc transport and auth boundary for at protocol"
+repository = "https://github.com/barineco/neco-atproto"
+readme = "README.md"
+documentation = "https://docs.rs/neco-atproto-xrpc"
+keywords = ["atproto", "xrpc", "auth", "transport"]
+categories = ["web-programming", "network-programming"]
+
+[features]
+default = ["auth"]
+auth = []
+
+[dependencies]
+neco-atproto-core = { path = "../core", version = "0.1.0" }
+neco-json = { version = "0.2" }
+neco-sha2 = "0.2"
+necoherence = { version = "0.3.2" }
+necoherence-http-adapter = { version = "0.3.2" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+mime = "0.3"

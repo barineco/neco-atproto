@@ -1,0 +1,14 @@
+{
+  "lexicon": 1,
+  "id": "neco.atproto.xrpc",
+  "defs": {
+    "errorBody": {
+      "type": "object",
+      "required": ["error"],
+      "properties": {
+        "error": {"type": "string"},
+        "message": {"type": "string"}
+      }
+    }
+  }
+}

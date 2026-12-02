@@ -1,0 +1,114 @@
+#!/bin/sh
+# 配置済み neco-atproto-pds-cli の受け入れ観測。
+# 既定では一時ディレクトリの file storage を使う。--default-state で利用者の既定状態を使う。
+set -eu
+
+usage() {
+    printf '%s\n' 'Usage: acceptance-neco-atproto-pds-cli [--default-state] [--expected-revision REV] [BINARY]' >&2
+    exit "$1"
+}
+
+default_state=false
+expected_revision=""
+binary="${HOME}/.local/bin/neco-atproto-pds-cli"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --default-state)
+            default_state=true
+            shift
+            ;;
+        --expected-revision)
+            [ "$#" -ge 2 ] || usage 64
+            expected_revision="$2"
+            shift 2
+            ;;
+        --help|-h)
+            usage 0
+            ;;
+        --*)
+            printf '%s\n' "unknown option: $1" >&2
+            usage 64
+            ;;
+        *)
+            binary="$1"
+            shift
+            ;;
+    esac
+done
+
+[ -x "$binary" ] || { printf '%s\n' "binary is unavailable: $binary" >&2; exit 1; }
+
+version_output=$("$binary" --version)
+printf 'version: %s\n' "$version_output"
+case "$version_output" in
+    *source_revision=unknown*) printf '%s\n' 'binary has no embedded source revision; reinstall with the current installer' >&2; exit 1 ;;
+esac
+if [ -n "$expected_revision" ]; then
+    case "$version_output" in
+        *"source_revision=$expected_revision"*) ;;
+        *) printf '%s\n' "binary revision does not match expected $expected_revision" >&2; exit 1 ;;
+    esac
+fi
+
+if [ "$default_state" = true ]; then
+    data_dir=""
+    port=""
+else
+    data_dir=$(mktemp -d /tmp/neco-pds-acceptance.XXXXXX)
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+fi
+
+ACCEPTANCE_BINARY="$binary" ACCEPTANCE_DATA_DIR="$data_dir" ACCEPTANCE_PORT="$port" python3 - <<'PY'
+import os, pty, select, signal, sys, time
+binary = os.environ['ACCEPTANCE_BINARY']
+data_dir = os.environ['ACCEPTANCE_DATA_DIR']
+port = os.environ['ACCEPTANCE_PORT']
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(binary, [binary])
+transcript = bytearray(); cursor = 0
+def read_new_until(needle: bytes, timeout=20):
+    global cursor
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        position = transcript.find(needle, cursor)
+        if position >= 0:
+            cursor = position + len(needle); return
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if ready:
+            try: chunk = os.read(fd, 4096)
+            except OSError: break
+            if not chunk: break
+            transcript.extend(chunk)
+    rendered = transcript.decode(errors='replace')
+    print(rendered)
+    raise SystemExit(f'missing expected output: {needle!r}')
+def send(text): os.write(fd, text.encode())
+if data_dir:
+    serve = f'serve --data-dir {data_dir} --port {port}\n'
+else:
+    serve = 'serve\n'
+handle = f'acceptance-{int(time.time())}.test'
+try:
+    read_new_until(b'neco-atproto-pds-cli> ')
+    send(serve)
+    read_new_until(b'probe HTTP 200'); read_new_until(b'listener thread alive'); read_new_until(b'neco-atproto-pds-cli> ')
+    send('status\n')
+    read_new_until(b'status: running; declared URL'); read_new_until(b'listener thread alive'); read_new_until(b'neco-atproto-pds-cli> ')
+    send(f'create-account --handle {handle}\n')
+    read_new_until(b'Password (input hidden; Enter submits; Ctrl-C cancels): ')
+    send('acceptance-secret\n')
+    read_new_until(f'"handle":"{handle}"'.encode()); read_new_until(b'neco-atproto-pds-cli> ')
+    send('stop\n'); read_new_until(b'stop: stopped normally'); read_new_until(b'neco-atproto-pds-cli> ')
+    send(serve)
+    read_new_until(b'probe HTTP 200'); read_new_until(b'neco-atproto-pds-cli> ')
+    send('stop\n'); read_new_until(b'stop: stopped normally'); read_new_until(b'neco-atproto-pds-cli> ')
+    send('exit\n')
+    _, status = os.waitpid(pid, 0)
+    if os.waitstatus_to_exitcode(status) != 0:
+        raise SystemExit('REPL exited with failure')
+finally:
+    try: os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError: pass
+print('acceptance: serve, status, create-account, stop, restart persistence all observed')
+PY

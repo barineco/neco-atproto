@@ -1,0 +1,1985 @@
+{
+  "schema": "atproto-030a-selection@1",
+  "baseline": {
+    "consumer_revision": "0.1.0"
+  },
+  "languages": [
+    "python",
+    "rust",
+    "typescript",
+    "java",
+    "gleam"
+  ],
+  "operations": [
+    {
+      "operation_identity": "app.bsky.actor.getPreferences",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L"
+      ],
+      "consumer_evidence": "G,L (`generated/mod.rs:10430-10735`; `demo-cli/src/labelers.rs:25-27`)",
+      "product_function": "read preference state for labeler listing",
+      "source_identity": "app.bsky.actor.getPreferences",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Get private preferences attached to the current account. Expected use is synchronization between multiple devices, and import/export during account migration. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.actor.getProfile",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`pds/routes.rs:21-202`; `runtime.rs:26`; `operations.rs:1005-1021`)",
+      "product_function": "read actor profile",
+      "source_identity": "app.bsky.actor.getProfile",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Get detailed profile view of an actor. Does not require auth, but contains relevant metadata with auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.actor.getProfiles",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G (`generated/mod.rs:10430-10735`)",
+      "product_function": "read profile collection",
+      "source_identity": "app.bsky.actor.getProfiles",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.actor.getSuggestions",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read actor suggestions",
+      "source_identity": "app.bsky.actor.getSuggestions",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.actor.putPreferences",
+      "disposition": "selected",
+      "consumer_tags": [
+        "C",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "C,P,L (`operations.rs:20-22,760-805`; `pds/routes.rs:21-202`; `labelers.rs:25-34`)",
+      "product_function": "update actor preferences",
+      "source_identity": "app.bsky.actor.putPreferences",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.actor.searchActors",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "search actor index",
+      "source_identity": "app.bsky.actor.searchActors",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Find actors (profiles) matching search criteria. Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.actor.searchActorsTypeahead",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "typeahead actor search",
+      "source_identity": "app.bsky.actor.searchActorsTypeahead",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Find actor suggestions for a prefix search term. Expected use is for auto-completion during text field entry. Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.bookmark.createBookmark",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "create bookmark relation",
+      "source_identity": "app.bsky.bookmark.createBookmark",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Creates a private bookmark for the specified record. Currently, only `app.bsky.feed.post` records are supported. Requires authentication."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.bookmark.deleteBookmark",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "delete bookmark relation",
+      "source_identity": "app.bsky.bookmark.deleteBookmark",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Deletes a private bookmark for the specified record. Currently, only `app.bsky.feed.post` records are supported. Requires authentication."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.bookmark.getBookmarks",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read bookmark collection",
+      "source_identity": "app.bsky.bookmark.getBookmarks",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Gets views of records bookmarked by the authenticated user. Requires authentication."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getAuthorFeed",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`pds/operations.rs:1022-1041`; `watch.rs:118-134`)",
+      "product_function": "read author feed; watch polling",
+      "source_identity": "app.bsky.feed.getAuthorFeed",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Get a view of an actor's 'author feed' (post and reposts by the author). Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getFeed",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read selected feed",
+      "source_identity": "app.bsky.feed.getFeed",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getFeedGenerator",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L"
+      ],
+      "consumer_evidence": "G,L (`runtime.rs:30`)",
+      "product_function": "read feed generator metadata",
+      "source_identity": "app.bsky.feed.getFeedGenerator",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getFeedGenerators",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read feed generator collection",
+      "source_identity": "app.bsky.feed.getFeedGenerators",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getLikes",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read likes",
+      "source_identity": "app.bsky.feed.getLikes",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getListFeed",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read list feed",
+      "source_identity": "app.bsky.feed.getListFeed",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Get a feed of recent posts from a list (posts and reposts from any actors on the list). Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getPostThread",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`pds/operations.rs:1065-1098`; `thread.rs:49-58`)",
+      "product_function": "read thread tree",
+      "source_identity": "app.bsky.feed.getPostThread",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Get posts in a thread. Does not require auth, but additional metadata and filtering will be applied for authed requests."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getPosts",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read multiple posts",
+      "source_identity": "app.bsky.feed.getPosts",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getQuotes",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read quote references",
+      "source_identity": "app.bsky.feed.getQuotes",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getRepostedBy",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read repost actors",
+      "source_identity": "app.bsky.feed.getRepostedBy",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getSuggestedFeeds",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read feed suggestions",
+      "source_identity": "app.bsky.feed.getSuggestedFeeds",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.getTimeline",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`pds/operations.rs:1042-1052`; `timeline.rs:182-199`)",
+      "product_function": "read timeline; optional polling",
+      "source_identity": "app.bsky.feed.getTimeline",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.searchPosts",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L"
+      ],
+      "consumer_evidence": "G,L (`runtime.rs:29`)",
+      "product_function": "search post index",
+      "source_identity": "app.bsky.feed.searchPosts",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Find posts matching search criteria, returning views of those posts. Note that this API endpoint may require authentication (eg, not public) for some service providers and implementations."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.feed.sendInteractions",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "submit feed interaction batch",
+      "source_identity": "app.bsky.feed.sendInteractions",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getBlocks",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read block relations",
+      "source_identity": "app.bsky.graph.getBlocks",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Enumerates which accounts the requesting account is currently blocking. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getFollowers",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L"
+      ],
+      "consumer_evidence": "G,L (`runtime.rs:27`)",
+      "product_function": "read followers",
+      "source_identity": "app.bsky.graph.getFollowers",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getFollows",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L"
+      ],
+      "consumer_evidence": "G,L (`runtime.rs:28`)",
+      "product_function": "read follows",
+      "source_identity": "app.bsky.graph.getFollows",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getKnownFollowers",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read known followers",
+      "source_identity": "app.bsky.graph.getKnownFollowers",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getList",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read graph list",
+      "source_identity": "app.bsky.graph.getList",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getLists",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L"
+      ],
+      "consumer_evidence": "G,L (`runtime.rs:31`)",
+      "product_function": "read actor lists",
+      "source_identity": "app.bsky.graph.getLists",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getMutes",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read mute relations",
+      "source_identity": "app.bsky.graph.getMutes",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Enumerates accounts that the requesting account (actor) currently has fully muted. Mutes scoped to specific kinds of content (only reposts, only quote posts) are not included. Responses may contain more items than the requested limit. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getRelationships",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read graph relationship state",
+      "source_identity": "app.bsky.graph.getRelationships",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Enumerates public relationships between one account, and a list of other accounts. Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getStarterPack",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read starter pack",
+      "source_identity": "app.bsky.graph.getStarterPack",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.getStarterPacks",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L"
+      ],
+      "consumer_evidence": "G,L (`runtime.rs:32`)",
+      "product_function": "read starter pack collection",
+      "source_identity": "app.bsky.graph.getStarterPacks",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.muteActor",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L",
+        "P"
+      ],
+      "consumer_evidence": "G,L,P (`runtime.rs:37-41`; `pds/routes.rs:21-202`)",
+      "product_function": "write mute relation",
+      "source_identity": "app.bsky.graph.muteActor",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "PDS consumer tag is present without a route row in the original auth table; auth basis remains unresolved; Official source /defs/main/description: Creates a mute relationship for the specified account. If a mute already exists for the account, it is updated in place: the stored scope is replaced with the scope in this request. Mutes are private in Bluesky. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.graph.unmuteActor",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "L"
+      ],
+      "consumer_evidence": "G,L (`runtime.rs:42-46`)",
+      "product_function": "delete mute relation",
+      "source_identity": "app.bsky.graph.unmuteActor",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Unmutes the specified account. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.notification.getUnreadCount",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read unread count",
+      "source_identity": "app.bsky.notification.getUnreadCount",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Count the number of unread notifications for the requesting account. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.notification.listNotifications",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`pds/operations.rs:1053-1064`; `notifications.rs:51-62`)",
+      "product_function": "read notification feed",
+      "source_identity": "app.bsky.notification.listNotifications",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Enumerate notifications for the requesting account. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.notification.registerPush",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "register push delivery",
+      "source_identity": "app.bsky.notification.registerPush",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Register to receive push notifications, via a specified service, for the requesting account. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.notification.updateSeen",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "update notification seen marker",
+      "source_identity": "app.bsky.notification.updateSeen",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Notify server that the requesting account has seen notifications. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.video.getJobStatus",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read video processing state",
+      "source_identity": "app.bsky.video.getJobStatus",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.video.getUploadLimits",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "read video upload limits",
+      "source_identity": "app.bsky.video.getUploadLimits",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved; Official source /defs/main/description: Get video upload limits for the authenticated user."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "app.bsky.video.uploadVideo",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "submit video processing job",
+      "source_identity": "app.bsky.video.uploadVideo",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.identity.getRecommendedDidCredentials",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "read recommended DID credential set",
+      "source_identity": "com.atproto.identity.getRecommendedDidCredentials",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.identity.requestPlcOperationSignature",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "request PLC signing email/code",
+      "source_identity": "com.atproto.identity.requestPlcOperationSignature",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Request an email with a code to in order to request a signed PLC operation. Requires Auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.identity.resolveHandle",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`resolve.rs:6-20`; `pds/operations.rs:38-40`)",
+      "product_function": "read handle-to-DID mapping",
+      "source_identity": "com.atproto.identity.resolveHandle",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.identity.signPlcOperation",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "sign PLC operation locally",
+      "source_identity": "com.atproto.identity.signPlcOperation",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.identity.submitPlcOperation",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "submit PLC operation to identity service",
+      "source_identity": "com.atproto.identity.submitPlcOperation",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.applyWrites",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P"
+      ],
+      "consumer_evidence": "G,P (`pds/operations.rs:61,118-123`)",
+      "product_function": "apply repository mutation set",
+      "source_identity": "com.atproto.repo.applyWrites",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Apply a batch transaction of repository creates, updates, and deletes. Requires auth, implemented by PDS."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.createRecord",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`post.rs:60-75`; `pds/operations.rs:41-43`)",
+      "product_function": "create repository record",
+      "source_identity": "com.atproto.repo.createRecord",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Create a single new repository record. Requires auth, implemented by PDS."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.deleteRecord",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`runtime.rs:34`; `pds/operations.rs:44-46`)",
+      "product_function": "delete repository record",
+      "source_identity": "com.atproto.repo.deleteRecord",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Delete a repository record, or ensure it doesn't exist. Requires auth, implemented by PDS."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.describeRepo",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`repository.rs:216-223`; `pds/operations.rs:47-50`)",
+      "product_function": "read repository identity and collection list",
+      "source_identity": "com.atproto.repo.describeRepo",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Get information about an account and repository, including the list of collections. Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.getRecord",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`repository.rs:188-197`; `pds/operations.rs:51-56`)",
+      "product_function": "read current or CID-selected record",
+      "source_identity": "com.atproto.repo.getRecord",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Get a single record from a repository. Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.importRepo",
+      "disposition": "selected",
+      "consumer_tags": [
+        "C",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "C,P,L (`operations.rs:1107-1144`; `repository.rs:262-275`)",
+      "product_function": "import repository CAR",
+      "source_identity": "com.atproto.repo.importRepo",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.listMissingBlobs",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "read missing blob references",
+      "source_identity": "com.atproto.repo.listMissingBlobs",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.listRecords",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`repository.rs:198-215`; `pds/operations.rs:57-59`)",
+      "product_function": "enumerate repository records",
+      "source_identity": "com.atproto.repo.listRecords",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: List a range of records in a repository, matching a specific collection. Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.putRecord",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P"
+      ],
+      "consumer_evidence": "G,P (`pds/operations.rs:60-61`)",
+      "product_function": "replace repository record",
+      "source_identity": "com.atproto.repo.putRecord",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Write a repository record, creating or updating it as needed. Requires auth, implemented by PDS."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.repo.uploadBlob",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`post.rs:64-69`; `pds/operations.rs:62`)",
+      "product_function": "store unreferenced blob subject to product retention",
+      "source_identity": "com.atproto.repo.uploadBlob",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Upload a new blob, to be referenced from a repository record. The blob will be deleted if it is not referenced within a time window (eg, minutes). Blob restrictions (mimetype, size, etc) are enforced when the reference is created. Requires auth, implemented by PDS."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.activateAccount",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "activate deactivated account",
+      "source_identity": "com.atproto.server.activateAccount",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.checkAccountStatus",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "inspect account, repo, index, and blob status",
+      "source_identity": "com.atproto.server.checkAccountStatus",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Returns the status of an account, especially as pertaining to import or recovery. Can be called many times over the course of an account migration. Requires auth and can only be called pertaining to oneself."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.createAccount",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "PC"
+      ],
+      "consumer_evidence": "G,P,PC (`pds-cli/src/lib.rs:409-447`)",
+      "product_function": "create account and issue session pair",
+      "source_identity": "com.atproto.server.createAccount",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=none; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.createSession",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,P,L (`login.rs:46-55`; `pds/operations.rs:72-77`)",
+      "product_function": "authenticate and issue session pair",
+      "source_identity": "com.atproto.server.createSession",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Create an authentication session."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.deactivateAccount",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "deactivate account",
+      "source_identity": "com.atproto.server.deactivateAccount",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.deleteAccount",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "delete account after validation",
+      "source_identity": "com.atproto.server.deleteAccount",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Delete an actor's account with a token and password. Can only be called after requesting a deletion token. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.deleteSession",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P"
+      ],
+      "consumer_evidence": "G,P (`pds/operations.rs:78-87`)",
+      "product_function": "invalidate refresh session",
+      "source_identity": "com.atproto.server.deleteSession",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=refresh; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Delete the current session. Requires auth using the 'refreshJwt' (not the 'accessJwt')."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.describeServer",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P",
+        "PC"
+      ],
+      "consumer_evidence": "G,P,PC (`pds-cli/src/lib.rs:111-140`)",
+      "product_function": "read service metadata and readiness probe",
+      "source_identity": "com.atproto.server.describeServer",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.getServiceAuth",
+      "disposition": "pending-product-need",
+      "consumer_tags": [
+        "G"
+      ],
+      "consumer_evidence": "G",
+      "product_function": "issue service-auth token",
+      "source_identity": "com.atproto.server.getServiceAuth",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.getSession",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P"
+      ],
+      "consumer_evidence": "G,P (`pds/operations.rs:91-100`)",
+      "product_function": "read authenticated session",
+      "source_identity": "com.atproto.server.getSession",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=access; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Get information about the current auth session. Requires auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.refreshSession",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P"
+      ],
+      "consumer_evidence": "G,P (`pds/operations.rs:101-109`)",
+      "product_function": "rotate session pair",
+      "source_identity": "com.atproto.server.refreshSession",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=refresh; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Refresh an authentication session. Requires auth using the 'refreshJwt' (not the 'accessJwt')."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.requestAccountDelete",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "request account deletion email",
+      "source_identity": "com.atproto.server.requestAccountDelete",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=access; official endpoint auth basis remains unenumerated"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.server.reserveSigningKey",
+      "disposition": "selected",
+      "consumer_tags": [
+        "P"
+      ],
+      "consumer_evidence": "P",
+      "product_function": "reserve signing key for migration",
+      "source_identity": "com.atproto.server.reserveSigningKey",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=POST, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Reserve a repo signing key, for use with account creation. Necessary so that a DID PLC update operation can be constructed during an account migraiton. Public and does not require auth; implemented by PDS. NOTE: this endpoint may change when full account migration is implemented."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.sync.getBlob",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P"
+      ],
+      "consumer_evidence": "G,P (`pds/operations.rs:111-113`)",
+      "product_function": "read original blob bytes",
+      "source_identity": "com.atproto.sync.getBlob",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Get a blob associated with a given account. Returns the full blob as originally uploaded. Does not require auth; implemented by PDS."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.sync.getHostStatus",
+      "disposition": "selected",
+      "consumer_tags": [
+        "R"
+      ],
+      "consumer_evidence": "R (`bgs/builder.rs:158-171`)",
+      "product_function": "read Relay host state",
+      "source_identity": "com.atproto.sync.getHostStatus",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.sync.getRecord",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "P"
+      ],
+      "consumer_evidence": "G,P (`pds/operations.rs:126-147`)",
+      "product_function": "read proof CAR slice",
+      "source_identity": "com.atproto.sync.getRecord",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Get data blocks needed to prove the existence or non-existence of record in the current version of repo. Does not require auth."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.sync.getRepo",
+      "disposition": "selected",
+      "consumer_tags": [
+        "G",
+        "C",
+        "P",
+        "L"
+      ],
+      "consumer_evidence": "G,C,P,L (`operations.rs:1043-1105`; `repository.rs:224-260`)",
+      "product_function": "read full repository export or diff",
+      "source_identity": "com.atproto.sync.getRepo",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "Observed PDS route method=GET, auth=none; official endpoint auth basis remains unenumerated; Official source /defs/main/description: Download a repository export as CAR file. Optionally only a 'diff' since a previous revision. Does not require auth; implemented by PDS."
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.sync.listHosts",
+      "disposition": "selected",
+      "consumer_tags": [
+        "R"
+      ],
+      "consumer_evidence": "R (`bgs/builder.rs:142-157`)",
+      "product_function": "enumerate Relay hosts",
+      "source_identity": "com.atproto.sync.listHosts",
+      "sdk_selected": false,
+      "language_assignment": [],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "AT-operation-owner",
+        "evidence": "No PDS route locator is present; operation-specific auth basis remains unresolved"
+      },
+      "semantic_status": "input-only"
+    },
+    {
+      "operation_identity": "com.atproto.sync.subscribeRepos",
+      "disposition": "selected",
+      "consumer_tags": [
+        "S",
+        "P",
+        "R",
+        "L"
+      ],
+      "consumer_evidence": "S,P,R,L (`firehose.rs:18-252`; `pds/builder.rs:209-283`; `bgs/builder.rs:118-140`; `settings.rs:13`)",
+      "product_function": "emit and consume sequenced repository events",
+      "source_identity": "com.atproto.sync.subscribeRepos",
+      "sdk_selected": true,
+      "language_assignment": [
+        "python",
+        "rust",
+        "typescript",
+        "java",
+        "gleam"
+      ],
+      "auth_basis": {
+        "status": "pending",
+        "owner": "PDS auth product owner",
+        "evidence": "PDS consumer tag is present without a route row in the original auth table; auth basis remains unresolved; Official source /defs/main/description: Repository event stream, aka Firehose endpoint. Outputs repo commits with diff data, and identity update events, for all repositories on the current server. See the atproto specifications for details around stream sequencing, repo versioning, CAR diff format, and more. Public and does not require auth; implemented by PDS and Relay."
+      },
+      "semantic_status": "input-only"
+    }
+  ],
+  "components": {
+    "sdk_candidates": [
+      "app.bsky.actor.getPreferences",
+      "app.bsky.actor.getProfile",
+      "app.bsky.actor.getProfiles",
+      "app.bsky.actor.getSuggestions",
+      "app.bsky.actor.putPreferences",
+      "app.bsky.actor.searchActors",
+      "app.bsky.actor.searchActorsTypeahead",
+      "app.bsky.bookmark.createBookmark",
+      "app.bsky.bookmark.deleteBookmark",
+      "app.bsky.bookmark.getBookmarks",
+      "app.bsky.feed.getAuthorFeed",
+      "app.bsky.feed.getFeed",
+      "app.bsky.feed.getFeedGenerator",
+      "app.bsky.feed.getFeedGenerators",
+      "app.bsky.feed.getLikes",
+      "app.bsky.feed.getListFeed",
+      "app.bsky.feed.getPostThread",
+      "app.bsky.feed.getPosts",
+      "app.bsky.feed.getQuotes",
+      "app.bsky.feed.getRepostedBy",
+      "app.bsky.feed.getSuggestedFeeds",
+      "app.bsky.feed.getTimeline",
+      "app.bsky.feed.searchPosts",
+      "app.bsky.feed.sendInteractions",
+      "app.bsky.graph.getBlocks",
+      "app.bsky.graph.getFollowers",
+      "app.bsky.graph.getFollows",
+      "app.bsky.graph.getKnownFollowers",
+      "app.bsky.graph.getList",
+      "app.bsky.graph.getLists",
+      "app.bsky.graph.getMutes",
+      "app.bsky.graph.getRelationships",
+      "app.bsky.graph.getStarterPack",
+      "app.bsky.graph.getStarterPacks",
+      "app.bsky.graph.muteActor",
+      "app.bsky.graph.unmuteActor",
+      "app.bsky.notification.getUnreadCount",
+      "app.bsky.notification.listNotifications",
+      "app.bsky.notification.registerPush",
+      "app.bsky.notification.updateSeen",
+      "app.bsky.video.getJobStatus",
+      "app.bsky.video.getUploadLimits",
+      "app.bsky.video.uploadVideo",
+      "com.atproto.identity.resolveHandle",
+      "com.atproto.repo.applyWrites",
+      "com.atproto.repo.createRecord",
+      "com.atproto.repo.deleteRecord",
+      "com.atproto.repo.describeRepo",
+      "com.atproto.repo.getRecord",
+      "com.atproto.repo.importRepo",
+      "com.atproto.repo.listRecords",
+      "com.atproto.repo.putRecord",
+      "com.atproto.repo.uploadBlob",
+      "com.atproto.server.createAccount",
+      "com.atproto.server.createSession",
+      "com.atproto.server.deleteSession",
+      "com.atproto.server.describeServer",
+      "com.atproto.server.getServiceAuth",
+      "com.atproto.server.getSession",
+      "com.atproto.server.refreshSession",
+      "com.atproto.sync.getBlob",
+      "com.atproto.sync.getRecord",
+      "com.atproto.sync.getRepo",
+      "com.atproto.sync.subscribeRepos"
+    ],
+    "sdk_selected": [
+      "app.bsky.actor.getPreferences",
+      "app.bsky.actor.getProfile",
+      "app.bsky.actor.putPreferences",
+      "app.bsky.feed.getAuthorFeed",
+      "app.bsky.feed.getFeedGenerator",
+      "app.bsky.feed.getPostThread",
+      "app.bsky.feed.getTimeline",
+      "app.bsky.feed.searchPosts",
+      "app.bsky.graph.getFollowers",
+      "app.bsky.graph.getFollows",
+      "app.bsky.graph.getLists",
+      "app.bsky.graph.getStarterPacks",
+      "app.bsky.graph.muteActor",
+      "app.bsky.graph.unmuteActor",
+      "app.bsky.notification.listNotifications",
+      "com.atproto.identity.resolveHandle",
+      "com.atproto.repo.applyWrites",
+      "com.atproto.repo.createRecord",
+      "com.atproto.repo.deleteRecord",
+      "com.atproto.repo.describeRepo",
+      "com.atproto.repo.getRecord",
+      "com.atproto.repo.importRepo",
+      "com.atproto.repo.listRecords",
+      "com.atproto.repo.putRecord",
+      "com.atproto.repo.uploadBlob",
+      "com.atproto.server.createAccount",
+      "com.atproto.server.createSession",
+      "com.atproto.server.deleteSession",
+      "com.atproto.server.describeServer",
+      "com.atproto.server.getSession",
+      "com.atproto.server.refreshSession",
+      "com.atproto.sync.getBlob",
+      "com.atproto.sync.getRecord",
+      "com.atproto.sync.getRepo",
+      "com.atproto.sync.subscribeRepos"
+    ],
+    "sdk_pending": [
+      "app.bsky.actor.getProfiles",
+      "app.bsky.actor.getSuggestions",
+      "app.bsky.actor.searchActors",
+      "app.bsky.actor.searchActorsTypeahead",
+      "app.bsky.bookmark.createBookmark",
+      "app.bsky.bookmark.deleteBookmark",
+      "app.bsky.bookmark.getBookmarks",
+      "app.bsky.feed.getFeed",
+      "app.bsky.feed.getFeedGenerators",
+      "app.bsky.feed.getLikes",
+      "app.bsky.feed.getListFeed",
+      "app.bsky.feed.getPosts",
+      "app.bsky.feed.getQuotes",
+      "app.bsky.feed.getRepostedBy",
+      "app.bsky.feed.getSuggestedFeeds",
+      "app.bsky.feed.sendInteractions",
+      "app.bsky.graph.getBlocks",
+      "app.bsky.graph.getKnownFollowers",
+      "app.bsky.graph.getList",
+      "app.bsky.graph.getMutes",
+      "app.bsky.graph.getRelationships",
+      "app.bsky.graph.getStarterPack",
+      "app.bsky.notification.getUnreadCount",
+      "app.bsky.notification.registerPush",
+      "app.bsky.notification.updateSeen",
+      "app.bsky.video.getJobStatus",
+      "app.bsky.video.getUploadLimits",
+      "app.bsky.video.uploadVideo",
+      "com.atproto.server.getServiceAuth"
+    ],
+    "pds_routes": [
+      "app.bsky.actor.getProfile",
+      "app.bsky.actor.putPreferences",
+      "app.bsky.feed.getAuthorFeed",
+      "app.bsky.feed.getPostThread",
+      "app.bsky.feed.getTimeline",
+      "app.bsky.notification.listNotifications",
+      "com.atproto.identity.getRecommendedDidCredentials",
+      "com.atproto.identity.requestPlcOperationSignature",
+      "com.atproto.identity.resolveHandle",
+      "com.atproto.identity.signPlcOperation",
+      "com.atproto.identity.submitPlcOperation",
+      "com.atproto.repo.applyWrites",
+      "com.atproto.repo.createRecord",
+      "com.atproto.repo.deleteRecord",
+      "com.atproto.repo.describeRepo",
+      "com.atproto.repo.getRecord",
+      "com.atproto.repo.importRepo",
+      "com.atproto.repo.listMissingBlobs",
+      "com.atproto.repo.listRecords",
+      "com.atproto.repo.putRecord",
+      "com.atproto.repo.uploadBlob",
+      "com.atproto.server.activateAccount",
+      "com.atproto.server.checkAccountStatus",
+      "com.atproto.server.createAccount",
+      "com.atproto.server.createSession",
+      "com.atproto.server.deactivateAccount",
+      "com.atproto.server.deleteAccount",
+      "com.atproto.server.deleteSession",
+      "com.atproto.server.describeServer",
+      "com.atproto.server.getSession",
+      "com.atproto.server.refreshSession",
+      "com.atproto.server.requestAccountDelete",
+      "com.atproto.server.reserveSigningKey",
+      "com.atproto.sync.getBlob",
+      "com.atproto.sync.getRecord",
+      "com.atproto.sync.getRepo"
+    ],
+    "pds_stream_registrations": [
+      "com.atproto.sync.subscribeRepos"
+    ],
+    "relay_routes": [
+      "com.atproto.sync.getHostStatus",
+      "com.atproto.sync.listHosts",
+      "com.atproto.sync.subscribeRepos"
+    ],
+    "index_candidates": [
+      "datum.index.put",
+      "datum.index.delete",
+      "datum.index.query",
+      "datum.index.rebuild",
+      "datum.index.entries_len",
+      "datum.index.entry_rkey",
+      "datum.index.entry_key"
+    ],
+    "cli_groups": [
+      "main public read",
+      "graph mutation",
+      "special SDK",
+      "repository",
+      "stream/config",
+      "PDS CLI"
+    ],
+    "cli_labels": [
+      "app.bsky.actor.getPreferences",
+      "app.bsky.actor.getProfile",
+      "app.bsky.actor.putPreferences",
+      "app.bsky.feed.getAuthorFeed",
+      "app.bsky.feed.getFeedGenerator",
+      "app.bsky.feed.getPostThread",
+      "app.bsky.feed.getTimeline",
+      "app.bsky.feed.searchPosts",
+      "app.bsky.graph.block",
+      "app.bsky.graph.follow",
+      "app.bsky.graph.getFollowers",
+      "app.bsky.graph.getFollows",
+      "app.bsky.graph.getLists",
+      "app.bsky.graph.getStarterPacks",
+      "app.bsky.graph.muteActor",
+      "app.bsky.graph.unmuteActor",
+      "app.bsky.notification.listNotifications",
+      "com.atproto.identity.resolveHandle",
+      "com.atproto.repo.createRecord",
+      "com.atproto.repo.deleteRecord",
+      "com.atproto.repo.describeRepo",
+      "com.atproto.repo.getRecord",
+      "com.atproto.repo.importRepo",
+      "com.atproto.repo.listRecords",
+      "com.atproto.repo.uploadBlob",
+      "com.atproto.server.createSession",
+      "com.atproto.sync.getRepo",
+      "com.atproto.sync.subscribeRepos"
+    ],
+    "pds_cli_groups": [
+      "PDS CLI"
+    ],
+    "pds_cli_labels": [
+      "com.atproto.server.createAccount",
+      "com.atproto.server.describeServer"
+    ]
+  },
+  "product_operations": [
+    {
+      "identity": "datum.index.put",
+      "disposition": "pending",
+      "owner": "atproto-datum product owner",
+      "required_artifact": "index-operation-manifest@1",
+      "evidence": "Original 030 product-local index catalog; requires a pinned product declaration"
+    },
+    {
+      "identity": "datum.index.delete",
+      "disposition": "pending",
+      "owner": "atproto-datum product owner",
+      "required_artifact": "index-operation-manifest@1",
+      "evidence": "Original 030 product-local index catalog; requires a pinned product declaration"
+    },
+    {
+      "identity": "datum.index.query",
+      "disposition": "pending",
+      "owner": "atproto-datum product owner",
+      "required_artifact": "index-operation-manifest@1",
+      "evidence": "Original 030 product-local index catalog; requires a pinned product declaration"
+    },
+    {
+      "identity": "datum.index.rebuild",
+      "disposition": "pending",
+      "owner": "atproto-datum product owner",
+      "required_artifact": "index-operation-manifest@1",
+      "evidence": "Original 030 product-local index catalog; requires a pinned product declaration"
+    },
+    {
+      "identity": "datum.index.entries_len",
+      "disposition": "pending",
+      "owner": "atproto-datum product owner",
+      "required_artifact": "index-operation-manifest@1",
+      "evidence": "Original 030 product-local index catalog; requires a pinned product declaration"
+    },
+    {
+      "identity": "datum.index.entry_rkey",
+      "disposition": "pending",
+      "owner": "atproto-datum product owner",
+      "required_artifact": "index-operation-manifest@1",
+      "evidence": "Original 030 product-local index catalog; requires a pinned product declaration"
+    },
+    {
+      "identity": "datum.index.entry_key",
+      "disposition": "pending",
+      "owner": "atproto-datum product owner",
+      "required_artifact": "index-operation-manifest@1",
+      "evidence": "Original 030 product-local index catalog; requires a pinned product declaration"
+    }
+  ],
+  "external_operations": [
+    {
+      "identity": "plc.directory.resolveDid",
+      "disposition": "excluded",
+      "owner": "atproto-identity",
+      "required_artifact": "identity-resolution-manifest@1",
+      "evidence": "PLC endpoint and DID document resolution remain outside the official Lexicon XRPC union"
+    },
+    {
+      "identity": "oauth.discovery",
+      "disposition": "excluded",
+      "owner": "SDK auth owner",
+      "required_artifact": "oauth-endpoint-manifest@1",
+      "evidence": "OAuth discovery endpoint remains outside the official Lexicon XRPC union"
+    },
+    {
+      "identity": "oauth.authorization",
+      "disposition": "excluded",
+      "owner": "SDK auth owner",
+      "required_artifact": "oauth-endpoint-manifest@1",
+      "evidence": "OAuth authorization endpoint remains outside the official Lexicon XRPC union"
+    },
+    {
+      "identity": "oauth.token",
+      "disposition": "excluded",
+      "owner": "SDK auth owner",
+      "required_artifact": "oauth-endpoint-manifest@1",
+      "evidence": "OAuth token endpoint remains outside the official Lexicon XRPC union"
+    }
+  ]
+}

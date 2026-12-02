@@ -1,0 +1,409 @@
+use crate::{
+    closure::Closure,
+    failure::{Condition, Failure, Result},
+    input::{self, VerifiedInput},
+    preset::AdmittedPreset,
+};
+use neco_atproto_adapter as adapter;
+use necoherence::{
+    semantic_exchange as wire, semantic_types::SourceIdentity, signature_admission as admission,
+    type_signatures::*,
+};
+use necoherence_generator::renderer::{self, JavaTarget, Target};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn failed(error: impl std::fmt::Debug) -> Failure {
+    Failure::new(
+        "type signatures",
+        Condition::Exchange,
+        "checked signature exchange",
+        format!("{error:?}"),
+    )
+}
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| Failure::new(key, Condition::Schema, "string", value[key].clone()))
+}
+pub fn canonical_bytes(value: &Value) -> Vec<u8> {
+    value.to_string().into_bytes()
+}
+fn canonical_wire(text: &str) -> Result<Vec<u8>> {
+    Ok(canonical_bytes(&input::parse(
+        text.as_bytes(),
+        "signature wire",
+    )?))
+}
+
+pub struct ProductSignature {
+    pub basis: SignatureGenerationBasis,
+    pub exchange: SignatureGenerationInput,
+    pub signature_library: TypeSignatureLibrary,
+    pub adapter_library: adapter::AtAdapterLibrary,
+    pub source_manifest: Value,
+    pub counts: Value,
+}
+impl ProductSignature {
+    pub fn signature_bytes(&self) -> Result<Vec<u8>> {
+        canonical_wire(&wire::encode_type_signatures(&self.signature_library).map_err(failed)?)
+    }
+    pub fn adapter_bytes(&self) -> Result<Vec<u8>> {
+        Ok(canonical_bytes(
+            &serde_json::to_value(&self.adapter_library).map_err(failed)?,
+        ))
+    }
+    pub fn expected_basis(&self) -> ExpectedSignatureBasis {
+        ExpectedSignatureBasis::of_input(&self.exchange)
+    }
+    pub fn basis_bytes(&self) -> Result<Vec<u8>> {
+        canonical_wire(&wire::encode_signature_basis(&self.basis).map_err(failed)?)
+    }
+    pub fn expected_basis_bytes(&self) -> Result<Vec<u8>> {
+        canonical_wire(
+            &wire::encode_expected_signature_basis(&self.expected_basis()).map_err(failed)?,
+        )
+    }
+    pub fn exchange_bytes(&self) -> Result<Vec<u8>> {
+        canonical_wire(&wire::encode_signature_generation(&self.exchange).map_err(failed)?)
+    }
+    pub fn report(&self) -> Result<Value> {
+        Ok(
+            json!({"status":"translated","counts":self.counts,"entrypoints":self.exchange.entrypoints.iter().map(|e|json!({"identity":e.identity,"definition":e.definition})).collect::<Vec<_>>(),"digests":{
+            "signature_library_sha256":input::digest(&self.signature_bytes()?,false),
+            "adapter_library_sha256":input::digest(&self.adapter_bytes()?,false),
+            "basis_sha256":input::digest(&self.basis_bytes()?,false),
+            "expected_basis_sha256":input::digest(&self.expected_basis_bytes()?,false),
+            "exchange_sha256":input::digest(&self.exchange_bytes()?,false),
+            "graph_sha256":self.basis.graph_sha256,"provenance_sha256":self.basis.provenance_sha256,"metadata_sha256":self.basis.metadata_sha256,"entrypoints_sha256":self.basis.entrypoints_sha256,"problem_sha256":self.basis.problem_sha256,"observations_sha256":self.basis.observations_sha256
+        },"source_manifest":self.source_manifest}),
+        )
+    }
+    pub fn json(&self) -> Result<Value> {
+        Ok(
+            json!({"schema":"atproto-product-signature@1","signature_library":input::parse::<Value>(&self.signature_bytes()?,"signatures")?,"adapter_library":input::parse::<Value>(&self.adapter_bytes()?,"adapter")?,"basis":input::parse::<Value>(&self.basis_bytes()?,"basis")?,"expected_basis":input::parse::<Value>(&self.expected_basis_bytes()?,"expected_basis")?,"exchange":input::parse::<Value>(&self.exchange_bytes()?,"exchange")?,"report":self.report()?}),
+        )
+    }
+    pub fn write(&self, output: &Path) -> Result<()> {
+        fs::create_dir_all(output).map_err(failed)?;
+        let exchange_bytes = self.exchange_bytes()?;
+        let exchange_text = std::str::from_utf8(&exchange_bytes).map_err(failed)?;
+        let expected = self.expected_basis();
+        let indices: Vec<(usize, &str)> = self
+            .signature_library
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (index, node.id.as_str()))
+            .collect();
+        let mut files: Vec<(&str, Vec<u8>)> = vec![
+            ("signature-library.json", self.signature_bytes()?),
+            ("adapter-library.json", self.adapter_bytes()?),
+            ("basis.json", self.basis_bytes()?),
+            ("expected-basis.json", self.expected_basis_bytes()?),
+            ("exchange.json", exchange_bytes.clone()),
+            ("report.json", canonical_bytes(&self.report()?)),
+            (
+                "rust-indices.json",
+                serde_json::to_vec(&indices).map_err(failed)?,
+            ),
+        ];
+        for (filename, target) in [
+            ("lexicon.rs", Target::Rust),
+            ("lexicon.py", Target::Python),
+            (
+                "lexicon.ts",
+                Target::TypeScript {
+                    runtime_module: "necoherence".into(),
+                },
+            ),
+            ("lexicon.gleam", Target::Gleam),
+            (
+                "Lexicon.java",
+                Target::Java(JavaTarget {
+                    package_name: "neco.atproto.lexicon".into(),
+                    class_name: "Lexicon".into(),
+                }),
+            ),
+        ] {
+            let rendered =
+                renderer::render_signature_exchange_for(&target, &expected, exchange_text)
+                    .map_err(|err| failed(format!("{filename}: {err:?}")))?;
+            files.push((filename, rendered.into_bytes()));
+        }
+        for (name, bytes) in files {
+            fs::write(output.join(name), bytes).map_err(|e| {
+                Failure::new(name, Condition::Write, "writable output", e.to_string())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+pub fn build_product(
+    verified: &VerifiedInput,
+    closure: &Closure,
+    declaration_path: &Path,
+    preset: &AdmittedPreset,
+) -> Result<ProductSignature> {
+    let identity_rules = &verified.product_manifest["identity_rules"];
+    let library_identity = text(identity_rules, "product_library_identity")?;
+    let library_revision = text(identity_rules, "product_revision")?;
+    if !closure.unresolved.is_empty() {
+        return Err(Failure::new(
+            "closure",
+            Condition::MissingIdentity,
+            "resolved closure",
+            json!(closure.unresolved),
+        ));
+    }
+    let mut documents = Vec::with_capacity(closure.documents.len() + 1);
+    let mut source_manifest = Vec::new();
+    for identity in &closure.documents {
+        let document = verified.documents.get(identity).ok_or_else(|| {
+            Failure::new(
+                identity,
+                Condition::MissingIdentity,
+                "verified document",
+                "absent",
+            )
+        })?;
+        let source = &document.source;
+        documents.push(adapter::SourceDocument {
+            repository: source.repository.clone(),
+            revision: source.revision.clone(),
+            path: source.path.clone(),
+            content_digest: source.sha256.clone(),
+            expected_identity: identity.clone(),
+            bytes: document.utf8.as_bytes().to_vec(),
+        });
+        source_manifest.push(json!({"document_id":identity,"source_kind":"lexicon","repository":source.repository,"revision":source.revision,"path":source.path,"content_digest":source.sha256}));
+    }
+    let manifest_bytes = input::read(&declaration_path.with_file_name("manifest.json"))?;
+    let manifest: Value = input::parse(&manifest_bytes, "product declaration manifest")?;
+    if manifest["schema"] != "lexicon-product-declarations@1" {
+        return Err(Failure::new(
+            "declaration manifest",
+            Condition::Schema,
+            "lexicon-product-declarations@1",
+            manifest["schema"].clone(),
+        ));
+    }
+    let bytes = input::read(declaration_path)?;
+    let declaration: Value = input::parse(&bytes, "product declaration")?;
+    let identity = text(&declaration, "id")?;
+    let filename = declaration_path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .ok_or_else(|| failed("UTF-8 declaration filename"))?;
+    let rows = manifest["files"]
+        .as_array()
+        .ok_or_else(|| failed("declaration rows"))?;
+    let matches: Vec<_> = rows
+        .iter()
+        .filter(|r| r["path"].as_str() == Some(filename))
+        .collect();
+    if matches.len() != 1 {
+        return Err(Failure::new(
+            filename,
+            Condition::MissingIdentity,
+            "one declaration row",
+            json!(matches.len()),
+        ));
+    }
+    let metadata = matches[0];
+    if metadata["document_id"] != identity || metadata["source_kind"] != "product-declaration" {
+        return Err(Failure::new(
+            identity,
+            Condition::DocumentIdentity,
+            "matching product identity and kind",
+            metadata.clone(),
+        ));
+    }
+    let digest = input::digest(&bytes, false);
+    if metadata["sha256"] != digest {
+        return Err(Failure::new(
+            identity,
+            Condition::Sha256Mismatch,
+            metadata["sha256"].clone(),
+            digest,
+        ));
+    }
+    input::validate_inherited(&verified.product_manifest, "product-xrpc", &bytes)?;
+    let declaration_source = input::inherited_source(&verified.product_manifest, "product-xrpc")?;
+    documents.push(adapter::SourceDocument {
+        repository: declaration_source.repository.clone(),
+        revision: declaration_source.revision.clone(),
+        path: declaration_source.path.clone(),
+        content_digest: declaration_source.content_digest.clone(),
+        expected_identity: identity.into(),
+        bytes,
+    });
+    source_manifest.push(json!({"document_id":identity,"source_kind":"product-declaration","source":sources_json(&declaration_source),"metadata":metadata}));
+    let external_path = input::safe_path(
+        declaration_path
+            .parent()
+            .ok_or_else(|| failed("declaration directory"))?,
+        text(&manifest["external_conditions"], "path")?,
+        "external conditions",
+    )?;
+    let external_bytes = input::read(&external_path)?;
+    let external = adapter::decode_external_declarations(&external_bytes).map_err(failed)?;
+    let catalog_source = &manifest["external_conditions"]["source_reference"];
+    if !external
+        .sources
+        .iter()
+        .any(|s| sources_json(s) == *catalog_source)
+    {
+        return Err(Failure::new(
+            "external conditions",
+            Condition::DocumentIdentity,
+            "manifest source reference",
+            catalog_source.clone(),
+        ));
+    }
+    for source in &external.sources {
+        let bound = [
+            &verified.report["source"]["files"],
+            &verified.report["protocol_source"]["files"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .any(|r| {
+            r["repository"] == source.repository
+                && r["revision"] == source.revision
+                && r["path"] == source.path
+                && r["sha256"] == source.content_digest
+        });
+        if !bound {
+            return Err(Failure::new(
+                &source.path,
+                Condition::MissingIdentity,
+                "verified external specification source",
+                sources_json(source),
+            ));
+        }
+    }
+    let auth_source = SourceIdentity {
+        repository: "barineco/neco-atproto".into(),
+        revision: library_revision.into(),
+        path: "codegen/generator/declarations/sdk-selection.json".into(),
+        content_digest: input::digest(&verified.sdk_selection_bytes, false),
+    };
+    let auth_basis = adapter::sdk_selection_auth_basis(&verified.sdk_selection_bytes, &auth_source)
+        .map_err(failed)?;
+    let mut translation = adapter::translate(
+        library_identity,
+        library_revision,
+        &documents,
+        preset.profile(),
+    )
+    .map_err(failed)?;
+    let error_definition = adapter::identity::definition_id(identity, "errorBody");
+    let error_body = translation
+        .definition_types
+        .iter()
+        .find(|d| d.definition == error_definition)
+        .and_then(|d| d.root.clone())
+        .ok_or_else(|| {
+            Failure::new(
+                &error_definition,
+                Condition::MissingIdentity,
+                "error body value definition",
+                "absent",
+            )
+        })?;
+    for source in external.sources.iter().chain([&auth_source]) {
+        if !translation.library.sources.contains(source) {
+            translation.library.sources.push(source.clone());
+        }
+    }
+    let constraints =
+        adapter::load_product_constraints(&manifest_bytes, &translation.library).map_err(failed)?;
+    let entrypoints: Vec<_> = translation
+        .entrypoint_candidates
+        .iter()
+        .filter(|e| e.generate_entrypoint)
+        .map(|e| SignatureEntrypoint {
+            identity: e.identity.clone(),
+            definition: e.definition.clone(),
+        })
+        .collect();
+    let (signature_library, adapter_library) = adapter::assemble_adapter(
+        translation,
+        adapter::AdapterInputs {
+            error_body: Some(error_body),
+            auth_basis,
+            external,
+            constraints,
+        },
+    )
+    .map_err(failed)?;
+    let counts = json!({
+        "closure_documents": closure.documents.len(),
+        "product_documents": documents.len(),
+        "primary_definitions": signature_library.definitions.len(),
+        "group_members": signature_library.groups.iter().map(|g|g.members.len()).sum::<usize>(),
+        "groups": signature_library.groups.len(),
+        "types": signature_library.nodes.len(),
+        "sources": signature_library.sources.len(),
+        "entrypoints": entrypoints.len(),
+        "operations": adapter_library.operations.len(),
+        "subscriptions": adapter_library.subscriptions.len(),
+        "selected_operations": adapter_library.operations.len() + adapter_library.subscriptions.len(),
+        "external_outcomes": adapter_library.operations.iter().map(|o|o.external_outcomes.len()).sum::<usize>()
+    });
+    let selected_finite: std::collections::BTreeSet<_> = verified
+        .operations
+        .iter()
+        .filter(|operation| {
+            operation.sdk_selected
+                && operation.operation_identity != "com.atproto.sync.subscribeRepos"
+        })
+        .map(|operation| operation.operation_identity.as_str())
+        .collect();
+    let generated_finite: std::collections::BTreeSet<_> = adapter_library
+        .operations
+        .iter()
+        .map(|operation| operation.identity.as_str())
+        .collect();
+    if generated_finite != selected_finite {
+        return Err(Failure::new(
+            "product denominator",
+            Condition::Schema,
+            json!({"finite_operations":selected_finite}),
+            counts,
+        ));
+    }
+    check_library(&signature_library).map_err(failed)?;
+    admission::check_type_signatures(&signature_library).map_err(failed)?;
+    let basis =
+        admission::signature_basis(&signature_library, None, &entrypoints).map_err(failed)?;
+    let exchange =
+        admission::assemble_signature_generation(signature_library.clone(), None, entrypoints)
+            .map_err(failed)?;
+    let encoded = wire::encode_signature_generation(&exchange).map_err(failed)?;
+    let decoded = wire::decode_signature_generation(&encoded).map_err(failed)?;
+    let expected_basis = ExpectedSignatureBasis::of_input(&exchange);
+    admission::admit_signature_generation(&expected_basis, decoded).map_err(failed)?;
+    let resolved_sources: Vec<_> = signature_library.sources.iter().map(sources_json).collect();
+    Ok(ProductSignature {
+        basis,
+        exchange,
+        signature_library,
+        adapter_library,
+        source_manifest: json!({"documents":source_manifest,"resolved_sources":resolved_sources,"input":verified.report,"identity_rules":identity_rules,"closure":closure.report(),"selection":input::inherited_path(&verified.product_manifest, "030a-selection")?,"sdk_selection":sources_json(&auth_source),"declaration_manifest_sha256":input::digest(&manifest_bytes,false),"external_sha256":input::digest(&external_bytes,false),"preset":{"path":"codegen/inputs/profile/atproto-data-model/profile.json","trusted_bytes_sha256":input::digest(&preset.selection().trusted_bytes,false),"profile_ref":{"identity":preset.profile().reference.identity,"revision":preset.profile().reference.revision,"content_digest":preset.profile().reference.content_digest},"source_refs":preset.profile().source_refs.iter().map(sources_json).collect::<Vec<_>>()}}),
+        counts,
+    })
+}
+fn sources_json(source: &SourceIdentity) -> Value {
+    json!({"repository":source.repository,"revision":source.revision,"path":source.path,"content_digest":source.content_digest})
+}
+
+pub fn declaration_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../declarations/xrpc.json")
+}

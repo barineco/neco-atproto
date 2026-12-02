@@ -1,0 +1,44 @@
+{
+  "identity": "app.bsky.authCreatePosts",
+  "marker_type": "app.bsky.authCreatePosts@/defs/main",
+  "permissions": [
+    {
+      "declaration": {
+        "kind": "object",
+        "value": [
+          { "key": "type", "value": { "kind": "string", "value": "permission" } },
+          { "key": "resource", "value": { "kind": "string", "value": "rpc" } },
+          { "key": "inheritAud", "value": { "kind": "boolean", "value": true } },
+          { "key": "lxm", "value": { "kind": "array", "value": [
+            { "kind": "string", "value": "app.bsky.video.uploadVideo" },
+            { "kind": "string", "value": "app.bsky.video.getJobStatus" },
+            { "kind": "string", "value": "app.bsky.video.getUploadLimits" }
+          ] } }
+        ]
+      },
+      "reason": { "reason": "known-resource" },
+      "status": "understood",
+      "understood": { "audience": { "kind": "inherit" }, "methods": ["app.bsky.video.getJobStatus", "app.bsky.video.getUploadLimits", "app.bsky.video.uploadVideo"], "resource": "rpc" },
+      "unknown": {}
+    },
+    {
+      "declaration": {
+        "kind": "object",
+        "value": [
+          { "key": "type", "value": { "kind": "string", "value": "permission" } },
+          { "key": "resource", "value": { "kind": "string", "value": "repo" } },
+          { "key": "action", "value": { "kind": "array", "value": [{ "kind": "string", "value": "create" }] } },
+          { "key": "collection", "value": { "kind": "array", "value": [
+            { "kind": "string", "value": "app.bsky.feed.post" },
+            { "kind": "string", "value": "app.bsky.feed.postgate" },
+            { "kind": "string", "value": "app.bsky.feed.threadgate" }
+          ] } }
+        ]
+      },
+      "reason": { "reason": "known-resource" },
+      "status": "understood",
+      "understood": { "actions": ["create"], "collections": ["app.bsky.feed.post", "app.bsky.feed.postgate", "app.bsky.feed.threadgate"], "resource": "repo" },
+      "unknown": {}
+    }
+  ]
+}

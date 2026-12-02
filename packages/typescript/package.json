@@ -1,0 +1,40 @@
+{
+  "name": "neco-atproto",
+  "version": "0.1.0",
+  "description": "AT Protocol Lexicon types, codecs, DRISL/CAR, permission sets, and goal catalog for TypeScript",
+  "license": "MIT",
+  "homepage": "https://github.com/barineco/neco-atproto",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/barineco/neco-atproto.git",
+    "directory": "packages/typescript"
+  },
+  "type": "module",
+  "main": "./dist/lib.js",
+  "types": "./dist/lib.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/lib.d.ts",
+      "import": "./dist/lib.js",
+      "default": "./dist/lib.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "README-ja.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node --input-type=module -e \"import { copyFileSync } from 'node:fs'; copyFileSync('src/goals_catalog.json.gz', 'dist/goals_catalog.json.gz')\"",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "necoherence": "0.3.0",
+    "necoherence-http-adapter": "0.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0",
+    "vitest": "^2.1.8"
+  }
+}

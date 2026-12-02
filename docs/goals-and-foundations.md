@@ -1,0 +1,89 @@
+# ゴール・レシピと基盤構成
+
+[文書一覧](README.md) | [neco-atproto の概要](../README-ja.md)
+
+五言語 SDK が共有するゴールとレシピの仕組み、およびその基盤である [necoherence](https://github.com/barineco/necoherence) と [neco-quotient](https://github.com/barineco/neco-quotient) との関係を示します。
+
+## ゴールとレシピ
+
+**ゴール**は、呼び出し元が達成したい目的を表す識別子です。単一の XRPC 操作へそのまま対応するゴールのほか、複数の操作や経路を束ねる複合ゴールがあります。
+
+**レシピ**は、あるゴールを達成するために型付きの操作呼び出し ( サイト ) を接続した検証済みの実行計画です。同一のゴールに対して、利用者がすでにセッションを保持しているかどうかなど前提状態が異なる複数のレシピが存在する場合があります。
+
+### 複合ゴールとレシピの例
+
+複合ゴールでは、次のように前提条件に応じたレシピから操作を直列に接続します。
+
+```text
+profile.current
+  profile.current.with-login:   createSession -> getProfile
+  profile.current.with-session: getProfile (既存セッションを利用)
+
+session.current
+  session.current.acquire:      createSession
+  session.current.refresh:      refreshSession
+
+video.status
+  video.upload.status:          createSession -> getServiceAuth -> uploadVideo -> getJobStatus
+```
+
+### 入力ポートと実行前検査
+
+各レシピは、必要な入力ポート ( 呼び出し元の値・選択中セッション・動画契約 ) と実行対象のサイト一覧を記述子として持ちます。実行系は通信を始める前に入力ポートと認証条件を検査し、不足がある場合は `NeedsInput` として不足項目を返します。
+
+### 五言語共通のカタログ
+
+検証済みの合成結果と型シグニチャは `goals_catalog.json.gz` ( スキーマ `atproto-goal-catalog@2` ) に格納され、五言語すべての SDK パッケージへ同梱されます。各言語のランタイムが同じカタログを読み込んで実行するため、同じゴールとレシピに対して言語間で一致する検証と通信手順を得られます。
+
+## necoherence と neco-quotient との関係
+
+型検証・コード生成・ゴール実行は、次の三層で構成されます。
+
+```mermaid
+graph LR
+    NQ["neco-quotient<br/>商・証明書照合・正規符号化・保持判定"]
+    NH["necoherence<br/>型検証・合成ソルバー・五言語生成・実行基盤"]
+    NHA["necoherence-http-adapter<br/>各言語の HTTP 副作用実行"]
+    NA["neco-atproto<br/>AT Protocol 実装・PDS・リレー・CLI・五言語 SDK"]
+
+    NQ --> NH
+    NH --> NHA
+    NH --> NA
+    NHA --> NA
+```
+
+各プロジェクトの役割は次のとおりです。
+
+| プロジェクト | 設計時の役割 | 実行時の役割 |
+|---|---|---|
+| [neco-quotient](https://github.com/barineco/neco-quotient) | Lean で検証した商・証明書・保持判定・正規符号化の基盤を提供 | 証明書照合、残余記録の正規符号化、およびデータ保持判定を基盤内部で実行 |
+| [necoherence](https://github.com/barineco/necoherence) | 型シグニチャ検証、ゴール導出木の探索・検証、五言語コード生成を実行 | カタログ受け入れ検証、値検証、および合成計画の実行状態機械を提供 |
+| `neco-atproto` | スキーマの解析、型シグニチャ変換、ゴールカタログと五言語向け出力の生成 | プロトコル層・PDS・リレー・CLI と、生成済み五言語パッケージを提供 |
+
+実行時に直接呼び出す外部基盤は `necoherence` および各言語の HTTP アダプターです。最下層の `neco-quotient` は実行時には基盤内部で消費され、証明書の照合、検証残余の正規符号化、およびデータ保持判定を担います。
+
+設計時のみ、生成器クレート `neco-atproto-generator` が `neco-quotient-certificate` を直接参照して精密化結果を検証します。
+
+## 設計時と実行時の流れ
+
+### 設計時 ( コード生成とゴール合成 )
+
+設計時の生成手順は次の流れで進みます。
+
+1. クレート `neco-atproto-adapter` が upstream の Lexicon 文書を厳密な数値・キー表現のまま読み込み、型シグニチャと AT 固有の宣言へ変換
+2. クレート `neco-atproto-generator` が型依存の閉包を収集し、`necoherence-composition-solver` で各ゴールの導出木を探索・検証
+3. 生成ツール `necoherence-generator` が検証済みシグニチャと宣言ダイジェストから五言語の型・コーデック・アダプターおよび `goals_catalog.json.gz` を生成
+
+### 実行時 ( 受け入れ検証と通信駆動 )
+
+実行時は次の流れで検証と通信を行います。
+
+1. 各言語のパッケージがカタログと型シグニチャを `necoherence` ランタイムへ渡し、宣言ダイジェストと証明書 ( 内部で `neco-quotient` を使用 ) を照合して計画を受け入れ
+2. 実行状態機械がレシピを進行させ、通信が必要な地点でリクエスト指示を返却。各言語の HTTP アダプターが通信を実行し、応答や障害の観測結果を状態機械へ返して次の段階へ遷移
+3. 通信試行や動的受入における一時データの保持・消去判定、および検証残余の正規バイト列化は、`necoherence` 経由で `neco-quotient` の規則を適用
+
+## 関連文書
+
+- [構成と依存関係](architecture.md): ワークスペース内のクレート依存方向と外部基盤
+- [Lexicon のコード生成](codegen.md): 入力スキーマの範囲、外部 upstream ファイルの取得、再生成手順
+- [五言語 SDK の対応](languages.md): 各言語のモジュール対応表と実行環境要件

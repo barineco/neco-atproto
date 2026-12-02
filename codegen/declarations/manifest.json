@@ -1,0 +1,36 @@
+{
+  "schema": "lexicon-product-declarations@1",
+  "files": [
+    {
+      "path": "xrpc.json",
+      "document_id": "neco.atproto.xrpc",
+      "sha256": "d9a9c3c6acb6d81588b1695d90de860b2b16405960d1cdc10844f1a22b1991b9",
+      "source_kind": "product-declaration",
+      "provenance": {
+        "repository": "bluesky-social/atproto-website",
+        "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+        "path": "src/app/[locale]/specs/xrpc/en.mdx",
+        "lines": [25, 32]
+      },
+      "at_constraints": [
+        {
+          "pointer": "/defs/errorBody/properties/error",
+          "condition": "ASCII without whitespace",
+          "source_lines": [29, 29],
+          "owner": "wire codec",
+          "reason": "Lexicon string vocabulary has no arbitrary character predicate"
+        }
+      ]
+    }
+  ],
+  "external_conditions": {
+    "path": "external-conditions.json",
+    "schema": "atproto-external-conditions@1",
+    "source_reference": {
+      "repository": "bluesky-social/atproto-website",
+      "revision": "ad5b0c7e299ac5f749f656d02f5a3e66895e6e15",
+      "path": "src/app/[locale]/specs/xrpc/en.mdx",
+      "content_digest": "bb05bbeb32250f04dd4d301f4752deaeae52ccb81e2c81188e20a0446bd81652"
+    }
+  }
+}

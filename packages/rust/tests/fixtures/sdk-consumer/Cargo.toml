@@ -1,0 +1,11 @@
+[package]
+name = "sdk-consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+neco-atproto = { path = "../../.." }
+neco-atproto-xrpc = { path = "../../../../../protocol/xrpc" }
+necoherence = "0.3.2"
+
+[workspace]

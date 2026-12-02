@@ -1,0 +1,774 @@
+//! Protocol-independent terminal interaction building blocks for repository CLIs.
+
+mod output;
+pub use output::{InterruptibleOutput, OutputEvent};
+
+use std::{
+    fmt,
+    io::{self, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
+    thread::{self, JoinHandle},
+};
+
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    Value(String),
+    Interrupted,
+    EndOfInput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirmation {
+    Confirmed,
+    Cancelled,
+    Interrupted,
+    EndOfInput,
+}
+
+pub fn parse_yn(event: InputEvent) -> Confirmation {
+    match event {
+        InputEvent::Value(value) => {
+            if matches!(value.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                Confirmation::Confirmed
+            } else {
+                Confirmation::Cancelled
+            }
+        }
+        InputEvent::Interrupted => Confirmation::Interrupted,
+        InputEvent::EndOfInput => Confirmation::EndOfInput,
+    }
+}
+
+pub fn stdin_is_terminal() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub fn split_shell_words(line: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    } else {
+                        return Err("unterminated escape in double-quoted string".into());
+                    }
+                }
+                _ => current.push(ch),
+            },
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                '\\' => {
+                    in_word = true;
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    } else {
+                        return Err("trailing backslash".into());
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    in_word = true;
+                    current.push(ch);
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quoted string".into());
+    }
+    if in_word {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputFailure {
+    PromptWrite,
+    Descriptor,
+    TerminalMode,
+    Poll,
+    PollError,
+    PollInvalid,
+    Read,
+    InvalidUtf8,
+    WorkerStopped,
+    WorkerPanicked,
+}
+
+impl fmt::Display for InputFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::PromptWrite => "terminal prompt cannot be written",
+            Self::Descriptor => "terminal descriptor cannot be opened",
+            Self::TerminalMode => "terminal mode cannot be changed",
+            Self::Poll => "terminal input poll failed",
+            Self::PollError => "terminal input reported an error",
+            Self::PollInvalid => "terminal input descriptor is invalid",
+            Self::Read => "terminal input cannot be read",
+            Self::InvalidUtf8 => "terminal input is not valid UTF-8",
+            Self::WorkerStopped => "terminal input worker stopped",
+            Self::WorkerPanicked => "terminal input worker panicked",
+        };
+        formatter.write_str(message)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProcessResult<T, E> {
+    Completed(T),
+    Interrupted,
+    Failed(E),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplDecision {
+    Continue,
+    Exit,
+}
+pub fn lifecycle(operation: &str, message: &str) -> String {
+    format!("{operation}: {message}")
+}
+
+enum InputRequest {
+    ReadVisible {
+        prompt: String,
+        reply: mpsc::Sender<Result<InputEvent, InputFailure>>,
+    },
+    ReadVisibleStderr {
+        prompt: String,
+        reply: mpsc::Sender<Result<InputEvent, InputFailure>>,
+    },
+    ReadHidden {
+        prompt: String,
+        reply: mpsc::Sender<Result<InputEvent, InputFailure>>,
+    },
+    Shutdown,
+}
+
+pub struct ReplContext {
+    sender: mpsc::Sender<InputRequest>,
+}
+impl ReplContext {
+    pub fn read_visible_line(&mut self, prompt: &str) -> Result<InputEvent, InputFailure> {
+        request(&self.sender, |reply| InputRequest::ReadVisible {
+            prompt: prompt.into(),
+            reply,
+        })
+    }
+    pub fn read_hidden_secret(&mut self, prompt: &str) -> Result<InputEvent, InputFailure> {
+        request(&self.sender, |reply| InputRequest::ReadHidden {
+            prompt: prompt.into(),
+            reply,
+        })
+    }
+    pub fn confirm_yn(&mut self, prompt: &str) -> Result<Confirmation, InputFailure> {
+        request(&self.sender, |reply| InputRequest::ReadVisibleStderr {
+            prompt: prompt.into(),
+            reply,
+        })
+        .map(parse_yn)
+    }
+}
+
+pub fn run_repl(
+    prompt: &str,
+    mut command: impl FnMut(InputEvent, &mut ReplContext) -> Result<ReplDecision, String>,
+) -> Result<(), String> {
+    let mut worker = InputWorker::start().map_err(|error| error.to_string())?;
+    let result = {
+        let mut context = ReplContext {
+            sender: worker.sender.clone(),
+        };
+        loop {
+            match worker.read_visible_line(prompt) {
+                Ok(InputEvent::Value(value)) if value.trim().is_empty() => continue,
+                Ok(event) => {
+                    if command(event, &mut context)? == ReplDecision::Exit {
+                        break Ok(());
+                    }
+                }
+                Err(error) => {
+                    writeln!(io::stderr().lock(), "input: {error}")
+                        .map_err(|_| "repl error cannot be written")?;
+                }
+            }
+        }
+    };
+    worker.shutdown().map_err(|error| error.to_string())?;
+    result
+}
+
+pub fn read_visible_line(prompt: &str) -> Result<InputEvent, InputFailure> {
+    let mut worker = InputWorker::start()?;
+    let result = worker.read_visible_line(prompt);
+    worker.shutdown()?;
+    result
+}
+pub fn read_hidden_secret(prompt: &str) -> Result<InputEvent, InputFailure> {
+    let mut worker = InputWorker::start()?;
+    let result = worker.read_hidden_secret(prompt);
+    worker.shutdown()?;
+    result
+}
+pub fn confirm_yn(prompt: &str) -> Result<Confirmation, InputFailure> {
+    let mut worker = InputWorker::start()?;
+    let result = worker.read_visible_stderr(prompt);
+    worker.shutdown()?;
+    result.map(parse_yn)
+}
+
+struct InputWorker {
+    sender: mpsc::Sender<InputRequest>,
+    join: Option<JoinHandle<()>>,
+}
+impl InputWorker {
+    fn start() -> Result<Self, InputFailure> {
+        let fd = duplicate_stdin()?;
+        let (sender, receiver) = mpsc::channel();
+        Ok(Self {
+            sender,
+            join: Some(thread::spawn(move || worker_loop(receiver, fd))),
+        })
+    }
+    fn read_visible_line(&mut self, prompt: &str) -> Result<InputEvent, InputFailure> {
+        request(&self.sender, |reply| InputRequest::ReadVisible {
+            prompt: prompt.into(),
+            reply,
+        })
+    }
+    fn read_visible_stderr(&mut self, prompt: &str) -> Result<InputEvent, InputFailure> {
+        request(&self.sender, |reply| InputRequest::ReadVisibleStderr {
+            prompt: prompt.into(),
+            reply,
+        })
+    }
+    fn read_hidden_secret(&mut self, prompt: &str) -> Result<InputEvent, InputFailure> {
+        request(&self.sender, |reply| InputRequest::ReadHidden {
+            prompt: prompt.into(),
+            reply,
+        })
+    }
+    fn shutdown(&mut self) -> Result<(), InputFailure> {
+        let _ = self.sender.send(InputRequest::Shutdown);
+        if let Some(join) = self.join.take() {
+            join.join().map_err(|_| InputFailure::WorkerPanicked)?;
+        }
+        Ok(())
+    }
+}
+impl Drop for InputWorker {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+fn request(
+    sender: &mpsc::Sender<InputRequest>,
+    request: impl FnOnce(mpsc::Sender<Result<InputEvent, InputFailure>>) -> InputRequest,
+) -> Result<InputEvent, InputFailure> {
+    let (reply, response) = mpsc::channel();
+    sender
+        .send(request(reply))
+        .map_err(|_| InputFailure::WorkerStopped)?;
+    response.recv().map_err(|_| InputFailure::WorkerStopped)?
+}
+fn worker_loop(receiver: mpsc::Receiver<InputRequest>, stdin: InputDescriptor) {
+    while let Ok(request) = receiver.recv() {
+        match request {
+            InputRequest::Shutdown => return,
+            InputRequest::ReadVisible { prompt, reply } => {
+                let _ = reply.send(read_terminal(&prompt, false, false, stdin.raw_fd()));
+            }
+            InputRequest::ReadVisibleStderr { prompt, reply } => {
+                let _ = reply.send(read_terminal(&prompt, false, true, stdin.raw_fd()));
+            }
+            InputRequest::ReadHidden { prompt, reply } => {
+                let _ = reply.send(read_terminal(&prompt, true, false, stdin.raw_fd()));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+type InputDescriptor = OwnedFd;
+#[cfg(not(unix))]
+struct InputDescriptor;
+
+#[cfg(unix)]
+fn duplicate_stdin() -> Result<InputDescriptor, InputFailure> {
+    let fd = unsafe { libc::dup(libc::STDIN_FILENO) };
+    if fd < 0 {
+        Err(InputFailure::Descriptor)
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+#[cfg(not(unix))]
+fn duplicate_stdin() -> Result<InputDescriptor, InputFailure> {
+    Ok(InputDescriptor)
+}
+
+#[cfg(unix)]
+trait RawInputDescriptor {
+    fn raw_fd(&self) -> libc::c_int;
+}
+#[cfg(unix)]
+impl RawInputDescriptor for InputDescriptor {
+    fn raw_fd(&self) -> libc::c_int {
+        self.as_raw_fd()
+    }
+}
+#[cfg(not(unix))]
+trait RawInputDescriptor {
+    fn raw_fd(&self) -> libc::c_int;
+}
+#[cfg(not(unix))]
+impl RawInputDescriptor for InputDescriptor {
+    fn raw_fd(&self) -> libc::c_int {
+        -1
+    }
+}
+
+#[cfg(unix)]
+fn read_terminal(
+    prompt: &str,
+    hidden: bool,
+    to_stderr: bool,
+    fd: libc::c_int,
+) -> Result<InputEvent, InputFailure> {
+    let write_prompt = |bytes: &[u8]| -> Result<(), InputFailure> {
+        if to_stderr {
+            let mut output = io::stderr().lock();
+            output
+                .write_all(bytes)
+                .and_then(|()| output.flush())
+                .map_err(|_| InputFailure::PromptWrite)
+        } else {
+            let mut output = io::stdout().lock();
+            output
+                .write_all(bytes)
+                .and_then(|()| output.flush())
+                .map_err(|_| InputFailure::PromptWrite)
+        }
+    };
+    write_prompt(prompt.as_bytes())?;
+    let result = if hidden {
+        read_hidden_fd(fd)
+    } else {
+        read_bytes(fd)
+    };
+    if hidden && matches!(result, Ok(InputEvent::Value(_))) {
+        write_prompt(b"\n")?;
+    }
+    result
+}
+#[cfg(not(unix))]
+fn read_terminal(_: &str, _: bool, _: bool, _: i32) -> Result<InputEvent, InputFailure> {
+    Err(InputFailure::Descriptor)
+}
+#[cfg(unix)]
+fn read_hidden_fd(fd: libc::c_int) -> Result<InputEvent, InputFailure> {
+    let _guard = TerminalModeGuard::hide_echo(fd)?;
+    read_bytes(fd)
+}
+#[cfg(unix)]
+fn poll_ready_for_read(revents: libc::c_short) -> Result<bool, InputFailure> {
+    if (revents & libc::POLLNVAL) != 0 {
+        Err(InputFailure::PollInvalid)
+    } else if (revents & libc::POLLERR) != 0 {
+        Err(InputFailure::PollError)
+    } else if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+        Ok(true)
+    } else {
+        Err(InputFailure::PollError)
+    }
+}
+#[cfg(unix)]
+fn input_is_eof_character_device(fd: libc::c_int) -> Result<bool, InputFailure> {
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut status) } != 0 {
+        return Err(InputFailure::Descriptor);
+    }
+    Ok((status.st_mode & libc::S_IFMT) == libc::S_IFCHR && unsafe { libc::isatty(fd) } == 0)
+}
+#[cfg(unix)]
+fn read_bytes(fd: libc::c_int) -> Result<InputEvent, InputFailure> {
+    let eof_character_device = input_is_eof_character_device(fd)?;
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let requested = Arc::clone(&interrupted);
+    let _guard = on_interrupt(move || requested.store(true, Ordering::Release))
+        .map_err(|_| InputFailure::WorkerStopped)?;
+    let mut value = Vec::new();
+    loop {
+        if interrupted.load(Ordering::Acquire) {
+            return Ok(InputEvent::Interrupted);
+        }
+        let mut byte = 0u8;
+        if !eof_character_device {
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, 50) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(InputFailure::Poll);
+            }
+            if ready == 0 {
+                continue;
+            }
+            poll_ready_for_read(pollfd.revents)?;
+        }
+        let read = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if read == 0 {
+            return Ok(InputEvent::EndOfInput);
+        }
+        if read < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(InputFailure::Read);
+        }
+        match byte {
+            b'\n' => {
+                return String::from_utf8(value)
+                    .map(InputEvent::Value)
+                    .map_err(|_| InputFailure::InvalidUtf8)
+            }
+            b'\r' => {}
+            8 | 127 => {
+                value.pop();
+            }
+            _ => value.push(byte),
+        }
+    }
+}
+#[cfg(unix)]
+struct TerminalModeGuard {
+    fd: libc::c_int,
+    saved: libc::termios,
+}
+#[cfg(unix)]
+impl TerminalModeGuard {
+    fn hide_echo(fd: libc::c_int) -> Result<Self, InputFailure> {
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
+            return Err(InputFailure::TerminalMode);
+        }
+        let mut hidden = saved;
+        hidden.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
+            return Err(InputFailure::TerminalMode);
+        }
+        Ok(Self { fd, saved })
+    }
+}
+#[cfg(unix)]
+impl Drop for TerminalModeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
+type Callback = Arc<dyn Fn() + Send + Sync + 'static>;
+static CALLBACK: OnceLock<Mutex<Option<Callback>>> = OnceLock::new();
+static HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
+pub struct InterruptGuard {
+    active: bool,
+}
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        if self.active {
+            *callback_slot()
+                .lock()
+                .expect("interrupt callback mutex poisoned") = None;
+            self.active = false;
+        }
+    }
+}
+pub fn on_interrupt(callback: impl Fn() + Send + Sync + 'static) -> Result<InterruptGuard, String> {
+    ensure_handler()?;
+    let mut slot = callback_slot()
+        .lock()
+        .expect("interrupt callback mutex poisoned");
+    if slot.is_some() {
+        return Err("another interruptible command is already running".into());
+    }
+    *slot = Some(Arc::new(callback));
+    Ok(InterruptGuard { active: true })
+}
+pub fn interruptible<T, E>(
+    operation: impl FnOnce(Arc<AtomicBool>) -> Result<T, E>,
+) -> Result<ProcessResult<T, E>, String> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let requested = Arc::clone(&interrupted);
+    let guard = on_interrupt(move || requested.store(true, Ordering::Release))?;
+    let result = operation(Arc::clone(&interrupted));
+    drop(guard);
+    if interrupted.load(Ordering::Acquire) {
+        Ok(ProcessResult::Interrupted)
+    } else {
+        Ok(match result {
+            Ok(value) => ProcessResult::Completed(value),
+            Err(error) => ProcessResult::Failed(error),
+        })
+    }
+}
+fn callback_slot() -> &'static Mutex<Option<Callback>> {
+    CALLBACK.get_or_init(|| Mutex::new(None))
+}
+fn ensure_handler() -> Result<(), String> {
+    HANDLER
+        .get_or_init(|| {
+            ctrlc::set_handler(|| {
+                if let Some(callback) = callback_slot()
+                    .lock()
+                    .expect("interrupt callback mutex poisoned")
+                    .as_ref()
+                    .map(Arc::clone)
+                {
+                    callback();
+                }
+            })
+            .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+        .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_yn, split_shell_words, Confirmation};
+    #[cfg(unix)]
+    use super::{
+        poll_ready_for_read, read_bytes, read_hidden_fd, worker_loop, InputEvent, InputFailure,
+        InputRequest, TerminalModeGuard,
+    };
+    #[cfg(unix)]
+    use std::os::fd::FromRawFd;
+    #[cfg(unix)]
+    use std::{
+        sync::{mpsc, Mutex, OnceLock},
+        thread,
+    };
+
+    #[cfg(unix)]
+    fn input_test_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pollin_with_hangup_still_reads_the_first_byte() {
+        assert_eq!(poll_ready_for_read(libc::POLLIN | libc::POLLHUP), Ok(true));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pure_hangup_is_ready_for_read() {
+        assert_eq!(poll_ready_for_read(libc::POLLHUP), Ok(true));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn poll_error_is_an_input_failure() {
+        assert_eq!(
+            poll_ready_for_read(libc::POLLERR),
+            Err(InputFailure::PollError)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn invalid_poll_descriptor_is_an_input_failure() {
+        assert_eq!(
+            poll_ready_for_read(libc::POLLNVAL),
+            Err(InputFailure::PollInvalid)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_eof_is_end_of_input() {
+        let _lock = input_test_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        unsafe {
+            let mut pipe = [-1; 2];
+            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+            libc::close(pipe[1]);
+            assert_eq!(read_bytes(pipe[0]), Ok(InputEvent::EndOfInput));
+            libc::close(pipe[0]);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn null_device_eof_is_end_of_input() {
+        let _lock = input_test_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        unsafe {
+            let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+            assert!(fd >= 0);
+            assert_eq!(read_bytes(fd), Ok(InputEvent::EndOfInput));
+            libc::close(fd);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn worker_returns_to_its_event_loop_after_eof() {
+        let _lock = input_test_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        unsafe {
+            let mut pipe = [-1; 2];
+            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+            libc::close(pipe[1]);
+            let stdin = std::os::fd::OwnedFd::from_raw_fd(pipe[0]);
+            let (sender, receiver) = mpsc::channel();
+            let worker = thread::spawn(move || worker_loop(receiver, stdin));
+            let (reply, response) = mpsc::channel();
+            sender
+                .send(InputRequest::ReadVisible {
+                    prompt: String::new(),
+                    reply,
+                })
+                .unwrap();
+            assert_eq!(response.recv().unwrap(), Ok(InputEvent::EndOfInput));
+            sender.send(InputRequest::Shutdown).unwrap();
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hidden_input_non_terminal_is_a_terminal_mode_failure() {
+        unsafe {
+            let mut pipe = [-1; 2];
+            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+            assert_eq!(read_hidden_fd(pipe[0]), Err(InputFailure::TerminalMode));
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn terminal_mode_guard_restores_attributes() {
+        unsafe {
+            let mut master = -1;
+            let mut slave = -1;
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            let mut before: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave, &mut before), 0);
+            {
+                let _guard = TerminalModeGuard::hide_echo(slave).unwrap();
+            }
+            let mut after: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave, &mut after), 0);
+            assert_eq!(before.c_lflag, after.c_lflag);
+            libc::close(master);
+            libc::close(slave);
+        }
+    }
+
+    #[test]
+    fn parse_yn_defaults_to_cancel_and_accepts_yes() {
+        assert_eq!(
+            parse_yn(InputEvent::Value("y".into())),
+            Confirmation::Confirmed
+        );
+        assert_eq!(
+            parse_yn(InputEvent::Value("Y".into())),
+            Confirmation::Confirmed
+        );
+        assert_eq!(
+            parse_yn(InputEvent::Value(" yes ".into())),
+            Confirmation::Confirmed
+        );
+        assert_eq!(
+            parse_yn(InputEvent::Value("".into())),
+            Confirmation::Cancelled
+        );
+        assert_eq!(
+            parse_yn(InputEvent::Value("n".into())),
+            Confirmation::Cancelled
+        );
+        assert_eq!(
+            parse_yn(InputEvent::Value("nope".into())),
+            Confirmation::Cancelled
+        );
+        assert_eq!(parse_yn(InputEvent::Interrupted), Confirmation::Interrupted);
+        assert_eq!(parse_yn(InputEvent::EndOfInput), Confirmation::EndOfInput);
+    }
+
+    #[test]
+    fn split_shell_words_handles_quotes_and_escapes() {
+        assert_eq!(
+            split_shell_words(r#"post "hello world" --yes"#).unwrap(),
+            vec!["post", "hello world", "--yes"]
+        );
+        assert_eq!(
+            split_shell_words("post 'quoted \"inner\" text'").unwrap(),
+            vec!["post", "quoted \"inner\" text"]
+        );
+        assert_eq!(
+            split_shell_words(r#"post hello\ world"#).unwrap(),
+            vec!["post", "hello world"]
+        );
+        assert!(split_shell_words("post \"unterminated").is_err());
+    }
+}

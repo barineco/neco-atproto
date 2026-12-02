@@ -1,0 +1,219 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XrpcRouteMethod {
+    Get,
+    Post,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XrpcRouteAuth {
+    None,
+    Access,
+    Refresh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XrpcRouteSpec {
+    pub nsid: &'static str,
+    pub method: XrpcRouteMethod,
+    pub auth: XrpcRouteAuth,
+}
+
+pub(crate) const XRPC_ROUTES: &[XrpcRouteSpec] = &[
+    route(
+        "app.bsky.actor.getPreferences",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "app.bsky.actor.getProfile",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "app.bsky.actor.putPreferences",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "app.bsky.feed.getAuthorFeed",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "app.bsky.feed.getTimeline",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "app.bsky.feed.getPostThread",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "app.bsky.notification.listNotifications",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.identity.getRecommendedDidCredentials",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.identity.requestPlcOperationSignature",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.identity.resolveHandle",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.identity.signPlcOperation",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.identity.submitPlcOperation",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.repo.createRecord",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.repo.deleteRecord",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.repo.describeRepo",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.repo.getRecord",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.repo.listRecords",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.repo.putRecord",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.repo.applyWrites",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.repo.uploadBlob",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.repo.importRepo",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.repo.listMissingBlobs",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.server.createAccount",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.server.reserveSigningKey",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.server.createSession",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.server.activateAccount",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.server.deactivateAccount",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.server.deleteAccount",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.server.checkAccountStatus",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.server.requestAccountDelete",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.server.deleteSession",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Refresh,
+    ),
+    route(
+        "com.atproto.server.describeServer",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.server.getSession",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::Access,
+    ),
+    route(
+        "com.atproto.server.refreshSession",
+        XrpcRouteMethod::Post,
+        XrpcRouteAuth::Refresh,
+    ),
+    route(
+        "com.atproto.sync.getBlob",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.sync.getRepo",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+    route(
+        "com.atproto.sync.getRecord",
+        XrpcRouteMethod::Get,
+        XrpcRouteAuth::None,
+    ),
+];
+
+const fn route(nsid: &'static str, method: XrpcRouteMethod, auth: XrpcRouteAuth) -> XrpcRouteSpec {
+    XrpcRouteSpec { nsid, method, auth }
+}
+
+pub(crate) fn routes() -> &'static [XrpcRouteSpec] {
+    XRPC_ROUTES
+}
+
+pub fn xrpc_route_table() -> &'static [XrpcRouteSpec] {
+    XRPC_ROUTES
+}
