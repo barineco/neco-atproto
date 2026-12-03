@@ -56,7 +56,7 @@ Detailed Japanese documentation is available under `docs/`:
 
 - [Architecture and dependencies](docs/architecture.md): layer responsibilities, crate dependency graph, and crates.io vs workspace-built crates
 - [Terminology](docs/terminology.md): definitions of goals/recipes, DRISL, CAR, MST, permission sets, and server components
-- [Goals, recipes, and foundations](docs/goals-and-foundations.md): how goals and recipes work and how neco-atproto builds on necoherence and neco-quotient
+- [Goals, recipes, and foundations](docs/goals-and-foundations.md): how goals and recipes work, how neco-atproto builds on necoherence and neco-quotient, and how it relates to the archived Laplan concept
 - [Five-language SDK correspondence](docs/languages.md): module matrix, runtime requirements, and Rust-specific extensions
 - [Lexicon code generation](docs/codegen.md): Lexicon scope, hash-verified on-demand upstream fetching, and generated outputs
 - [PDS specification](docs/pds.md): HTTP XRPC routes, schema v6 persistence, firehose replay, imports, and PLC updates

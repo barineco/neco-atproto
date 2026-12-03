@@ -56,7 +56,7 @@ AT Protocol のプロトコル実装、PDS とリレー、コマンドライン�
 
 - [構成と依存関係](docs/architecture.md): 各層の責務、依存グラフ、crates.io 登録対象とリポジトリ内ビルドの区分
 - [用語索引](docs/terminology.md): ゴール・レシピ、DRISL、CAR、MST、権限集合など主要概念の定義
-- [ゴール・レシピと基盤構成](docs/goals-and-foundations.md): ゴールとレシピの仕組み、および necoherence・neco-quotient との関係
+- [ゴール・レシピと基盤構成](docs/goals-and-foundations.md): ゴールとレシピの仕組み、基盤 necoherence・neco-quotient との関係、およびアーカイブ済み初期構想 ( Laplan ) との関係
 - [五言語 SDK の対応](docs/languages.md): モジュール対応表、実行環境要件、および Rust 固有拡張との境界
 - [Lexicon のコード生成](docs/codegen.md): 対象スキーマの範囲、外部 upstream ファイルの取得手順、生成物の一覧
 - [PDS の仕様](docs/pds.md): エンドポイント一覧、永続スキーマ版 6、および PLC 更新と firehose 再送
