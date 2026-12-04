@@ -1,9 +1,12 @@
 import gzip
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 from sdk_render import native_sdk_bindings
+
+CATALOG_REF_KEY = "$catalog_ref"
 
 
 def ident(value):
@@ -14,7 +17,86 @@ def variant(value):
     return "".join(part[:1].upper() + part[1:] for part in re.split(r"[^A-Za-z0-9]+", value) if part)
 
 
-def build_catalog_bundle(catalog, compositions: Path, signature) -> bytes:
+def _assert_no_catalog_ref(obj) -> None:
+    if isinstance(obj, dict):
+        if CATALOG_REF_KEY in obj:
+            raise ValueError(f"reserved key {CATALOG_REF_KEY} appeared in catalog payload")
+        for v in obj.values():
+            _assert_no_catalog_ref(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            _assert_no_catalog_ref(v)
+
+
+def normalize_recipes_dag(recipes: list[dict]) -> tuple[list[dict], list[dict]]:
+    _assert_no_catalog_ref(recipes)
+    nodes: list[dict] = []
+    node_idx: dict[str, int] = {}
+    use_count: Counter[int] = Counter()
+
+    def build_dag(obj):
+        if isinstance(obj, list):
+            return [build_dag(v) for v in obj]
+        if isinstance(obj, dict):
+            res = {k: build_dag(v) for k, v in obj.items()}
+            key = json.dumps(res, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            nid = node_idx.get(key)
+            if nid is None:
+                nid = len(nodes)
+                node_idx[key] = nid
+                nodes.append(res)
+            use_count[nid] += 1
+            return ("__NODE__", nid)
+        return obj
+
+    dag_roots = [
+        {
+            **recipe,
+            "arguments": build_dag(recipe["arguments"]),
+            "sites": build_dag(recipe["sites"]),
+            "basis": build_dag(recipe["basis"]),
+            "expected_basis": build_dag(recipe["expected_basis"]),
+            "composition": build_dag(recipe["composition"]),
+        }
+        for recipe in recipes
+    ]
+
+    shared_map: dict[int, int] = {}
+    shared_table: list[dict] = []
+
+    def emit_obj(obj):
+        if isinstance(obj, tuple) and len(obj) == 2 and obj[0] == "__NODE__":
+            nid = obj[1]
+            if nid in shared_map:
+                return {CATALOG_REF_KEY: shared_map[nid]}
+            emitted = {k: emit_obj(v) for k, v in nodes[nid].items()}
+            if use_count[nid] >= 2 and len(json.dumps(emitted, ensure_ascii=False, sort_keys=True, separators=(",", ":"))) >= 30:
+                idx = len(shared_table)
+                shared_map[nid] = idx
+                shared_table.append(emitted)
+                return {CATALOG_REF_KEY: idx}
+            return emitted
+        if isinstance(obj, list):
+            return [emit_obj(v) for v in obj]
+        if isinstance(obj, dict):
+            return {k: emit_obj(v) for k, v in obj.items()}
+        return obj
+
+    normalized = [
+        {
+            **recipe,
+            "arguments": emit_obj(recipe["arguments"]),
+            "sites": emit_obj(recipe["sites"]),
+            "basis": emit_obj(recipe["basis"]),
+            "expected_basis": emit_obj(recipe["expected_basis"]),
+            "composition": emit_obj(recipe["composition"]),
+        }
+        for recipe in dag_roots
+    ]
+    return shared_table, normalized
+
+
+def build_catalog_bundle(catalog, compositions: Path) -> bytes:
     recipes = []
     for recipe in catalog["recipes"]:
         stem = recipe["module"]
@@ -33,12 +115,13 @@ def build_catalog_bundle(catalog, compositions: Path, signature) -> bytes:
             "composition": composition,
         }
         recipes.append(entry)
+    shared_table, normalized_recipes = normalize_recipes_dag(recipes)
     bundle = {
-        "schema": "atproto-goal-catalog@2",
+        "schema": "atproto-goal-catalog@3",
         "identity": catalog["identity"],
         "goals": catalog["goals"],
-        "recipes": recipes,
-        "signatures": signature,
+        "shared": shared_table,
+        "recipes": normalized_recipes,
         "selection_sha256": catalog["selection_sha256"],
         "solver_sha256": catalog["solver_sha256"],
     }
@@ -46,14 +129,34 @@ def build_catalog_bundle(catalog, compositions: Path, signature) -> bytes:
     return gzip.compress(raw, compresslevel=9, mtime=0)
 
 
-def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_exports, selection) -> str:
-    mapping, kinds, _indices, names = native_sdk_bindings(adapter, signature, sources, rust_indices, ts_exports, selection)
+def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
+    mapping, kinds, _indices, names = native_sdk_bindings(adapter, signature, sources, selection)
+    nodes_by_id = {node["id"]: node["shape"] for node in signature["nodes"]}
+
+    def resolve_materialized(tid: str) -> str | None:
+        seen = set()
+        current = tid
+        while current not in seen:
+            seen.add(current)
+            if current in mapping:
+                return mapping[current]
+            shape = nodes_by_id.get(current)
+            if shape is not None and shape["tag"] == "Alias":
+                current = shape["fields"]["target"]
+            else:
+                return None
+        return None
+
+    def input_variant_name(tid: str) -> str:
+        resolved = resolve_materialized(tid)
+        return variant(resolved if resolved is not None else ident(tid))
+
     recipes = catalog["recipes"]
     if len(recipes) != 66 or len(catalog["goals"]) != 64:
         raise ValueError("complete goal catalog required")
     q = json.dumps
     code = [
-        "use crate::{client::{BinaryOutput, OperationSelection}, goals::*, lexicon::{self, WireValue}};",
+        "use crate::{adapter, client::{BinaryOutput, OperationSelection}, goals::*, lexicon::{self, WireValue}};",
         "use flate2::read::GzDecoder;",
         "use necoherence::{",
         "    exact_json::JsonValue,",
@@ -75,13 +178,69 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
         "",
         "const GOALS_CATALOG_GZ: &[u8] = include_bytes!(\"goals_catalog.json.gz\");",
         "",
+        "fn resolve_value(value: &serde_json::Value, resolved: &[serde_json::Value], limit: usize) -> Result<serde_json::Value, GenerationFailure> {",
+        "    match value {",
+        "        serde_json::Value::Array(items) => {",
+        "            let mut out = Vec::with_capacity(items.len());",
+        "            for item in items {",
+        "                out.push(resolve_value(item, resolved, limit)?);",
+        "            }",
+        "            Ok(serde_json::Value::Array(out))",
+        "        }",
+        "        serde_json::Value::Object(map) => {",
+        "            if map.len() == 1 {",
+        "                if let Some(ref_val) = map.get(\"$catalog_ref\") {",
+        "                    let index = ref_val.as_u64().ok_or_else(|| GenerationFailure::Encoding(\"invalid $catalog_ref index\".into()))? as usize;",
+        "                    if index >= limit {",
+        "                        return Err(GenerationFailure::Encoding(format!(\"missing or cyclic $catalog_ref {index}\")));",
+        "                    }",
+        "                    return Ok(resolved[index].clone());",
+        "                }",
+        "            }",
+        "            let mut out = serde_json::Map::with_capacity(map.len());",
+        "            for (k, v) in map {",
+        "                if k == \"$catalog_ref\" {",
+        "                    return Err(GenerationFailure::Encoding(\"malformed $catalog_ref object\".into()));",
+        "                }",
+        "                out.insert(k.clone(), resolve_value(v, resolved, limit)?);",
+        "            }",
+        "            Ok(serde_json::Value::Object(out))",
+        "        }",
+        "        other => Ok(other.clone()),",
+        "    }",
+        "}",
+        "",
+        "pub fn resolve_catalog_json(text: &str) -> Result<serde_json::Value, GenerationFailure> {",
+        "    let mut root: serde_json::Value = serde_json::from_str(text).map_err(|err| GenerationFailure::Encoding(err.to_string()))?;",
+        "    let schema = root.get(\"schema\").and_then(|v| v.as_str()).ok_or_else(|| GenerationFailure::Encoding(\"missing goal catalog schema\".into()))?;",
+        "    if schema != \"atproto-goal-catalog@3\" {",
+        "        return Err(GenerationFailure::Encoding(format!(\"unsupported goal catalog schema: {schema}\")));",
+        "    }",
+        "    let shared_raw = root.get(\"shared\").and_then(|v| v.as_array()).ok_or_else(|| GenerationFailure::Encoding(\"missing shared table\".into()))?;",
+        "    let mut shared_resolved: Vec<serde_json::Value> = Vec::with_capacity(shared_raw.len());",
+        "    for (idx, item) in shared_raw.iter().enumerate() {",
+        "        let expanded = resolve_value(item, &shared_resolved, idx)?;",
+        "        shared_resolved.push(expanded);",
+        "    }",
+        "    let recipes_raw = root.get(\"recipes\").and_then(|v| v.as_array()).ok_or_else(|| GenerationFailure::Encoding(\"missing recipes array\".into()))?;",
+        "    let mut recipes_resolved = Vec::with_capacity(recipes_raw.len());",
+        "    for recipe in recipes_raw {",
+        "        recipes_resolved.push(resolve_value(recipe, &shared_resolved, shared_resolved.len())?);",
+        "    }",
+        "    if let Some(obj) = root.as_object_mut() {",
+        "        obj.insert(\"recipes\".into(), serde_json::Value::Array(recipes_resolved));",
+        "        obj.remove(\"shared\");",
+        "    }",
+        "    Ok(root)",
+        "}",
+        "",
         "fn catalog_json() -> Result<&'static serde_json::Value, GenerationFailure> {",
         "    static CACHE: OnceLock<Result<serde_json::Value, String>> = OnceLock::new();",
         "    let loaded = CACHE.get_or_init(|| {",
         "        let mut decoder = GzDecoder::new(GOALS_CATALOG_GZ);",
         "        let mut text = String::new();",
         "        decoder.read_to_string(&mut text).map_err(|err| err.to_string())?;",
-        "        serde_json::from_str(&text).map_err(|err| err.to_string())",
+        "        resolve_catalog_json(&text).map_err(|err| err.to_string())",
         "    });",
         "    match loaded {",
         "        Ok(value) => Ok(value),",
@@ -95,7 +254,7 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
         "    if let Some(existing) = map.lock().map_err(|_| GenerationFailure::Encoding(\"recipe admission lock poisoned\".into()))?.get(&recipe).copied() {",
         "        return Ok(existing);",
         "    }",
-        "    let base = lexicon::initialize()?;",
+        "    let base = adapter::initialize()?.into_generation();",
         "    let catalog = catalog_json()?;",
         "    let entry = catalog[\"recipes\"].get(recipe.index()).ok_or_else(|| GenerationFailure::Encoding(format!(\"missing recipe {}\", recipe.as_str())))?;",
         "    let basis_text = serde_json::to_string(&entry[\"basis\"]).map_err(|err| GenerationFailure::Encoding(err.to_string()))?;",
@@ -215,52 +374,84 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
             + "]},"
         )
     code.append("}}}")
+
+    def input_rust_type(tid: str) -> str:
+        resolved = resolve_materialized(tid)
+        return "lexicon::" + resolved if resolved is not None else "rt::JsonValue"
+
     code.append(
         "#[derive(Clone)]pub enum GoalInput{"
-        + ",".join(variant(mapping[tid]) + "(lexicon::" + mapping[tid] + ")" for tid in input_types)
+        + ",".join(input_variant_name(tid) + "(" + input_rust_type(tid) + ")" for tid in input_types)
         + "}"
     )
     code.append(
         "impl GoalInput{pub fn type_id(&self)->&'static str{match self{"
-        + ",".join("Self::" + variant(mapping[tid]) + "(_)=>" + q(tid) for tid in input_types)
+        + ",".join("Self::" + input_variant_name(tid) + "(_)=>" + q(tid) for tid in input_types)
         + "}}"
     )
     code.append(
         "pub(crate) fn admit(self,cx:&lexicon::Context<'_>,generation:&CheckedSignatureGeneration)->Result<Self,rt::RuntimeFailure>{let reference=generation.graph().nodes.iter().find(|node|node.reference.definition_name.as_ref()==self.type_id()).map(|node|&node.reference).ok_or_else(||rt::representation(\"goal input type\"))?;match self{"
     )
     for tid in input_types:
-        v = variant(mapping[tid])
-        code.append(
-            "Self::"
-            + v
-            + "(value)=>{let wire=rt::encode_json(&value.write_wire(cx)?)?;Ok(Self::"
-            + v
-            + "(lexicon::decode_with_defaults::<lexicon::"
-            + mapping[tid]
-            + ">(cx,reference,&wire)?.into_value()))},"
-        )
+        v = input_variant_name(tid)
+        resolved = resolve_materialized(tid)
+        if resolved is not None:
+            code.append(
+                "Self::"
+                + v
+                + "(value)=>{let wire=rt::encode_json(&value.write_wire(cx)?)?;Ok(Self::"
+                + v
+                + "(lexicon::decode_with_defaults::<lexicon::"
+                + resolved
+                + ">(cx,reference,&wire)?.into_value()))},"
+            )
+        else:
+            code.append(
+                "Self::"
+                + v
+                + "(value)=>{let wire=rt::encode_json(&value)?;let validator=necoherence::semantic_validation::PreparedValidator::new(generation.graph(),necoherence::semantic_validation::FormatWorkspace::empty());let defaulted=necoherence::semantic_validation::decode_with_defaults(&validator,reference,&wire).map_err(rt::RuntimeFailure::Defaults)?;Ok(Self::"
+                + v
+                + "(defaulted.value().clone()))},"
+            )
     code.append("}}")
     code.append(
         "pub(crate) fn write_wire_value(&self,cx:&lexicon::Context<'_>)->Result<JsonValue,rt::RuntimeFailure>{match self{"
         + ",".join(
-            "Self::" + variant(mapping[tid]) + "(value)=>value.write_wire(cx)"
+            "Self::"
+            + input_variant_name(tid)
+            + ("(value)=>value.write_wire(cx)" if resolve_materialized(tid) is not None else "(value)=>Ok(value.clone())")
             for tid in input_types
         )
         + "}}}"
     )
     raw_types = [tid for tid in input_types if kinds[tid] == "RawBody"]
+    from_json_arms = []
+    for tid in input_types:
+        if tid in raw_types:
+            continue
+        v = input_variant_name(tid)
+        resolved = resolve_materialized(tid)
+        if resolved is not None:
+            from_json_arms.append(
+                q(tid)
+                + "=>Some(lexicon::decode_with_defaults::<lexicon::"
+                + resolved
+                + ">(cx,reference,text).map(|value|Self::"
+                + v
+                + "(value.into_value()))),"
+            )
+        else:
+            from_json_arms.append(
+                q(tid)
+                + "=>Some(necoherence::exact_json::parse_json_text(text).map_err(|err|rt::RuntimeFailure::Json(format!(\"{err:?}\"))).and_then(|value|{let cx=lexicon::initialize(generation).map_err(|cause|rt::representation(format!(\"{cause:?}\")))?;cx.validate_value("
+                + q(tid)
+                + ",&value)?;Ok(Self::"
+                + v
+                + "(value))})),"
+            )
     code.append(
-        "impl GoalInput{pub(crate) fn from_json(type_id:&str,cx:&lexicon::Context<'_>,reference:&necoherence::semantic_types::TypeRef,text:&str)->Option<Result<Self,rt::RuntimeFailure>>{match type_id{"
-        + "".join(
-            q(tid)
-            + "=>Some(lexicon::decode_with_defaults::<lexicon::"
-            + mapping[tid]
-            + ">(cx,reference,text).map(|value|Self::"
-            + variant(mapping[tid])
-            + "(value.into_value()))),"
-            for tid in input_types
-            if tid not in raw_types
-        )
+        "impl GoalInput{pub(crate) fn from_json(type_id:&str,cx:&lexicon::Context<'_>,generation:&CheckedSignatureGeneration,reference:&necoherence::semantic_types::TypeRef,text:&str)->Option<Result<Self,rt::RuntimeFailure>>{match type_id{"
+        + "".join(from_json_arms)
         + "_=>None}}"
     )
     code.append(
@@ -268,9 +459,9 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
         + "".join(
             q(tid)
             + "=>Some(Self::"
-            + variant(mapping[tid])
+            + input_variant_name(tid)
             + "(lexicon::"
-            + mapping[tid]
+            + resolve_materialized(tid)
             + "(rt::Bytes{data:bytes,wire:None}))),"
             for tid in raw_types
         )
@@ -285,7 +476,12 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
         if goal == "session.current":
             return "SessionValue"
         tid = goal_recipes[goal]["return_type"]
-        return "()" if kinds[tid] == "Unit" else ("BinaryOutput" if kinds[tid] == "RawBody" else "lexicon::" + mapping[tid])
+        if kinds[tid] == "Unit":
+            return "()"
+        if kinds[tid] == "RawBody":
+            return "BinaryOutput"
+        resolved = resolve_materialized(tid)
+        return "lexicon::" + resolved if resolved is not None else "rt::JsonValue"
 
     code.append(
         "pub enum GoalValue{"
@@ -297,11 +493,14 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
         pattern = "Self::" + variant(goal)
         if goal == "session.current":
             return pattern + "(value)=>Ok(value.view())"
-        kind = kinds[goal_recipes[goal]["return_type"]]
+        tid = goal_recipes[goal]["return_type"]
+        kind = kinds[tid]
         if kind == "Unit":
             return pattern + "(())=>Ok(GoalValueView::Json(\"null\".into()))"
         if kind == "RawBody":
             return pattern + "(value)=>Ok(GoalValueView::Binary(value))"
+        if resolve_materialized(tid) is None:
+            return pattern + "(value)=>json_view(value.clone())"
         return pattern + "(value)=>json_view(value.write_wire(cx)?)"
 
     code.append(
@@ -371,91 +570,92 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
         ") -> Result<JsonValue, GoalProviderFailure> {",
         "    match operation {",
     ])
-    # Emit one dispatch arm per unique SDK operation used across all 66 recipes!
-    seen_ops = {}
+    emitted_ops = set()
     for recipe in recipes:
         for site in recipe["sites"]:
-            seen_ops.setdefault(site["operation"], site)
-    for op_id, site in sorted(seen_ops.items()):
-        params = next(port for port in site["inputs"] if port["id"] == "params")
-        body = next(port for port in site["inputs"] if port["id"] == "input")
-        out_tid = site["output"]
-        code.append(f"        {q(op_id)} => {{")
-        args = []
-        if params["kind"] != "Unit":
-            code.append(
-                f"            let params_val: lexicon::{mapping[params['type_id']]} = native(run.cx, run.generation, {q(params['type_id'])}, params_json)?;"
-            )
-            args.append("params_val")
-        provider_site = op_id == "app.bsky.video.uploadVideo"
-        if body["kind"] == "RawBody":
-            code.append(
-                f"            let input_val: lexicon::{mapping[body['type_id']]} = native(run.cx, run.generation, {q(body['type_id'])}, input_json)?;"
-            )
-            if not provider_site:
-                code.append("            let media_type = run.media_type(recipe, site)?;")
-            args.extend(["&media_type", "&input_val.0.data"])
-        elif body["kind"] != "Unit":
-            code.append(
-                f"            let input_val: lexicon::{mapping[body['type_id']]} = native(run.cx, run.generation, {q(body['type_id'])}, input_json)?;"
-            )
-            args.append("input_val")
-        if op_id == "com.atproto.server.getServiceAuth":
-            code.append(
-                "            let service = if effect == \"acquire-service\" { Some(run.service_binding(&params_val)?) } else { None };"
-            )
-        if provider_site:
-            code.append(
-                "            let provider = matches!(run.effects.video, Some(VideoContract::BlueskyVideoUpload { .. }));"
-            )
-            code.append(
-                "            let output = if provider {"
-                " let name = match &run.effects.video { Some(VideoContract::BlueskyVideoUpload { name }) => name.clone(), _ => return Err(GoalProviderFailure::Binding(GoalBindingFailure::MissingVideoContract)) };"
-                " let did = run.effects.session.as_ref().ok_or(GoalProviderFailure::Binding(GoalBindingFailure::MissingSession))?.binding().did().clone();"
-                " let response = run.invoke(recipe, site, |client, execution| crate::sdk::upload_video_bluesky_provider(client, execution, did, name, &input_val.0.data))?;"
-                " let output = run.receipt(recipe, site, OperationSelection::BlueskyVideoUpload, response, None);"
-                " let job_status = output.write_wire(run.cx).map_err(|cause| GoalProviderFailure::Binding(GoalBindingFailure::Native(cause)))?;"
-                f" lexicon::{mapping[out_tid]} {{ jobStatus: Some(job_status), extras: Vec::new() }}"
-                " } else {"
-                " let media_type = run.media_type(recipe, site)?;"
-                f" let response = run.invoke(recipe, site, |client, execution| crate::sdk::{names[op_id]}(client, execution, {', '.join(args)}))?;"
-                f" run.receipt(recipe, site, OperationSelection::Lexicon({q(op_id)}), response, None)"
-                " };"
-            )
-        else:
-            suffix = ", " + ", ".join(args) if args else ""
-            code.append(
-                f"            let response = run.invoke(recipe, site, |client, execution| crate::sdk::{names[op_id]}(client, execution{suffix}))?;"
-            )
-            selection_expr = f"OperationSelection::Lexicon({q(op_id)})"
-            if kinds[out_tid] == "RawBody":
+            op_id = site["operation"]
+            if op_id in emitted_ops:
+                continue
+            emitted_ops.add(op_id)
+            params = next(p for p in site["inputs"] if p["id"] == "params")
+            body = next(p for p in site["inputs"] if p["id"] == "input")
+            out_tid = site["output"]
+            provider_site = op_id == "app.bsky.video.uploadVideo"
+            code.append(f"        {q(op_id)} => {{")
+            args = []
+            if params["kind"] != "Unit":
                 code.append(
-                    f"            let media_type = Some(response.output.media_type.clone()); let output = run.receipt(recipe, site, {selection_expr}, response, media_type); let output = lexicon::{mapping[out_tid]}(rt::Bytes {{ data: output.bytes, wire: None }});"
+                    f"            let params_val: lexicon::{mapping[params['type_id']]} = native(run.cx, run.generation, {q(params['type_id'])}, params_json)?;"
                 )
-            elif kinds[out_tid] == "Unit":
+                args.append("params_val")
+            if body["kind"] == "RawBody":
                 code.append(
-                    f"            run.receipt(recipe, site, {selection_expr}, response, None); let output = lexicon::{mapping[out_tid]};"
+                    f"            let input_val: lexicon::{mapping[body['type_id']]} = native(run.cx, run.generation, {q(body['type_id'])}, input_json)?;"
+                )
+                if not provider_site:
+                    code.append("            let media_type = run.media_type(recipe, site)?;")
+                    args.extend(["&media_type", "&input_val.0.data"])
+            elif body["kind"] != "Unit":
+                code.append(
+                    f"            let input_val: lexicon::{mapping[body['type_id']]} = native(run.cx, run.generation, {q(body['type_id'])}, input_json)?;"
+                )
+                args.append("input_val")
+            if op_id == "com.atproto.server.getServiceAuth":
+                code.append(
+                    "            let service = if effect == \"acquire-service\" { Some(run.service_binding(&params_val)?) } else { None };"
+                )
+            if provider_site:
+                code.append(
+                    "            let provider = matches!(run.effects.video, Some(VideoContract::BlueskyVideoUpload { .. }));"
+                )
+                code.append(
+                    "            let output = if provider {"
+                    " let name = match &run.effects.video { Some(VideoContract::BlueskyVideoUpload { name }) => name.clone(), _ => return Err(GoalProviderFailure::Binding(GoalBindingFailure::MissingVideoContract)) };"
+                    " let did = run.effects.session.as_ref().ok_or(GoalProviderFailure::Binding(GoalBindingFailure::MissingSession))?.binding().did().clone();"
+                    " let response = run.invoke(recipe, site, |client, execution| crate::sdk::upload_video_bluesky_provider(client, execution, did, name, &input_val.0.data))?;"
+                    " let output = run.receipt(recipe, site, OperationSelection::BlueskyVideoUpload, response, None);"
+                    " let job_status = output.write_wire(run.cx).map_err(|cause| GoalProviderFailure::Binding(GoalBindingFailure::Native(cause)))?;"
+                    f" lexicon::{mapping[out_tid]} {{ jobStatus: Some(job_status), extras: Vec::new() }}"
+                    " } else {"
+                    " let media_type = run.media_type(recipe, site)?;"
+                    f" let response = run.invoke(recipe, site, |client, execution| crate::sdk::{names[op_id]}(client, execution, {(', '.join(args) + ', ') if args else ''}&media_type, &input_val.0.data))?;"
+                    f" run.receipt(recipe, site, OperationSelection::Lexicon({q(op_id)}), response, None)"
+                    " };"
                 )
             else:
+                suffix = ", " + ", ".join(args) if args else ""
                 code.append(
-                    f"            let output = run.receipt(recipe, site, {selection_expr}, response, None);"
+                    f"            let response = run.invoke(recipe, site, |client, execution| crate::sdk::{names[op_id]}(client, execution{suffix}))?;"
                 )
-        if op_id in ("com.atproto.server.createSession", "com.atproto.server.refreshSession"):
+                selection_expr = f"OperationSelection::Lexicon({q(op_id)})"
+                if kinds[out_tid] == "RawBody":
+                    code.append(
+                        f"            let media_type = Some(response.output.media_type.clone()); let output = run.receipt(recipe, site, {selection_expr}, response, media_type); let output = lexicon::{mapping[out_tid]}(rt::Bytes {{ data: output.bytes, wire: None }});"
+                    )
+                elif kinds[out_tid] == "Unit":
+                    code.append(
+                        f"            run.receipt(recipe, site, {selection_expr}, response, None); let output = lexicon::{mapping[out_tid]};"
+                    )
+                else:
+                    code.append(
+                        f"            let output = run.receipt(recipe, site, {selection_expr}, response, None);"
+                    )
+            if op_id in ("com.atproto.server.createSession", "com.atproto.server.refreshSession"):
+                code.append(
+                    "            if effect == \"install-session\" || effect == \"refresh-session\" { run.install(recipe, site, &output.did, &output.accessJwt, &output.refreshJwt, effect == \"refresh-session\")?; }"
+                )
+            elif op_id == "com.atproto.server.deleteSession":
+                code.append(
+                    "            if effect == \"clear-session\" { *run.effects.session = None; run.completed_effects.push(GoalEffect::SessionCleared { site }); }"
+                )
+            elif op_id == "com.atproto.server.getServiceAuth":
+                code.append(
+                    "            if let Some(service) = service { run.acquire_service(site, service, &output.token)?; }"
+                )
             code.append(
-                "            if effect == \"install-session\" || effect == \"refresh-session\" { run.install(recipe, site, &output.did, &output.accessJwt, &output.refreshJwt, effect == \"refresh-session\")?; }"
+                "            output.write_wire(run.cx).map_err(|cause| GoalProviderFailure::Binding(GoalBindingFailure::Native(cause)))"
             )
-        elif op_id == "com.atproto.server.deleteSession":
-            code.append(
-                "            if effect == \"clear-session\" { *run.effects.session = None; run.completed_effects.push(GoalEffect::SessionCleared { site }); }"
-            )
-        elif op_id == "com.atproto.server.getServiceAuth":
-            code.append(
-                "            if let Some(service) = service { run.acquire_service(site, service, &output.token)?; }"
-            )
-        code.append(
-            "            output.write_wire(run.cx).map_err(|cause| GoalProviderFailure::Binding(GoalBindingFailure::Native(cause)))"
-        )
-        code.append("        }")
+            code.append("        }")
     code.extend([
         "        _ => Err(GoalProviderFailure::Binding(GoalBindingFailure::MissingSite(site))),",
         "    }",
@@ -495,10 +695,12 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
             code.append(
                 f"        {rid} => {{ let raw_val: lexicon::{mapping[rtid]} = native(run.cx, run.generation, {q(rtid)}, raw).map_err(GoalFailureCause::Provider)?; Ok({gv}(BinaryOutput {{ bytes: raw_val.0.data, media_type: run.source_media_type(recipe, {q(recipe['return_source']['site'])})? }})) }}"
             )
-        else:
+        elif resolve_materialized(rtid) is not None:
             code.append(
                 f"        {rid} => Ok({gv}(native(run.cx, run.generation, {q(rtid)}, raw).map_err(GoalFailureCause::Provider)?)),"
             )
+        else:
+            code.append(f"        {rid} => Ok({gv}(raw)),")
     code.extend([
         "    }",
         "}",
@@ -621,9 +823,9 @@ def emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_expor
     return "\n".join(code) + "\n"
 
 
-def emit_goals(catalog, compositions: Path, adapter, signature, sources, rust_indices, ts_exports, selection):
-    catalog_gz = build_catalog_bundle(catalog, compositions, signature)
-    rust_source = emit_rust_goals(catalog, adapter, signature, sources, rust_indices, ts_exports, selection)
+def emit_goals(catalog, compositions: Path, adapter, signature, sources, selection):
+    catalog_gz = build_catalog_bundle(catalog, compositions)
+    rust_source = emit_rust_goals(catalog, adapter, signature, sources, selection)
     return [
         ("rust", "goals", "packages/rust/src/goals_generated.rs", rust_source),
         ("rust", "goals", "packages/rust/src/goals_catalog.json.gz", catalog_gz),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import pytest
 
 from neco_atproto import goals
 
@@ -148,3 +149,47 @@ def test_invalid_input_fails_before_any_site_dispatch_and_declared_failure_propa
     assert isinstance(declared, goals.GoalDeclaredFailure)
     assert declared.embedding == "login:error:AccountTakedown:error"
     assert declared.value == {"error": "AccountTakedown", "message": "taken down"}
+
+
+def test_catalog_resolution_rejects_invalid_refs_and_expands_valid_dag() -> None:
+    valid = {
+        "schema": "atproto-goal-catalog@3",
+        "shared": [{"k": 1}, {"nested": {"$catalog_ref": 0}}],
+        "recipes": [{"item": {"$catalog_ref": 1}}],
+    }
+    resolved = goals.resolve_catalog(valid)
+    assert resolved["recipes"] == [{"item": {"nested": {"k": 1}}}]
+
+    invalid_cases = [
+        {"schema": "atproto-goal-catalog@3", "shared": [], "recipes": [{"$catalog_ref": 0}]},
+        {"schema": "atproto-goal-catalog@3", "shared": [{"a": 1}], "recipes": [{"$catalog_ref": 1}]},
+        {"schema": "atproto-goal-catalog@3", "shared": [{"a": 1}], "recipes": [{"$catalog_ref": -1}]},
+        {"schema": "atproto-goal-catalog@3", "shared": [{"$catalog_ref": 0}], "recipes": []},
+        {"schema": "atproto-goal-catalog@3", "shared": [{"$catalog_ref": 1}, {"a": 1}], "recipes": []},
+        {"schema": "atproto-goal-catalog@3", "shared": [{"a": 1}], "recipes": [{"$catalog_ref": 0, "extra": 1}]},
+        {"schema": "atproto-goal-catalog@3", "shared": [{"a": 1}], "recipes": [{"$catalog_ref": "0"}]},
+        {"schema": "atproto-goal-catalog@1", "shared": [], "recipes": []},
+    ]
+    for case in invalid_cases:
+        with pytest.raises(goals.CatalogResolutionError):
+            goals.resolve_catalog(case)
+
+
+def test_materialization_lookup_distinguishes_materialized_not_materialized_and_unknown() -> None:
+    from neco_atproto import adapter
+    from necoherence.type_signatures import Materialized, NotMaterialized, UnknownTarget
+
+    assert len(adapter.MATERIALIZATION_MANIFEST.public_types) == 340
+    assert isinstance(
+        adapter.lookup_type("app.bsky.actor.getProfile@/defs/main/parameters"),
+        Materialized,
+    )
+    unmat_id = "app.bsky.actor.defs#bskyAppProgressGuide@/defs/bskyAppProgressGuide/properties/guide"
+    unmat = adapter.lookup_type(unmat_id)
+    assert isinstance(unmat, NotMaterialized)
+    assert unmat.target_ref == unmat_id
+    assert unmat.materialized_scope_digest == adapter.MATERIALIZED_SCOPE_DIGEST
+
+    unknown = adapter.lookup_type("com.example.nonexistent@/defs/missing")
+    assert isinstance(unknown, UnknownTarget)
+    assert unknown.target_ref == "com.example.nonexistent@/defs/missing"

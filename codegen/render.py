@@ -12,7 +12,7 @@ import tempfile
 sys.dont_write_bytecode = True
 
 
-from adapter_render import emit_all
+from adapter_render import compress_adapter_library, emit_all
 from adapter_render.public_operations import descriptors, origins
 from sdk_render import emit_sdk
 from goal_render import emit_goals
@@ -22,9 +22,27 @@ ROOT = Path(__file__).resolve().parent.parent
 OUTPUTS = {
     "python": "packages/python/src/neco_atproto/lexicon.py",
     "rust": "packages/rust/src/lexicon.rs",
-    "typescript": "packages/typescript/src/lexicon.ts",
+    "typescript": "packages/typescript/src/lexicon.js",
     "java": "packages/java/src/main/java/neco/atproto/lexicon/Lexicon.java",
     "gleam": "packages/gleam/src/neco_atproto/lexicon.gleam",
+}
+STUB_OUTPUTS = {
+    "python": ("lexicon.pyi", "packages/python/src/neco_atproto/lexicon.pyi"),
+    "typescript": ("lexicon.d.ts", "packages/typescript/src/lexicon.d.ts"),
+}
+GRAPH_ASSET_OUTPUTS = {
+    "rust": "packages/rust/src/lexicon.graph.json.gz",
+    "python": "packages/python/src/neco_atproto/lexicon.graph.json.gz",
+    "typescript": "packages/typescript/src/lexicon.graph.json.gz",
+    "java": "packages/java/src/main/resources/neco/atproto/lexicon.graph.json.gz",
+    "gleam": "packages/gleam/priv/lexicon.graph.json.gz",
+}
+ADAPTER_ASSET_OUTPUTS = {
+    "rust": "packages/rust/src/adapter_library.json.gz",
+    "python": "packages/python/src/neco_atproto/adapter_library.json.gz",
+    "typescript": "packages/typescript/src/adapter_library.json.gz",
+    "java": "packages/java/src/main/resources/neco/atproto/adapter_library.json.gz",
+    "gleam": "packages/gleam/priv/adapter_library.json.gz",
 }
 ADAPTER_OUTPUTS = {
     "python": "packages/python/src/neco_atproto/adapter.py",
@@ -36,7 +54,7 @@ ADAPTER_OUTPUTS = {
 RENDERED_FILES = {
     "python": "lexicon.py",
     "rust": "lexicon.rs",
-    "typescript": "lexicon.ts",
+    "typescript": "lexicon.js",
     "java": "Lexicon.java",
     "gleam": "lexicon.gleam",
 }
@@ -68,8 +86,9 @@ def generator_arguments(
     permission_source: Path,
     profile_source: Path,
     output: Path,
+    demand: Path | None = None,
 ) -> list[str]:
-    return [
+    args = [
         "render",
         "--source", str(source.resolve()),
         "--protocol-source", str(protocol_source.resolve()),
@@ -77,6 +96,9 @@ def generator_arguments(
         "--profile-source", str(profile_source.resolve()),
         "--output", str(output.resolve()),
     ]
+    if demand is not None:
+        args.extend(["--demand", str(demand.resolve())])
+    return args
 
 
 def validate_permission_source(root: Path, source: Path, protocol: Path) -> dict:
@@ -125,19 +147,25 @@ def validate_permission_source(root: Path, source: Path, protocol: Path) -> dict
     return {"permission_manifest_sha256": digest(manifest_bytes), "permission_source_sha256": digest(payload), "corpus_manifest_sha256": digest(corpus_bytes), "permission_source": {key: row[key] for key in ("repository", "revision", "path", "sha256")}}
 
 
-def load_rendered_sources(rendered_dir: Path) -> tuple[dict[str, str], dict[int, str], dict[str, str]]:
+def load_rendered_sources(rendered_dir: Path) -> tuple[dict[str, str], dict[str, str], bytes, dict]:
     sources = {
         language: (rendered_dir / filename).read_text()
         for language, filename in RENDERED_FILES.items()
     }
-    rust_indices = dict(json.loads((rendered_dir / "rust-indices.json").read_bytes()))
-    ts_exports: dict[str, str] = {}
-    for name, identity in re.findall(
-        r'export const (T_[0-9a-f]+Codec) = new S\.SignatureCodec<[^>]+>\(checkedLibrary, ("(?:[^"\\]|\\.)*")\);',
-        sources["typescript"],
-    ):
-        ts_exports.setdefault(json.loads(identity), name)
-    return sources, rust_indices, ts_exports
+    stubs = {
+        language: (rendered_dir / filename).read_text()
+        for language, (filename, _) in STUB_OUTPUTS.items()
+    }
+    graph_gz = (rendered_dir / "lexicon.graph.json.gz").read_bytes()
+    graph_meta = json.loads((rendered_dir / "graph-asset.json").read_bytes())
+    if digest(graph_gz) != graph_meta["sha256"]:
+        raise GenerationFailure("graph asset digest", graph_meta)
+    return sources, stubs, graph_gz, graph_meta
+
+
+def extract_scope_digest(sources: dict[str, str]) -> str | None:
+    match = re.search(r'MATERIALIZED_SCOPE_DIGEST\s*=\s*[\'"]([0-9a-f]+)[\'"]', sources["python"])
+    return match.group(1) if match else None
 
 
 def render_all(
@@ -146,6 +174,7 @@ def render_all(
     output: Path,
     input_digests: dict,
     compositions: Path | None = None,
+    demand_path: Path | None = None,
 ) -> dict:
     files = {
         "exchange": (rendered_dir / "exchange.json").read_bytes(),
@@ -156,13 +185,12 @@ def render_all(
     exchange_value = json.loads(files["exchange"])
     if exchange_value["basis"] != json.loads(files["basis"]) or exchange_value["signatures"] != json.loads(files["signature_library"]):
         raise GenerationFailure("generated input agreement", "exchange differs from basis or signature library")
-    sources, rust_indices, ts_exports = load_rendered_sources(rendered_dir)
+    sources, stubs, graph_gz, graph_meta = load_rendered_sources(rendered_dir)
+    adapter_gz = compress_adapter_library(files["adapter_library"])
     adapter_sources, dispatch_counts = emit_all(
         files["adapter_library"],
         files["signature_library"],
         sources,
-        rust_indices,
-        ts_exports,
         files["exchange"],
         files["basis"],
     )
@@ -174,17 +202,23 @@ def render_all(
     signature_value = json.loads(files["signature_library"])
     selection_bytes = (ROOT / "codegen/generator/declarations/sdk-selection.json").read_bytes()
     selection = json.loads(selection_bytes)
-    sdk_source, policy_source = emit_sdk(adapter_value, signature_value, sources, rust_indices, ts_exports, selection)
+    sdk_outputs = []
     goal_outputs = []
     catalog = None
-    if compositions is not None:
-        catalog = json.loads((compositions / "catalog.json").read_bytes())
-        if catalog["solver_sha256"] != digest((ROOT / "codegen/generator/declarations/solver.json").read_bytes()) or catalog["selection_sha256"] != digest(selection_bytes):
-            raise GenerationFailure("goal declaration agreement", "catalog declaration digest differs")
-        for recipe in catalog["recipes"]:
-            if recipe["basis"]["graph_sha256"] != exchange_value["basis"]["graph_sha256"] or recipe["composition_sha256"] != digest((compositions / (recipe["module"] + ".composition.json")).read_bytes()):
-                raise GenerationFailure("goal composition agreement", recipe["id"])
-        goal_outputs.extend(emit_goals(catalog, compositions, adapter_value, signature_value, sources, rust_indices, ts_exports, selection))
+    if demand_path is None:
+        sdk_source, policy_source = emit_sdk(adapter_value, signature_value, sources, selection)
+        sdk_outputs.extend([
+            ("rust", "sdk", "packages/rust/src/sdk.rs", sdk_source),
+            ("rust", "sdk", "packages/rust/src/sdk_policy.rs", policy_source),
+        ])
+        if compositions is not None:
+            catalog = json.loads((compositions / "catalog.json").read_bytes())
+            if catalog["solver_sha256"] != digest((ROOT / "codegen/generator/declarations/solver.json").read_bytes()) or catalog["selection_sha256"] != digest(selection_bytes):
+                raise GenerationFailure("goal declaration agreement", "catalog declaration digest differs")
+            for recipe in catalog["recipes"]:
+                if recipe["basis"]["graph_sha256"] != exchange_value["basis"]["graph_sha256"] or recipe["composition_sha256"] != digest((compositions / (recipe["module"] + ".composition.json")).read_bytes()):
+                    raise GenerationFailure("goal composition agreement", recipe["id"])
+            goal_outputs.extend(emit_goals(catalog, compositions, adapter_value, signature_value, sources, selection))
     descriptor_table, origin_table = descriptors(signature_value), origins(signature_value)
     grapheme_rules = signature_value["profile"]["grapheme_rules"]
     grapheme_profile = {key: grapheme_rules[key] for key in ("component", "table_sha256", "sources")} if grapheme_rules is not None else None
@@ -216,35 +250,57 @@ def render_all(
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
             rows.append({"language": language, "kind": kind, "path": relative, "bytes": len(payload), "sha256": digest(payload)})
-    for language, kind, relative, generated in [("rust", "sdk", "packages/rust/src/sdk.rs", sdk_source), ("rust", "sdk", "packages/rust/src/sdk_policy.rs", policy_source), *goal_outputs]:
+    for language, (_, relative) in STUB_OUTPUTS.items():
+        payload = stubs[language].encode()
+        target = output / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        rows.append({"language": language, "kind": "lexicon_stub", "path": relative, "bytes": len(payload), "sha256": digest(payload)})
+    for language, relative in GRAPH_ASSET_OUTPUTS.items():
+        target = output / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(graph_gz)
+        rows.append({"language": language, "kind": "graph_asset", "path": relative, "bytes": len(graph_gz), "sha256": digest(graph_gz)})
+    for language, relative in ADAPTER_ASSET_OUTPUTS.items():
+        target = output / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(adapter_gz)
+        rows.append({"language": language, "kind": "adapter_asset", "path": relative, "bytes": len(adapter_gz), "sha256": digest(adapter_gz)})
+    for language, kind, relative, generated in [*sdk_outputs, *goal_outputs]:
         payload = generated.encode() if isinstance(generated, str) else generated
         target = output / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
         rows.append({"language": language, "kind": kind, "path": relative, "bytes": len(payload), "sha256": digest(payload)})
     schema_path = profile_source / "ncoh-checked-generation-v5.schema.json"
+    scope_digest = extract_scope_digest(sources)
     manifest = {
-        "schema": "lexicon-generated-manifest@3",
-        "necoherence_version": "0.3.0",
+        "schema": "lexicon-generated-manifest@4",
+        "necoherence_version": "0.4.0",
         "necoherence_schema_sha256": digest(schema_path.read_bytes()),
+        "graph_asset_sha256": graph_meta["sha256"],
+        "adapter_asset_sha256": digest(adapter_gz),
+        "materialized_scope_digest": scope_digest,
+        "demand_sha256": digest(demand_path.read_bytes()) if demand_path is not None else None,
         "inputs": {**input_digests, **{key + "_sha256": digest(value) for key, value in files.items()}, "source_manifest_sha256": provenance["source"]["manifest_sha256"], "protocol_manifest_sha256": provenance["protocol_source"]["manifest_sha256"], "selection_sha256": provenance["selection_sha256"], "source_manifest": metadata["source_manifest"]},
         "digests": metadata["digests"], "counts": counts,
         "public_values": {
             "descriptor_sha256": digest(json.dumps(descriptor_table, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()),
             "origins_sha256": digest(json.dumps(origin_table, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()),
             "grapheme_profile_sha256": digest(json.dumps(grapheme_profile, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()),
-            "operations": ["decode", "decode_with_defaults", "encode", "type_descriptor", "origins_for", "format_defined", "recognize_format", "grapheme_count", "grapheme_profile", "validate_record_key"],
+            "operations": ["decode", "decode_with_defaults", "encode", "type_descriptor", "origins_for", "format_defined", "recognize_format", "grapheme_count", "grapheme_profile", "validate_record_key", "lookup_type", "lookup_definition", "validate_value"],
         },
         "entrypoints": metadata["entrypoints"], "outputs": rows,
         "commands": {
             "generator": ["cargo", "run", "--quiet", "--manifest-path", "codegen/generator/Cargo.toml", "--", "render", "--source", "<source>", "--protocol-source", "<protocol-source>", "--permission-source", "<permission-source>", "--profile-source", "<profile-source>", "--output", "<generated-input>"],
-            "renderer": "necoherence_generator::renderer::render_signature_exchange_for(&target, &expected, &exchange)",
-            "adapter_emitter": "adapter_render.emit_all(adapter_bytes, signature_bytes, generated_sources, rust_indices, typescript_exports, exchange_bytes, basis_bytes)",
+            "renderer": "necoherence_generator::renderer::render_signature_exchange(&target, &expected, &exchange, &options)",
+            "adapter_emitter": "adapter_render.emit_all(adapter_bytes, signature_bytes, generated_sources, exchange_bytes, basis_bytes)",
             "generation": ["python3", "codegen/render.py", "--source", "<source>", "--protocol-source", "<protocol-source>", "--permission-source", "<permission-source>", "--profile-source", "<profile-source>"],
         },
     }
     if catalog is not None:
         manifest["goal_catalog"] = {
+            "schema": "atproto-goal-catalog@3",
             "solver_sha256": catalog["solver_sha256"],
             "selection_sha256": catalog["selection_sha256"],
             "recipes": [{"id": recipe["id"], "basis": recipe["basis"], "composition_sha256": recipe["composition_sha256"]} for recipe in catalog["recipes"]],
@@ -264,22 +320,26 @@ def main() -> int:
         ("profile-source", "profile"),
     ):
         parser.add_argument("--" + key, type=Path, default=ROOT / "codegen/inputs" / default)
+    parser.add_argument("--demand", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=ROOT)
     args = parser.parse_args()
     try:
         profile_source = args.profile_source.resolve(strict=True)
+        demand_path = args.demand.resolve(strict=True) if args.demand is not None else None
         permission = validate_permission_source(args.permission_source, args.source, args.protocol_source)
         with tempfile.TemporaryDirectory(prefix="signature-input-") as directory:
             temporary = Path(directory)
             generator = ["cargo", "run", "--release", "--quiet", "--manifest-path", str(ROOT / "codegen/generator/Cargo.toml"), "--"]
-            arguments = generator_arguments(args.source, args.protocol_source, args.permission_source, profile_source, temporary)
+            arguments = generator_arguments(args.source, args.protocol_source, args.permission_source, profile_source, temporary, demand=demand_path)
             command([*generator, *arguments])
-            compositions = temporary / "goals"
-            goal_arguments = generator_arguments(args.source, args.protocol_source, args.permission_source, profile_source, compositions)
-            goal_arguments[0] = "goal-catalog"
-            command([*generator, *goal_arguments])
-            manifest = render_all(temporary, profile_source, args.output, permission, compositions)
-        print(json.dumps({"status": "generated", "counts": manifest["counts"], "digests": manifest["digests"]}, ensure_ascii=False))
+            compositions = None
+            if demand_path is None:
+                compositions = temporary / "goals"
+                goal_arguments = generator_arguments(args.source, args.protocol_source, args.permission_source, profile_source, compositions)
+                goal_arguments[0] = "goal-catalog"
+                command([*generator, *goal_arguments])
+            manifest = render_all(temporary, profile_source, args.output, permission, compositions, demand_path=demand_path)
+        print(json.dumps({"status": "generated", "counts": manifest["counts"], "digests": manifest["digests"], "materialized_scope_digest": manifest["materialized_scope_digest"]}, ensure_ascii=False))
         return 0
     except (GenerationFailure, OSError, ValueError, KeyError) as failure:
         print(json.dumps({"status": "failure", "operation": getattr(failure, "operation", "input/output"), "evidence": getattr(failure, "evidence", str(failure))}, ensure_ascii=False))

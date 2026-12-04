@@ -10,6 +10,7 @@ pub mod wire;
 #[rustfmt::skip]
 #[allow(clippy::all, non_snake_case, non_camel_case_types, unused_variables, unused_mut, unused_imports, dead_code)]
 pub mod adapter;
+pub mod atproto_client;
 pub mod client;
 pub mod credentials;
 pub mod execution_policy;
@@ -26,6 +27,7 @@ pub mod goals;
 #[allow(clippy::all, non_snake_case, non_camel_case_types, unused_variables, unused_mut, unused_imports, dead_code)]
 mod goals_generated;
 mod http;
+pub use atproto_client::{AtprotoClient, ClientFailure, Session};
 pub use client::{
     BinaryOutput, Client, ExecutionContext, ExecutionEvidence, ExecutionPhase, InputBody,
     OperationInput, OperationOutput, OperationResponse, OperationSelection, SdkCause, SdkFailure,

@@ -2,63 +2,60 @@
 
 [文書一覧](README.md) | [neco-atproto の概要](../README-ja.md)
 
-同一の Lexicon 仕様とゴールカタログから生成した SDK を、Rust・Python・TypeScript・Java・Gleam の五言語で提供しています。各パッケージは同じ型定義・コーデック・ゴールカタログを共有し、同じ入力に対して一致する検証・復号・実行結果を返します。用語は [用語索引](terminology.md)、ゴールと基盤の関係は [ゴール・レシピと基盤構成](goals-and-foundations.md) を参照してください。
+同一の Lexicon 仕様とゴールカタログから生成した SDK を、Rust・Python・TypeScript・Java・Gleam の五言語で提供しています。各パッケージは共通の型定義・コーデック・薄い HTTP クライアント入口・ゴールカタログを持ち、同じ入力に対して一致する検証・復号・通信結果を返します。用語は [用語索引](terminology.md)、複数手順の実行基盤は [ゴール・レシピと基盤構成](goals-and-foundations.md) を参照してください。
 
 ## 言語ごとのパッケージと実行環境
 
 | 言語 | 実行環境要件 | 基盤版 | 文書 |
 |---|---|---|---|
-| Rust | 1.88 以降 | 0.3.2 | [Rust 向け文書](../packages/rust/README-ja.md) |
-| Python | 3.14 以降 | 0.3.0 | [Python 向け文書](../packages/python/README-ja.md) |
-| TypeScript | Node 22 以降・ESM | 0.3.0 | [TypeScript 向け文書](../packages/typescript/README-ja.md) |
-| Java | Java 21・Gradle 9.8.1 | 0.3.0 | [Java 向け文書](../packages/java/README-ja.md) |
-| Gleam | Erlang ターゲット | 0.3.0 | [Gleam 向け文書](../packages/gleam/README-ja.md) |
+| Rust | 1.88 以降 | 0.4.0 | [Rust 向け文書](../packages/rust/README-ja.md) |
+| Python | 3.12 以降 | 0.4.0 | [Python 向け文書](../packages/python/README-ja.md) |
+| TypeScript | Node 22 以降・ESM | 0.4.0 | [TypeScript 向け文書](../packages/typescript/README-ja.md) |
+| Java | Java 21・Gradle 9.8.1 | 0.4.0 | [Java 向け文書](../packages/java/README-ja.md) |
+| Gleam | Erlang ターゲット | 0.4.0 | [Gleam 向け文書](../packages/gleam/README-ja.md) |
 
-基盤版は依存する `necoherence` のバージョンを表します。非 Rust 四言語はいずれも対応言語版の HTTP アダプター 0.3.0 もあわせて利用します。
+基盤版は依存する `necoherence` のバージョンを表し、非 Rust 四言語はいずれも対応言語版の HTTP アダプター 0.4.0 をあわせて利用します。いずれの言語版も現行の安定・LTS 系列に合わせた意図的な基準です。
 
 ## 五言語で共通する機能
 
-各言語のパッケージは次の機能領域を共通実装しています。
-
 | 機能領域 | 内容 |
 |---|---|
-| Lexicon 型とコーデック | SDK 向け閉包に含まれる全型定義と値コーデック |
-| AT アダプター | 型記述子、既定値付き復号、書記素数計算、レコードキー検証 |
+| 薄い HTTP クライアント | エンドポイント接続、不変セッション保持、汎用 XRPC 呼び出し、ログイン・プロフィール・タイムライン・投稿・スレッド取得の補助関数、レシピ実行 |
+| Lexicon 型とコーデック | SDK 向け閉包に含まれる型定義と値コーデック、需要部分集合での `NotMaterialized` 判定 |
+| AT アダプター | 圧縮アセットから読み込む型記述子、既定値付き復号、書記素数計算、レコードキー検証 |
 | DRISL と CAR 復号 | 上限付き CAR v1 アーカイブと決定論的 CBOR の純粋復号 |
 | 購読フレーム復号 | firehose のフレーム分割とスキーマ照合付き復号 |
-| XRPC ワイヤー変換 | XRPC 操作の要求符号化、応答復号、エラー分類 |
+| XRPC ワイヤー変換 | XRPC 操作の要求符号化、応答復号、宣言済みエラーの分類 |
 | 権限集合の評価 | 独立した権限集合文書の受理、解釈、および認可判定 |
-| ゴール実行 | 同梱カタログ `goals_catalog.json.gz` によるゴール・レシピ実行 |
+| ゴール実行 | 共有ノード正規化済みカタログ `goals_catalog.json.gz` による複数手順の実行 |
 
-各言語での具体的なモジュール名とインポート形式は次のとおりです。
+各言語のモジュール名とインポート形式をまとめます。
 
 ```text
-Rust:       neco_atproto::{lexicon, adapter, drisl, car, stream, wire, permission, goals}
-Python:     neco_atproto (top-level re-exports + submodules lexicon, adapter, permission, goals)
-TypeScript: neco-atproto (namespaces lexicon, adapter, goals + top-level re-exports for others)
-Java:       neco.atproto.{lexicon, adapter, stream, wire, permission, goals, network}
-Gleam:      lib (facade) + neco_atproto/{lexicon, adapter, drisl, car, stream, wire, permission, goals}
+Rust:       neco_atproto::{AtprotoClient, lexicon, adapter, drisl, car, stream, wire, permission, goals}
+Python:     neco_atproto (AtprotoClient + top-level re-exports + submodules client, lexicon, adapter, permission, goals)
+TypeScript: neco-atproto (AtprotoClient + namespaces lexicon, adapter, goals + top-level re-exports)
+Java:       neco.atproto.{client, lexicon, adapter, stream, wire, permission, goals, network}
+Gleam:      lib (facade) + neco_atproto/{client, lexicon, adapter, drisl, car, stream, wire, permission, goals}
 ```
 
-## 通信層と Rust 固有の拡張
+## 低水準通信層と Rust 固有の拡張
 
-非 Rust 四言語は、単一操作の HTTP 実行を担う低水準バインディングを持ちます。
+五言語共通の薄いクライアントの下には、単一操作の HTTP 実行を担う低水準バインディングを配置しています。既定の再試行規則集合はいずれも空であり、認証ヘッダーや再試行制御を明示的に組み立てたい用途でも直接利用できます。
 
 - Python: `neco_atproto.network_binding` ( `HttpNetworkExecutor` )
 - TypeScript: トップレベルエクスポートの `FetchNetworkExecutor`
 - Java: `neco.atproto.network.NetworkBinding` ( `JavaNetworkExecutor` )
 - Gleam: `network_binding` ( `http_executor` )
 
-既定の再試行規則集合はいずれも空であり、認証ヘッダーと再試行制御は呼び出し側が明示的に与える設計です。
+Rust SDK はこれらに加えて、経路ポリシー検査や OAuth・ライブ購読を備えた高水準クライアント層も同梱しています。
 
-これらに加えて Rust SDK は、アプリケーション構築に必要な高水準クライアント層を提供します。
-
-- クライアントと経路検査: 経路ロールと認証種別を検証しながら実行する `Client`
-- 型付きファサード: XRPC 操作と動画アップロード経路を直接呼び出す `sdk` モジュール
+- ポリシー検証クライアント: 経路ロールと認証種別を検証しながら実行する `Client`
+- 型付き操作ファサード: XRPC 操作と動画アップロード経路を直接呼び出す `sdk` モジュール
 - セッション資格情報: ベアラーと DPoP 資格情報を保存形式で保持する `StoredSession`
 - 認可クライアント: PKCE・PAR・DPoP を実装した `oauth` モジュール
 - ライブ購読: カーソル順序検証と再開制御を備えた `subscription` モジュール
-- 型付きゴール実行: 静的型付き識別子でクライアントへ直結する `GoalEngine`
+- 型付きゴール実行: 静的型付き識別子で `Client` へ直結する `GoalEngine`
 
 ## 五言語の一括検証
 
@@ -68,7 +65,7 @@ Gleam:      lib (facade) + neco_atproto/{lexicon, adapter, drisl, car, stream, w
 ./release-gate.sh
 ```
 
-個別の言語だけを検証するコマンドは次のとおりです。
+個別の言語だけを検証するコマンドは以下を使います。
 
 ```sh
 cargo test --workspace

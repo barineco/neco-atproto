@@ -2,7 +2,7 @@
 
 [English](README.md) | [プロジェクトの概要](../../README-ja.md)
 
-AT Protocol の Lexicon から生成した型とコーデックに加え、CAR・DRISL・購読フレームの純粋復号、XRPC ワイヤー変換、権限集合の評価、およびゴール実行を提供する ESM パッケージです。対応環境は TypeScript 5・Node 22 以降で、`necoherence` 0.3.0 と対応する HTTP アダプターに依存します。
+AT Protocol 向けの ESM パッケージです。薄い HTTP クライアント入口、生成型とコーデック、CAR・DRISL・購読フレームの純粋復号、ワイヤー変換、権限集合の評価、および複数手順実行を提供します。対応環境は TypeScript 5・Node 22 以降で、`necoherence` 0.4.0 と `necoherence-http-adapter` 0.4.0 に依存します。
 
 ## ビルド
 
@@ -12,7 +12,20 @@ npm install
 npm run build
 ```
 
-## 使用例
+## クイックスタート
+
+クライアント `AtprotoClient` を使い、非同期呼び出しでログイン・プロフィール取得・タイムライン取得・投稿・スレッド取得を実行できます。
+
+```ts
+import { AtprotoClient } from "neco-atproto";
+
+const client = new AtprotoClient("https://bsky.social");
+const { client: authed } = await client.login("alice.bsky.social", "app-password");
+const profile = await authed.getProfile("alice.bsky.social");
+const post = await authed.createPost("Hello from neco-atproto");
+```
+
+任意の XRPC 操作には `call` を、複数手順のレシピ実行には `runRecipe` を使えます。純粋ワイヤー変換だけをオフラインで呼び出すこともできます。
 
 ```ts
 import { encodeRequest } from "neco-atproto";
@@ -32,19 +45,21 @@ if (request.kind !== "failure") {
 | 名前空間 | 役割 |
 |---|---|
 | `lexicon` | Lexicon 由来の生成型と値コーデック |
-| `adapter` | 型記述子、既定値付き復号、書記素数計算、レコードキー検証 |
-| `goals` | 同梱カタログ `goals_catalog.json.gz` によるゴール・レシピ実行 |
+| `adapter` | 型記述子、既定値付き復号、書記素数・レコードキー検証、需要部分集合での `NotMaterialized` 判定 |
+| `goals` | 同梱カタログ `goals_catalog.json.gz` による複数手順の実行 |
 
 ### トップレベルエクスポート
 
 | 機能領域 | 主なシンボル |
 |---|---|
+| 薄い HTTP クライアント | `AtprotoClient`, `ClientError` |
+| 認証セッション型 | `Session`, `LoginResult` |
 | DRISL 復号 | `decodeDrisl` ( 決定論的 CBOR の純粋復号 ) |
 | CAR 復号 | `decodeCar` ( 上限付き CAR v1 アーカイブの純粋復号 ) |
 | ストリーム復号 | `decodeFrame`, `decodeMessage` ( firehose フレーム検証 ) |
 | XRPC ワイヤー | `encodeRequest`, `decodeResponse` ( XRPC 変換とエラー分類 ) |
 | 権限集合 | `admitPermissionSetDocument`, `authorizePermissionSet` |
-| HTTP 実行 | `FetchNetworkExecutor`, `executeNetworkOperation` |
+| 低水準 HTTP 実行 | `FetchNetworkExecutor`, `executeNetworkOperation` |
 
 五言語間の対応は [docs/languages.md](../../docs/languages.md)、用語定義は [docs/terminology.md](../../docs/terminology.md) を参照してください。
 

@@ -1,4 +1,5 @@
 export * from './network-binding.js';
+export * from './client.js';
 export * from './drisl.js';
 export * from './car.js';
 export * from './stream.js';

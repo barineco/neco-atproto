@@ -8,7 +8,7 @@ MST-backed secondary indexing and atomic commit projection hooks for AT Protocol
 
 ```toml
 [dependencies]
-neco-atproto-datum = "0.1"
+neco-atproto-datum = "0.2"
 ```
 
 ## Usage

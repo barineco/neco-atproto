@@ -2,6 +2,7 @@ package neco.atproto.goals;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -11,6 +12,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.GZIPInputStream;
+import neco.atproto.adapter.Adapter;
 import neco.atproto.wire.Json;
 import necoherence.composition.SemanticComposition;
 import necoherence.composition.SemanticExecution;
@@ -29,6 +31,7 @@ import necoherence.semantic.SemanticGeneration;
 import necoherence.semantic.SemanticValues;
 import necoherence.semantic.SemanticValues.Absent;
 import necoherence.semantic.SemanticValues.ArrayValue;
+import necoherence.semantic.SemanticValues.IntegerValue;
 import necoherence.semantic.SemanticValues.Member;
 import necoherence.semantic.SemanticValues.NullSlot;
 import necoherence.semantic.SemanticValues.ObjectValue;
@@ -43,7 +46,92 @@ public final class Goals {
     private Goals() {}
 
     private static final String CATALOG_RESOURCE = "/neco/atproto/goals_catalog.json.gz";
+    private static final String CATALOG_REF_KEY = "$catalog_ref";
     private static final long BODY_LIMIT = 16L * 1024L * 1024L;
+
+    public static final class CatalogResolutionException extends IllegalArgumentException {
+        public CatalogResolutionException(String message) {
+            super(message);
+        }
+    }
+
+    private static WireValue resolveCatalogNode(WireValue value, List<WireValue> resolved, int limit) {
+        if (value instanceof ArrayValue arr) {
+            List<WireValue> items = new ArrayList<>(arr.items().size());
+            for (WireValue item : arr.items()) {
+                items.add(resolveCatalogNode(item, resolved, limit));
+            }
+            return new ArrayValue(items);
+        }
+        if (value instanceof ObjectValue obj) {
+            boolean hasRef = false;
+            WireValue refValue = null;
+            for (Member m : obj.members()) {
+                if (m.key().equals(CATALOG_REF_KEY)) {
+                    hasRef = true;
+                    refValue = m.value();
+                }
+            }
+            if (hasRef) {
+                if (obj.members().size() != 1) {
+                    throw new CatalogResolutionException("malformed $catalog_ref object");
+                }
+                if (!(refValue instanceof IntegerValue iv)) {
+                    throw new CatalogResolutionException("invalid $catalog_ref index");
+                }
+                BigInteger bi = iv.value();
+                if (bi.signum() < 0 || bi.compareTo(BigInteger.valueOf(limit)) >= 0) {
+                    throw new CatalogResolutionException("missing or cyclic $catalog_ref: " + bi);
+                }
+                return resolved.get(bi.intValueExact());
+            }
+            List<Member> members = new ArrayList<>(obj.members().size());
+            for (Member m : obj.members()) {
+                members.add(new Member(m.key(), resolveCatalogNode(m.value(), resolved, limit)));
+            }
+            return new ObjectValue(members);
+        }
+        return value;
+    }
+
+    public static ObjectValue resolveCatalogJson(String text) {
+        WireValue parsed;
+        try {
+            parsed = Json.parse(text);
+        } catch (IOException | RuntimeException error) {
+            throw new CatalogResolutionException("invalid goal catalog JSON: " + error.getMessage());
+        }
+        if (!(parsed instanceof ObjectValue root)) {
+            throw new CatalogResolutionException("goal catalog root must be an object");
+        }
+        WireValue schemaVal = root.get("schema");
+        if (!(schemaVal instanceof StringValue sv) || !sv.value().equals("atproto-goal-catalog@3")) {
+            throw new CatalogResolutionException("unsupported goal catalog schema: " + schemaVal);
+        }
+        WireValue sharedVal = root.get("shared");
+        if (!(sharedVal instanceof ArrayValue sharedArr)) {
+            throw new CatalogResolutionException("goal catalog missing shared table");
+        }
+        WireValue recipesVal = root.get("recipes");
+        if (!(recipesVal instanceof ArrayValue recipesArr)) {
+            throw new CatalogResolutionException("goal catalog missing recipes array");
+        }
+        List<WireValue> resolvedShared = new ArrayList<>(sharedArr.items().size());
+        for (int i = 0; i < sharedArr.items().size(); i++) {
+            resolvedShared.add(resolveCatalogNode(sharedArr.items().get(i), resolvedShared, i));
+        }
+        List<WireValue> resolvedRecipes = new ArrayList<>(recipesArr.items().size());
+        for (WireValue recipe : recipesArr.items()) {
+            resolvedRecipes.add(resolveCatalogNode(recipe, resolvedShared, resolvedShared.size()));
+        }
+        List<Member> outMembers = new ArrayList<>();
+        for (Member m : root.members()) {
+            if (m.key().equals("shared")) continue;
+            if (m.key().equals("recipes")) outMembers.add(new Member("recipes", new ArrayValue(resolvedRecipes)));
+            else outMembers.add(m);
+        }
+        return new ObjectValue(outMembers);
+    }
 
     public record SiteDescriptor(String id, String operation, String effect) {}
 
@@ -143,13 +231,13 @@ public final class Goals {
                 if (stream == null) throw new IllegalStateException("Missing goal catalog resource: " + CATALOG_RESOURCE);
                 try (GZIPInputStream gzip = new GZIPInputStream(stream)) {
                     String text = new String(gzip.readAllBytes(), StandardCharsets.UTF_8);
-                    ObjectValue root = (ObjectValue) Json.parse(text);
+                    ObjectValue root = resolveCatalogJson(text);
                     List<String> goals = new ArrayList<>();
                     for (WireValue g : ((ArrayValue) root.get("goals")).items()) {
                         goals.add(((StringValue) g).value());
                     }
-                    WireValue signatures = root.get("signatures");
-                    if (signatures == null) throw new IllegalStateException("Goal catalog missing signatures");
+                    WireValue signatures = Adapter.signatureLibraryWire();
+                    if (signatures == null) throw new IllegalStateException("Adapter missing signature library");
                     ArrayValue items = (ArrayValue) root.get("recipes");
                     List<RecipeEntry> list = new ArrayList<>(items.items().size());
                     for (WireValue rawItem : items.items()) {

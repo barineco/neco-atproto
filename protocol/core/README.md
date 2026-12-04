@@ -8,7 +8,7 @@ Validated, `serde`-serializable Rust types for AT Protocol string primitives (DI
 
 ```toml
 [dependencies]
-neco-atproto-core = "0.1"
+neco-atproto-core = "0.2"
 ```
 
 ## Usage

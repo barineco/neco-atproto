@@ -1,6 +1,6 @@
 [package]
 name = "neco-atproto-docker-pds"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -24,7 +24,7 @@ neco-atproto-core = { path = "../../../protocol/core" }
 neco-atproto-identity = { path = "../../../protocol/identity" }
 neco-atproto-xrpc = { path = "../../../protocol/xrpc" }
 ureq = { version = "3", features = ["platform-verifier"] }
-necoherence = { version = "0.3.2" }
+necoherence = { version = "0.4.0" }
 
 [dev-dependencies]
 neco-sha2 = { version = "0.2" }

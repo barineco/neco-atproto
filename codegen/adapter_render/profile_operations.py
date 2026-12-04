@@ -1,17 +1,8 @@
 from __future__ import annotations
 
-import json
-from .public_operations import quote
 
-
-def python_profile(exchange: dict, basis: dict) -> str:
-    return '''from necoherence import ExpectedSignatureBasis, admit_signature_generation
-from necoherence.signature_values import ValueContext, ValueFailure, format_accepts_fast as _format_accepts_fast, grapheme_length as _grapheme_length
-
-''' + '_PROFILE_EXCHANGE = ' + repr(json.dumps(exchange, ensure_ascii=False, separators=(',', ':'))) + '\nSIGNATURE_EXCHANGE = _PROFILE_EXCHANGE\n_PROFILE_BASIS = ' + repr(basis) + '''
-_CHECKED_PROFILE = admit_signature_generation(ExpectedSignatureBasis(_PROFILE_BASIS, None), _PROFILE_EXCHANGE)
-_VALUE_CONTEXT = ValueContext(_CHECKED_PROFILE.graph)
-class GraphemeComponent(TypedDict):
+def python_profile() -> str:
+    return '''class GraphemeComponent(TypedDict):
     unicode_version: str
     uax29_revision: str
     cluster_profile: str
@@ -46,11 +37,21 @@ def validate_record_key(type_id: str, key: str) -> str:
     if recognize_format("record-key", key) is not True or not specialized:
         raise ValueFailure(type_id, (), "InvalidRecordKey", key)
     return key
+def lookup_type(target_id: str):
+    return LEXICON_RUNTIME.lookup_type(target_id)
+def lookup_definition(target_id: str):
+    return lexicon.lookup_definition(target_id)
+def validate_value(target_id: str, raw):
+    return LEXICON_RUNTIME.validate_value(target_id, raw)
+MATERIALIZATION_MANIFEST = lexicon.MATERIALIZATION_MANIFEST
+MATERIALIZED_SCOPE_DIGEST = lexicon.MATERIALIZED_SCOPE_DIGEST
+materialization_requirement = lexicon.materialization_requirement
+initialize_with_requirement = lexicon.initialize_with_requirement
 '''
 
 
-def typescript_profile(first_export: str) -> str:
-    return '\nconst profileSignatures = lexicon.' + first_export + '''.checked;
+def typescript_profile() -> str:
+    return '''export const profileSignatures = lexiconRuntime.checked.signatures;
 export const signatureLibrary = profileSignatures.library;
 export function format_defined(name: string): boolean { return profileSignatures.context.format(name) !== undefined; }
 export function recognize_format(name: string, text: string): boolean | undefined {
@@ -76,15 +77,20 @@ export function grapheme_profile(): GraphemeProfile {
   if (!rules) throw new V.SemanticEvidenceError("MissingGraphemeRules");
   return { component: rules.component, table_sha256: rules.table_sha256, sources: rules.sources };
 }
+export const materializationManifest = lexicon.materializationManifest;
+export const materializedScopeDigest = lexicon.materializedScopeDigest;
+export const materializationRequirement = lexicon.materializationRequirement;
+export const lookupDefinition = lexicon.lookupDefinition;
+export const initializeWithRequirement = lexicon.initializeWithRequirement;
+export function lookupType(targetId: string) { return lexiconRuntime.lookupType(targetId); }
+export function validateValue(targetId: string, raw: V.ExactJson) { return lexiconRuntime.validateValue(targetId, raw); }
 '''
 
 
-def rust_profile(exchange: dict, basis: dict) -> str:
-    expected = {"basis": basis, "observations": None}
-    return '\npub const EXPECTED_SIGNATURE_BASIS: &str = ' + quote(json.dumps(expected, ensure_ascii=False, separators=(',', ':'))) + ';\npub const SIGNATURE_EXCHANGE: &str = ' + quote(json.dumps(exchange, ensure_ascii=False, separators=(',', ':'))) + ''';
-pub fn initialize() -> Result<Context, necoherence::semantic_exchange::GenerationFailure> {
-    let expected = necoherence::semantic_exchange::decode_expected_signature_basis(EXPECTED_SIGNATURE_BASIS)?;
-    let generation = necoherence::semantic_exchange::signature_generation_context(&expected, SIGNATURE_EXCHANGE)?;
+def rust_profile() -> str:
+    return '''pub fn initialize() -> Result<Context, necoherence::semantic_exchange::GenerationFailure> {
+    let generation = lexicon::initialize_from_bytes(LEXICON_GRAPH_GZ)
+        .map_err(|err| necoherence::semantic_exchange::GenerationFailure::Encoding(err.to_string()))?;
     Ok(Context { generation })
 }
 #[derive(Debug, Clone, Deserialize)]
@@ -119,25 +125,27 @@ pub fn validate_record_key<'a>(context: &Context, type_id: &str, key: &'a str) -
     if recognize_format(context, "record-key", key) != Some(true) || !specialized { return Err(rt::representation(format!("InvalidRecordKey: {type_id}: {key}"))); }
     Ok(key)
 }
+pub fn materialization_manifest() -> rt::MaterializationManifest { lexicon::materialization_manifest() }
+pub fn materialization_requirement() -> rt::MaterializationRequirement { lexicon::materialization_requirement() }
+pub fn lookup_definition(target_id: &str) -> rt::MaterializationLookup<rt::MaterializedDefinition> { lexicon::lookup_definition(target_id) }
+pub fn lookup_type(context: &Context, target_id: &str) -> Result<rt::MaterializationLookup<rt::MaterializedType>, RuntimeFailure> {
+    let wire_cx = context.wire_context()?;
+    Ok(lexicon::lookup_type(&wire_cx, target_id))
+}
+pub fn validate_value(context: &Context, target_id: &str, value: &rt::JsonValue) -> Result<(), RuntimeFailure> {
+    let mut wire_cx = context.wire_context()?;
+    wire_cx.validate_value(target_id, value)
+}
+pub fn initialize_with_requirement(context: &Context, expected: &rt::MaterializationRequirement) -> Result<rt::CheckedMaterializationScope, rt::MaterializationAdmissionFailure> {
+    lexicon::initialize_with_requirement(context.generation(), expected)
+}
 '''
 
 
-def java_profile(exchange: dict, source: str, basis: dict) -> str:
-    expected = {"basis": basis, "observations": None}
-    fragments = lambda value: ',\n'.join('            ' + quote(value[index:index + 6000]) for index in range(0, len(value), 6000))
-    return '''
-    private static String profileBasisJson() { return String.join("", new String[] {
-''' + fragments(json.dumps(expected, ensure_ascii=False, separators=(',', ':'))) + '''
-    }); }
-    private static String profileExchangeJson() { return String.join("", new String[] {
-''' + fragments(json.dumps(exchange, ensure_ascii=False, separators=(',', ':'))) + '''
-    }); }
-    public static String signatureExchangeJson() { return profileExchangeJson(); }
-    private static necoherence.semantic.SemanticValues.Context checkedProfileContext() {
-        try { return TypeSignatures.admitGeneration(necoherence.semantic.SemanticGeneration.GenerationBasis.decode(profileBasisJson()),profileExchangeJson()).valueContext(); }
-        catch(necoherence.semantic.SemanticGeneration.GenerationFailure failure) { throw new ExceptionInInitializerError(failure); }
-    }
-    private static final necoherence.semantic.SemanticValues.Context PROFILE_CONTEXT = checkedProfileContext();
+def java_profile() -> str:
+    return '''    public static String signatureExchangeJson() { return GRAPH_DOCUMENT_JSON; }
+    public static WireValue signatureLibraryWire() { return SIGNATURE_LIBRARY; }
+    private static final necoherence.semantic.SemanticValues.Context PROFILE_CONTEXT = LEXICON_RUNTIME.checked().valueContext();
     public static boolean format_defined(String name) { return PROFILE_CONTEXT.formatDefined(name); }
     public static java.util.Optional<Boolean> recognize_format(String name, String text) { return format_defined(name) ? java.util.Optional.of(PROFILE_CONTEXT.recognizeFormat(name,text)) : java.util.Optional.empty(); }
     public record GraphemeComponent(String unicode_version, String uax29_revision, String cluster_profile) {}
@@ -145,7 +153,7 @@ def java_profile(exchange: dict, source: str, basis: dict) -> str:
     public record GraphemeProfile(GraphemeComponent component, String table_sha256, List<GraphemeSource> sources) {}
     public static GraphemeProfile grapheme_profile() {
         PROFILE_CONTEXT.graphemeRules();
-        WireValue rules=field(field(field(parse(profileExchangeJson()),"signatures"),"profile"),"grapheme_rules");
+        WireValue rules=field(field(SIGNATURE_LIBRARY,"profile"),"grapheme_rules");
         WireValue component=field(rules,"component");
         return new GraphemeProfile(new GraphemeComponent(string(component,"unicode_version"),string(component,"uax29_revision"),string(component,"cluster_profile")),string(rules,"table_sha256"),items(rules,"sources").stream().map(item->new GraphemeSource(string(item,"role"),Origin.from(field(item,"origin")))).toList());
     }
@@ -156,6 +164,14 @@ def java_profile(exchange: dict, source: str, basis: dict) -> str:
         boolean specialized = switch(rule) { case "any" -> true; case "tid", "nsid" -> PROFILE_CONTEXT.recognizeFormat("key:"+rule,key); default -> rule.startsWith("literal:") && key.equals(rule.substring(8)); };
         if (!PROFILE_CONTEXT.recognizeFormat("record-key",key) || !specialized) throw new ValueRejection(TypeSignatures.typeReference(typeId),List.of(),new KeyFormat("record-key"),List.of(),new Present<>(new necoherence.semantic.ExactJson.JsonStr(key)));
         return key;
+    }
+    public static TypeSignatures.MaterializationManifest materializationManifest() { return Lexicon.materializationManifest(); }
+    public static TypeSignatures.MaterializationRequirement materializationRequirement() { return Lexicon.materializationRequirement(); }
+    public static TypeSignatures.MaterializationLookup<TypeSignatures.MaterializedDefinition> lookupDefinition(String targetId) { return Lexicon.lookupDefinition(targetId); }
+    public static TypeSignatures.MaterializationLookup<Lexicon.Codec<?>> lookupType(String targetId) { return LEXICON_RUNTIME.lookupType(targetId); }
+    public static void validateValue(String targetId, WireValue value) throws ValueRejection { LEXICON_RUNTIME.validateValue(targetId, value); }
+    public static TypeSignatures.CheckedMaterializationScope initializeWithRequirement(TypeSignatures.MaterializationRequirement expected) throws TypeSignatures.MaterializationRequirementMismatch {
+        return Lexicon.initializeWithRequirement(LEXICON_RUNTIME.checked(), expected);
     }
 '''
 
@@ -213,14 +229,23 @@ pub fn validate_record_key(context: lexicon.Context, type_id: String, key: Strin
     }
   }
 }
+pub fn materialization_manifest() -> signatures.MaterializationManifest { lexicon.materialization_manifest() }
+pub fn materialization_requirement() -> signatures.MaterializationRequirement { lexicon.materialization_requirement() }
+pub fn lookup_definition(target_id: String) -> signatures.MaterializationLookup(signatures.MaterializedDefinition) { lexicon.lookup_definition(target_id) }
+pub fn lookup_type(context: lexicon.Context, target_id: String) -> signatures.MaterializationLookup(signatures.MaterializedType) { lexicon.lookup_type(context, target_id) }
+pub fn validate_value(context: lexicon.Context, target_id: String, raw: json.JsonValue) -> Result(Nil, lexicon.ValueFailure) { lexicon.validate_value(context, target_id, raw) }
+pub fn initialize_with_requirement(checked: signatures.CheckedGeneration, expected: signatures.MaterializationRequirement) -> Result(lexicon.Context, signatures.MaterializationRequirementMismatch) { lexicon.initialize_with_requirement(checked, expected) }
 '''
 
 
-def gleam_generation(exchange: dict, basis: dict) -> str:
-    from .public_operations import gleam_quote
-    expected = {"basis": basis, "observations": None}
-    return '\npub const expected_basis_json: String = ' + gleam_quote(json.dumps(expected, ensure_ascii=False, separators=(',', ':'))) + '\npub const signature_exchange_json: String = ' + gleam_quote(json.dumps(exchange, ensure_ascii=False, separators=(',', ':'))) + '''
-pub fn admitted_generation() -> Result(signatures.CheckedGeneration, signatures.AdmissionFailure) {
-  signatures.admit_generation(expected_basis_json, signature_exchange_json)
+def gleam_generation() -> str:
+    return '''
+@external(erlang, "adapter_ffi", "lexicon_graph_gz")
+fn ffi_lexicon_graph_gz() -> Result(BitArray, String)
+pub fn admitted_generation() -> Result(signatures.CheckedGeneration, signatures.CompressedGraphFailure) {
+  case ffi_lexicon_graph_gz() {
+    Error(reason) -> Error(signatures.Decompression(reason))
+    Ok(compressed) -> result.map(lexicon.initialize_from_bytes(compressed), lexicon.checked_generation)
+  }
 }
 '''

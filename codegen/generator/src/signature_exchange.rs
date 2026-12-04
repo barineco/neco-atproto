@@ -9,7 +9,10 @@ use necoherence::{
     semantic_exchange as wire, semantic_types::SourceIdentity, signature_admission as admission,
     type_signatures::*,
 };
-use necoherence_generator::renderer::{self, JavaTarget, Target};
+use necoherence_generator::{
+    materialization::MaterializationDemand,
+    renderer::{self, JavaTarget, RenderOptions, Target},
+};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -88,6 +91,13 @@ impl ProductSignature {
         )
     }
     pub fn write(&self, output: &Path) -> Result<()> {
+        self.write_with_demand(output, None)
+    }
+    pub fn write_with_demand(
+        &self,
+        output: &Path,
+        demand: Option<&MaterializationDemand>,
+    ) -> Result<()> {
         fs::create_dir_all(output).map_err(failed)?;
         let exchange_bytes = self.exchange_bytes()?;
         let exchange_text = std::str::from_utf8(&exchange_bytes).map_err(failed)?;
@@ -99,6 +109,10 @@ impl ProductSignature {
             .enumerate()
             .map(|(index, node)| (index, node.id.as_str()))
             .collect();
+        let options = RenderOptions {
+            demand: demand.cloned(),
+            graph_asset_name: "lexicon.graph.json.gz".into(),
+        };
         let mut files: Vec<(&str, Vec<u8>)> = vec![
             ("signature-library.json", self.signature_bytes()?),
             ("adapter-library.json", self.adapter_bytes()?),
@@ -111,18 +125,21 @@ impl ProductSignature {
                 serde_json::to_vec(&indices).map_err(failed)?,
             ),
         ];
-        for (filename, target) in [
-            ("lexicon.rs", Target::Rust),
-            ("lexicon.py", Target::Python),
+        let mut shared_graph: Option<(Vec<u8>, String)> = None;
+        for (filename, stub_filename, target) in [
+            ("lexicon.rs", None, Target::Rust),
+            ("lexicon.py", Some("lexicon.pyi"), Target::Python),
             (
-                "lexicon.ts",
+                "lexicon.js",
+                Some("lexicon.d.ts"),
                 Target::TypeScript {
                     runtime_module: "necoherence".into(),
                 },
             ),
-            ("lexicon.gleam", Target::Gleam),
+            ("lexicon.gleam", None, Target::Gleam),
             (
                 "Lexicon.java",
+                None,
                 Target::Java(JavaTarget {
                     package_name: "neco.atproto.lexicon".into(),
                     class_name: "Lexicon".into(),
@@ -130,9 +147,36 @@ impl ProductSignature {
             ),
         ] {
             let rendered =
-                renderer::render_signature_exchange_for(&target, &expected, exchange_text)
+                renderer::render_signature_exchange(&target, &expected, exchange_text, &options)
                     .map_err(|err| failed(format!("{filename}: {err:?}")))?;
-            files.push((filename, rendered.into_bytes()));
+            if let Some((ref existing, ref existing_sha)) = shared_graph {
+                if existing_sha != &rendered.compressed_graph_sha256
+                    || existing != &rendered.compressed_graph
+                {
+                    return Err(failed(format!(
+                        "{filename}: compressed graph asset differs across targets"
+                    )));
+                }
+            } else {
+                shared_graph = Some((
+                    rendered.compressed_graph.clone(),
+                    rendered.compressed_graph_sha256.clone(),
+                ));
+            }
+            files.push((filename, rendered.primary_source.into_bytes()));
+            if let (Some(stub_name), Some(stub_text)) = (stub_filename, rendered.type_stub) {
+                files.push((stub_name, stub_text.into_bytes()));
+            }
+        }
+        if let Some((graph_bytes, graph_sha256)) = shared_graph {
+            files.push(("lexicon.graph.json.gz", graph_bytes));
+            files.push((
+                "graph-asset.json",
+                canonical_bytes(&json!({
+                    "name": options.graph_asset_name,
+                    "sha256": graph_sha256,
+                })),
+            ));
         }
         for (name, bytes) in files {
             fs::write(output.join(name), bytes).map_err(|e| {

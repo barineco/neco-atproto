@@ -4,11 +4,11 @@ import re
 from adapter_render import public_mappings
 
 
-def native_sdk_bindings(adapter, signature, sources, rust_indices, ts_exports, selection):
-    mapping = public_mappings(sources, rust_indices, ts_exports)["rust"]
+def native_sdk_bindings(adapter, signature, sources, selection):
+    mapping = public_mappings(sources)["rust"]
     noncodec = {row["marker_type"] for row in adapter["permission_sets"]}
     noncodec.update(node["id"] for node in signature["nodes"] if node["shape"]["tag"] == "Opaque")
-    indices = {identity: index for index, identity in enumerate(identity for identity in mapping if identity not in noncodec)}
+    indices = {identity: index for index, identity in enumerate(identity for identity in sorted(mapping) if identity not in noncodec)}
     kinds = {node["id"]: node["shape"]["tag"] for node in signature["nodes"]}
     expected = {row["identity"] for row in selection["operations"]}
     if expected != {row["identity"] for row in adapter["operations"]}:
@@ -25,8 +25,8 @@ def native_sdk_bindings(adapter, signature, sources, rust_indices, ts_exports, s
     return mapping, kinds, indices, names
 
 
-def emit_sdk(adapter, signature, sources, rust_indices, ts_exports, selection):
-    mapping, kinds, indices, names = native_sdk_bindings(adapter, signature, sources, rust_indices, ts_exports, selection)
+def emit_sdk(adapter, signature, sources, selection):
+    mapping, kinds, _indices, names = native_sdk_bindings(adapter, signature, sources, selection)
     code = 'use crate::{adapter, lexicon, client::{Client, ExecutionContext, OperationInput, InputBody, OperationSelection, TypedOperationResponse, SdkFailure}};\n'
     for op in adapter["operations"]:
         identity = json.dumps(op["identity"])
@@ -54,7 +54,7 @@ def emit_sdk(adapter, signature, sources, rust_indices, ts_exports, selection):
         elif kinds[output] == "RawBody":
             outtype, project = 'crate::client::BinaryOutput', 'client.project_binary(response)'
         else:
-            outtype, project = f'lexicon::{mapping[output]}', f'client.project(response, adapter::extract_{indices[output]})'
+            outtype, project = f'lexicon::{mapping[output]}', 'client.project(response, adapter::extract)'
         suffix = ', ' + ', '.join(arguments) if arguments else ''
         code += f'pub fn {name}(client: &Client, execution: &mut ExecutionContext<\'_>{suffix}) -> Result<TypedOperationResponse<{outtype}>, SdkFailure> {{\n'
         code += f'let selection = OperationSelection::Lexicon({identity});\n'
@@ -66,7 +66,7 @@ def emit_sdk(adapter, signature, sources, rust_indices, ts_exports, selection):
 let selection = OperationSelection::BlueskyVideoUpload;
 let parameters = necoherence::exact_json::JsonValue::Obj(vec![("did".into(), necoherence::exact_json::JsonValue::Str(did.as_str().into())), ("name".into(), necoherence::exact_json::JsonValue::Str(name))]);
 let response = client.execute(selection, OperationInput {{ parameters, body: InputBody::Binary {{ media_type: "video/mp4", bytes }} }}, execution)?;
-client.project(response, adapter::extract_{indices[provider_output]})
+client.project(response, adapter::extract)
 }}
 '''
     policy = 'pub const POLICY_JSON: &str = ' + json.dumps(json.dumps({"operations": selection["operations"]}, separators=(",", ":")), ensure_ascii=False) + ';\n'

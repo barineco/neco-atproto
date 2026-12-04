@@ -6,7 +6,7 @@
 
 ## クレートの依存方向
 
-ライブラリおよび実行バイナリの直接依存は次のとおりです。設計時コード生成器と共通対話補助クレートは後段の表に示します。
+ライブラリおよび実行バイナリの直接依存を図にまとめます。設計時コード生成器と共通対話補助クレートは後段の表に示します。
 
 ```mermaid
 graph LR
@@ -114,9 +114,11 @@ graph LR
 | [`neco-atproto-adapter`](../codegen/adapter/) | Lexicon 解析と型シグニチャ・AT 宣言への変換 |
 | [`neco-atproto-generator`](../codegen/generator/) | 閉包収集、ゴール合成、五言語向け生成データの出力 |
 
+これらとは Cargo ワークスペースを分けた crates.io 配布外の検証パッケージとして、暗号・符号化の差分テストと有界ファジングを担う `verification/differential` を配置しています。加えて、`fuzz/` には探索的ファジング用のターゲット群をまとめています。参照実装クレートはこの検証境界のみに閉じており、配布クレートの依存グラフから分離されています。検証範囲と再現手順は [検証と信頼根拠](verification.md) を参照してください。
+
 ## 外部依存の基盤
 
-プロトコル層と五言語 SDK の外部依存はすべてレジストリから解決されます。主要な依存群は次のとおりです。
+プロトコル層と五言語 SDK の外部依存はすべてレジストリから解決されます。主要な依存群を挙げます。
 
 - [neco-crypto](https://github.com/barineco/neco-crypto): ハッシュ、署名、CID、DAG-CBOR、および CAR ライブラリ群
 - [necoherence](https://github.com/barineco/necoherence): 型検証・コード生成・合成実行基盤と各言語の HTTP アダプター

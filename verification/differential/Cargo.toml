@@ -1,0 +1,30 @@
+[package]
+name = "neco-atproto-differential-verification"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+neco-atproto = { path = "../../packages/rust" }
+neco-atproto-core = { path = "../../protocol/core" }
+neco-atproto-pds = { path = "../../services/pds" }
+neco-atproto-repo = { path = "../../protocol/repo" }
+neco-atproto-sync = { path = "../../protocol/sync" }
+neco-atproto-xrpc = { path = "../../protocol/xrpc" }
+neco-car = "0.2.0"
+neco-cbor = "0.2.2"
+neco-cid = "0.3.0"
+neco-p256 = "0.2.0"
+neco-secp = { version = "0.2.0", default-features = false }
+neco-sha2 = "0.2.0"
+
+[dev-dependencies]
+cid = "0.11"
+ipld-core = "0.4"
+k256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+proptest = "1"
+serde_ipld_dagcbor = "0.6"
+sha2 = "0.10"

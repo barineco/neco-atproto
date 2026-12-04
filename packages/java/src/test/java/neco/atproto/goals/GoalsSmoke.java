@@ -34,7 +34,6 @@ public final class GoalsSmoke {
                 Set.of("profile.current.with-login", "profile.current.with-session"));
         equal(Goals.recipesForGoal("video.status"), List.of("video.upload.status"));
 
-        // 1. Single-site resolveHandle
         List<String> resolveSeen = new ArrayList<>();
         Goals.GoalResult resolved = Goals.executeRecipe(
                 "com.atproto.identity.resolveHandle.default",
@@ -49,7 +48,6 @@ public final class GoalsSmoke {
         equal(ExactJson.s(ExactJson.f(((Goals.GoalSuccess) resolved).value(), "did")), "did:plc:alice");
         equal(resolveSeen, List.of("operation"));
 
-        // 2. Two-site composed goal: profile.current.with-login
         List<String> profileSeen = new ArrayList<>();
         Goals.GoalResult profile = Goals.executeRecipe(
                 "profile.current.with-login",
@@ -77,7 +75,6 @@ public final class GoalsSmoke {
         equal(ExactJson.s(ExactJson.f(((Goals.GoalSuccess) profile).value(), "handle")), "alice.test");
         equal(profileSeen, List.of("login", "profile"));
 
-        // 3. Four-site composed goal: video.upload.status
         List<String> videoSeen = new ArrayList<>();
         String b64 = Base64.getEncoder().encodeToString("video-bytes".getBytes(StandardCharsets.UTF_8));
         Goals.GoalResult video = Goals.executeRecipe(
@@ -121,7 +118,6 @@ public final class GoalsSmoke {
         equal(ExactJson.s(ExactJson.f(((Goals.GoalSuccess) video).value(), "state")), "JOB_STATE_COMPLETED");
         equal(videoSeen, List.of("login", "service-auth", "upload", "status"));
 
-        // 4. Invalid input rejected before dispatch
         int[] dispatchCalls = {0};
         Goals.GoalResult invalid = Goals.executeRecipe(
                 "profile.current.with-session",
@@ -133,7 +129,6 @@ public final class GoalsSmoke {
         require(invalid instanceof Goals.GoalExecutionFailure, "invalid input must be rejected");
         equal(dispatchCalls[0], 0);
 
-        // 5. Declared failure propagation
         Goals.GoalResult declared = Goals.executeRecipe(
                 "profile.current.with-login",
                 Map.of("login.input", ExactJson.obj(
@@ -149,6 +144,39 @@ public final class GoalsSmoke {
         equal(failure.embedding(), "login:error:AccountTakedown:error");
         equal(ExactJson.s(ExactJson.f(failure.value(), "error")), "AccountTakedown");
 
-        System.out.println("Java goals smoke: " + checks + " checks passed; 64 goals / 66 recipes, single-site, 2-site, 4-site, invalid input, declared failure");
+        var validCatalog = Goals.resolveCatalogJson(
+                "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"k\":1},{\"nested\":{\"$catalog_ref\":0}}],\"recipes\":[{\"item\":{\"$catalog_ref\":1}}]}");
+        require(validCatalog != null, "valid DAG catalog must resolve");
+        for (String bad : List.of(
+                "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[],\"recipes\":[{\"$catalog_ref\":0}]}",
+                "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"a\":1}],\"recipes\":[{\"$catalog_ref\":1}]}",
+                "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"a\":1}],\"recipes\":[{\"$catalog_ref\":-1}]}",
+                "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"$catalog_ref\":0}],\"recipes\":[]}",
+                "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"$catalog_ref\":1},{\"a\":1}],\"recipes\":[]}",
+                "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"a\":1}],\"recipes\":[{\"$catalog_ref\":0,\"extra\":1}]}",
+                "{\"schema\":\"atproto-goal-catalog@1\",\"shared\":[],\"recipes\":[]}",
+                "not-json")) {
+            boolean rejected = false;
+            try {
+                Goals.resolveCatalogJson(bad);
+            } catch (Goals.CatalogResolutionException expected) {
+                rejected = true;
+            }
+            require(rejected, "invalid catalog must throw CatalogResolutionException: " + bad);
+        }
+
+        equal(neco.atproto.adapter.Adapter.materializationManifest().publicTypes().size(), 340);
+        require(neco.atproto.adapter.Adapter.lookupType("app.bsky.actor.getProfile@/defs/main/parameters")
+                instanceof necoherence.semantic.TypeSignatures.Materialized<?>, "public root must be Materialized");
+        String unmatId = "app.bsky.actor.defs#bskyAppProgressGuide@/defs/bskyAppProgressGuide/properties/guide";
+        var unmat = neco.atproto.adapter.Adapter.lookupType(unmatId);
+        require(unmat instanceof necoherence.semantic.TypeSignatures.NotMaterialized<?>, "non-root node must be NotMaterialized");
+        var unmatInfo = (necoherence.semantic.TypeSignatures.NotMaterialized<?>) unmat;
+        equal(unmatInfo.targetRef(), unmatId);
+        equal(unmatInfo.materializedScopeDigest(), neco.atproto.lexicon.Lexicon.MATERIALIZED_SCOPE_DIGEST);
+        require(neco.atproto.adapter.Adapter.lookupType("com.example.nonexistent@/defs/missing")
+                instanceof necoherence.semantic.TypeSignatures.UnknownTarget<?>, "missing node must be UnknownTarget");
+
+        System.out.println("Java goals smoke: " + checks + " checks passed; 64 goals / 66 recipes, single-site, 2-site, 4-site, invalid input, declared failure, catalog ref rejection, NotMaterialized");
     }
 }

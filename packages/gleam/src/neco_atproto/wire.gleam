@@ -27,7 +27,7 @@ pub type WireFailure {
 }
 
 pub type InitializationFailure {
-  GenerationAdmission(cause: signatures.AdmissionFailure)
+  GenerationAdmission(cause: signatures.CompressedGraphFailure)
   GenerationMismatch(cause: signatures.GenerationBasisMismatch)
   AdapterLibrary(cause: signatures.Failure)
 }

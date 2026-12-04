@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-neco-atproto-relay = "0.1"
+neco-atproto-relay = "0.2"
 ```
 
 アンブレラクレート `neco-atproto-server` の機能フラグ `bgs` からも利用できます。

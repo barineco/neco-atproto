@@ -7,8 +7,10 @@ fn native_bindings_profile_provider_uses_single_native_library() {
     let admitted = neco_atproto::goals::admit_recipe(RecipeId::ProfileCurrentWithSession)
         .expect("recipe admission must succeed");
     assert!(admitted.composition().is_some());
-    let generation = lexicon::initialize().unwrap();
-    let context = lexicon::Context::new(&generation);
+    let generation = neco_atproto::adapter::initialize()
+        .unwrap()
+        .into_generation();
+    let context = lexicon::initialize(&generation).unwrap();
     let client = Client::new().unwrap();
     let engine = GoalEngine::new(&client).unwrap();
     let (mut executor, requests) = support::MockExecutor::new(vec![support::mock_response(

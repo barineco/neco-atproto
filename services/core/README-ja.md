@@ -8,10 +8,10 @@
 
 ```toml
 [dependencies]
-neco-atproto-server-core = "0.1"
+neco-atproto-server-core = "0.2"
 
 # 組込み HTTP・WebSocket ホストを有効にする場合
-neco-atproto-server-core = { version = "0.1", features = ["host-adapter"] }
+neco-atproto-server-core = { version = "0.2", features = ["host-adapter"] }
 ```
 
 ## 使用例

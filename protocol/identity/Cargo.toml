@@ -1,6 +1,6 @@
 [package]
 name = "neco-atproto-identity"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -12,16 +12,16 @@ keywords = ["atproto", "identity", "did", "handle"]
 categories = ["web-programming", "encoding"]
 
 [dependencies]
-neco-atproto-core = { path = "../core", version = "0.1.0" }
-neco-cbor = { version = "0.2.0" }
+neco-atproto-core = { path = "../core", version = "0.2.0" }
+neco-cbor = { version = "0.2.2" }
 neco-cid = { version = "0.3.0" }
 neco-p256 = { version = "0.2" }
 neco-secp = { version = "0.2", default-features = false }
 neco-sha2 = { version = "0.2" }
-neco-atproto-xrpc = { path = "../xrpc", version = "0.1.0" }
+neco-atproto-xrpc = { path = "../xrpc", version = "0.2.0" }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 url = "2"
 
 [dev-dependencies]
 neco-json = { version = "0.2" }
-necoherence = { version = "0.3.2" }
+necoherence = { version = "0.4.0" }

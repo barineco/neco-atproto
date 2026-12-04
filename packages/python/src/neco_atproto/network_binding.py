@@ -175,6 +175,10 @@ class DirectAuth:
     mode: str
     token: str | None = None
 
+    def __repr__(self) -> str:
+        token_repr = "'<redacted>'" if self.token is not None else "None"
+        return f"DirectAuth(mode={self.mode!r}, token={token_repr})"
+
     @staticmethod
     def none() -> DirectAuth:
         return DirectAuth("none")
@@ -304,6 +308,8 @@ def execute_network_operation(
     headers: list[ne.RawHeaderField] = list(auth.headers())
     if request.content_type is not None:
         headers.append(ne.RawHeaderField("Content-Type", request.content_type.encode("utf-8")))
+    if request.body:
+        headers.append(ne.RawHeaderField("Content-Length", str(len(request.body)).encode("ascii")))
     output_decl = descriptor.get("output")
     if isinstance(output_decl, dict) and output_decl.get("encoding") is not None:
         headers.append(ne.RawHeaderField("Accept", str(output_decl["encoding"]).encode("utf-8")))

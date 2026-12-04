@@ -17,18 +17,16 @@ SDK 向け閉包には対象とする HTTP 操作、購読 `com.atproto.sync.sub
 
 ## 生成に関わるディレクトリ
 
-コード生成に関わる各ディレクトリの役割は次のとおりです。
-
 - `codegen/adapter`: Lexicon JSON を厳密な数値・キー表現のまま読み込み、型シグニチャと AT 固有宣言へ変換
-- `codegen/generator`: 入力文書の検証、依存閉包の収集、ゴール合成、および生成用交換データの組み立てを実行
+- `codegen/generator`: 入力文書の検証、依存閉包の収集、需要部分集合の計算、ゴール合成、および生成用交換データの組み立てを実行
 - `codegen/declarations`: エラー応答型と外部条件など、AT 語彙へ補う補助宣言を配置
 - `codegen/inputs`: 外部 upstream ソースのハッシュ固定マニフェスト、ライセンス通知、およびプロファイル定義を配置
 - `codegen/scripts/fetch-sources.py`: マニフェストに基づき upstream ファイルを取得し、バイト長・SHA-256・Git blob SHA-1 を照合
-- `codegen/render.py`: 生成器とレンダラーを実行し、各言語の出力ファイルとマニフェストを更新
+- `codegen/render.py`: 生成器とレンダラーを実行し、各言語の出力ファイル、圧縮アセット、およびマニフェストを更新
 
 ## 外部 upstream ファイルの取得と再生成手順
 
-生成や検証に必要な upstream ファイルは、取得スクリプトでキャッシュ領域 `codegen/inputs/` 配下 ( Git 無視対象 ) へ展開します。グループごとの内容は次のとおりです。
+生成や検証に必要な upstream ファイルは、取得スクリプトでキャッシュ領域 `codegen/inputs/` 配下 ( Git 無視対象 ) へ展開します。
 
 | グループ | 内容 |
 |---|---|
@@ -40,7 +38,7 @@ SDK 向け閉包には対象とする HTTP 操作、購読 `com.atproto.sync.sub
 | `pds` | 検証・PDS 契約生成向けコーパス一式 |
 | `all` | 上記すべて |
 
-リポジトリのルートから再生成を実行する手順は次のとおりです。
+リポジトリのルートから再生成を実行する手順です。
 
 ```sh
 python3 codegen/scripts/fetch-sources.py --group codegen
@@ -51,14 +49,16 @@ python3 codegen/render.py
 
 - 自動取得の抑止: 環境変数 `NECO_ATPROTO_NO_FETCH=1` を指定
 - キャッシュ整合性のみ検査: 取得スクリプトへ `--check` を付与して実行
+- 需要部分集合での生成: `--demand <PATH>` で `MaterializationDemand` 形式の JSON ファイルを指定すると、指定した型とその到達可能閉包だけを具象化。閉包外の宣言済み型に対しては `NotMaterialized` を返し、未定義の型識別子に対する `UnknownTarget` と区別
 
 ## 生成される出力ファイル
 
-再生成によって更新される成果物と配置先は次のとおりです。
+再生成によって更新される主な成果物と配置先をまとめます。
 
 - 五言語の型とコーデック: 各言語パッケージ配下の `lexicon` モジュール
 - 五言語の AT アダプター: 各言語パッケージ配下の `adapter` モジュール
-- 五言語のゴールカタログ: 各言語パッケージ配下の `goals_catalog.json.gz`
+- 五言語の圧縮アセット: 各言語パッケージに同梱する `lexicon.graph.json.gz` および `adapter_library.json.gz`
+- 五言語のゴールカタログ: 共有ノードで正規化した `goals_catalog.json.gz` ( スキーマ `atproto-goal-catalog@3` )
 - Rust SDK 生成コード: `packages/rust/src/` 配下の `sdk.rs`、ポリシー、およびゴール生成ファイル
 
 これらのダイジェストと使用した生成器の版情報は、すべて `codegen/generated-manifest.json` に記録されます。

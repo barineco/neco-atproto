@@ -1,0 +1,54 @@
+[package]
+name = "neco-atproto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+neco-atproto = { path = "../packages/rust" }
+neco-atproto-core = { path = "../protocol/core" }
+neco-atproto-pds = { path = "../services/pds" }
+neco-atproto-repo = { path = "../protocol/repo" }
+neco-atproto-sync = { path = "../protocol/sync" }
+neco-cbor = "0.2.2"
+
+[[bin]]
+name = "car_decode"
+path = "fuzz_targets/car_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "drisl_decode"
+path = "fuzz_targets/drisl_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "firehose_frame"
+path = "fuzz_targets/firehose_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identifiers"
+path = "fuzz_targets/identifiers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pds_jwt"
+path = "fuzz_targets/pds_jwt.rs"
+test = false
+doc = false
+bench = false

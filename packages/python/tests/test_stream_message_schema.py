@@ -16,13 +16,7 @@ from neco_atproto import (
     normalize_drisl,
     normalize_message,
 )
-from neco_atproto.lexicon import (
-    T_com_atproto_sync_subscribeRepos__defs_main_message_schema_156df23fb41a_Com_Atproto_Sync_Subscriberepos_Account as AccountMessage,
-    T_com_atproto_sync_subscribeRepos__defs_main_message_schema_156df23fb41a_Com_Atproto_Sync_Subscriberepos_Commit as CommitMessage,
-    T_com_atproto_sync_subscribeRepos__defs_main_message_schema_156df23fb41a_Com_Atproto_Sync_Subscriberepos_Identity as IdentityMessage,
-    T_com_atproto_sync_subscribeRepos__defs_main_message_schema_156df23fb41a_Com_Atproto_Sync_Subscriberepos_Info as InfoMessage,
-    T_com_atproto_sync_subscribeRepos__defs_main_message_schema_156df23fb41a_Com_Atproto_Sync_Subscriberepos_Sync as SyncMessage,
-)
+from necoherence.generated_runtime import GeneratedRecord, GeneratedVariant
 
 
 _OPERATION = "com.atproto.sync.subscribeRepos"
@@ -40,12 +34,9 @@ _MESSAGES = {
     "#account": {"seq": 4, "did": "did:plc:example", "time": _TIME, "active": False, "status": "future-status"},
     "#info": {"name": "future-info", "message": "updated"},
 }
-_MESSAGE_TYPES = {
-    "#commit": CommitMessage,
-    "#sync": SyncMessage,
-    "#identity": IdentityMessage,
-    "#account": AccountMessage,
-    "#info": InfoMessage,
+_MESSAGE_TYPE_IDS = {
+    variant: f"{_OPERATION}@/defs/main/message/schema/$variant/{_OPERATION}{variant}"
+    for variant in _MESSAGES
 }
 
 
@@ -93,8 +84,11 @@ def test_selected_message_definition_restores_typed_fields_and_preserves_model(v
     decoded = _decode(variant, payload)
     assert isinstance(decoded, SubscribeReposMessage)
     assert decoded.variant == variant
-    assert type(decoded.value) is _MESSAGE_TYPES[variant]
+    assert isinstance(decoded.value, GeneratedVariant)
+    assert decoded.value.branch == _OPERATION + variant
     value = decoded.value.value
+    assert isinstance(value, GeneratedRecord)
+    assert value.type_id == _MESSAGE_TYPE_IDS[variant]
     if variant == "#info":
         assert value.name == "future-info"
     else:
@@ -153,7 +147,10 @@ def test_header_type_selects_schema_without_using_payload_discriminator() -> Non
     assert decoded.condition == "MissingRequired"
     decoded = _decode("#info", {"$type": _OPERATION + "#identity", "name": "future"})
     assert isinstance(decoded, SubscribeReposMessage)
-    assert type(decoded.value) is InfoMessage
+    assert isinstance(decoded.value, GeneratedVariant)
+    assert decoded.value.branch == _OPERATION + "#info"
+    assert isinstance(decoded.value.value, GeneratedRecord)
+    assert decoded.value.value.type_id == _MESSAGE_TYPE_IDS["#info"]
     assert decoded.value.value.name == "future"
     assert normalize_message(decoded)["value"]["$type"] == _OPERATION + "#identity"
 
@@ -163,13 +160,19 @@ def test_schema_checks_distinguish_exact_bounds_from_overflow() -> None:
     payload["blocks"] = b"x" * 10000
     decoded = _decode("#sync", payload)
     assert isinstance(decoded, SubscribeReposMessage)
-    assert type(decoded.value) is SyncMessage
+    assert isinstance(decoded.value, GeneratedVariant)
+    assert decoded.value.branch == _OPERATION + "#sync"
+    assert isinstance(decoded.value.value, GeneratedRecord)
+    assert decoded.value.value.type_id == _MESSAGE_TYPE_IDS["#sync"]
     assert decoded.value.value.blocks == payload["blocks"]
     payload = deepcopy(_MESSAGES["#commit"])
     payload["ops"] *= 200
     decoded = _decode("#commit", payload)
     assert isinstance(decoded, SubscribeReposMessage)
-    assert type(decoded.value) is CommitMessage
+    assert isinstance(decoded.value, GeneratedVariant)
+    assert decoded.value.branch == _OPERATION + "#commit"
+    assert isinstance(decoded.value.value, GeneratedRecord)
+    assert decoded.value.value.type_id == _MESSAGE_TYPE_IDS["#commit"]
     assert len(decoded.value.value.ops) == 200
 
 

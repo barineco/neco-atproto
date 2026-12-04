@@ -18,7 +18,7 @@ fn run() -> Result<Value> {
         Failure::new(
             "command",
             Condition::Arguments,
-            "verify, closure, translate, solve, render, or pds-contracts",
+            "verify, closure, translate, solve, render, pds-contracts, goal-catalog, or goal-metadata",
             "absent",
         )
     })?;
@@ -36,7 +36,7 @@ fn run() -> Result<Value> {
         return Err(Failure::new(
             "command",
             Condition::Arguments,
-            "verify, closure, translate, solve, render, or pds-contracts",
+            "verify, closure, translate, solve, render, pds-contracts, goal-catalog, or goal-metadata",
             command,
         ));
     }
@@ -55,6 +55,7 @@ fn run() -> Result<Value> {
                 | "--product-revision"
                 | "--policy-evidence"
                 | "--recipe"
+                | "--demand"
         ) {
             return Err(Failure::new(
                 "option",
@@ -135,7 +136,34 @@ fn run() -> Result<Value> {
         );
     }
     if let Some(output) = options.get("--output") {
-        product.write(&PathBuf::from(output))?;
+        let demand = match options.get("--demand") {
+            Some(path) => {
+                let bytes = input::read(&PathBuf::from(path))?;
+                let text = std::str::from_utf8(&bytes).map_err(|err| {
+                    Failure::new(
+                        "--demand",
+                        Condition::Schema,
+                        "UTF-8 demand JSON",
+                        err.to_string(),
+                    )
+                })?;
+                Some(
+                    necoherence_generator::materialization::MaterializationDemand::decode_json(
+                        text,
+                    )
+                    .map_err(|err| {
+                        Failure::new(
+                            "--demand",
+                            Condition::Schema,
+                            "materialization demand JSON",
+                            err,
+                        )
+                    })?,
+                )
+            }
+            None => None,
+        };
+        product.write_with_demand(&PathBuf::from(output), demand.as_ref())?;
     }
     product.json()
 }

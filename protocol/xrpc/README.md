@@ -8,7 +8,7 @@ Typed XRPC query and procedure encoding, HTTP execution boundary, response/error
 
 ```toml
 [dependencies]
-neco-atproto-xrpc = "0.1"
+neco-atproto-xrpc = "0.2"
 ```
 
 ## Usage

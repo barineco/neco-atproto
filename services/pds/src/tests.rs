@@ -906,9 +906,42 @@ fn file_builder_rejects_corrupted_repository_block_file() {
 }
 
 #[cfg(unix)]
+struct DirectoryPermissionGuard {
+    path: std::path::PathBuf,
+    restore: std::fs::Permissions,
+}
+
+#[cfg(unix)]
+impl Drop for DirectoryPermissionGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.path, self.restore.clone());
+    }
+}
+
+#[cfg(unix)]
+fn readonly_directory_denies_writes() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(_) => return false,
+    };
+    if std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o500)).is_err() {
+        return false;
+    }
+    let denied = std::fs::File::create(probe.path().join("probe")).is_err();
+    let _ = std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o700));
+    denied
+}
+
+#[cfg(unix)]
 #[test]
 fn durable_publish_permission_failure_rolls_back_same_process_repository() {
     use std::os::unix::fs::PermissionsExt;
+
+    if !readonly_directory_denies_writes() {
+        return;
+    }
 
     let directory = tempfile::tempdir().expect("temporary directory");
     let app = PdsBuilder::new(Did::new("did:web:localhost").expect("did"))
@@ -938,18 +971,22 @@ fn durable_publish_permission_failure_rolls_back_same_process_repository() {
         .0
         .clone();
 
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500))
-        .expect("deny writes");
-    let failed = state.create_record(
-        &repo,
-        "app.bsky.feed.post",
-        Some("denied"),
-        &test_post("denied"),
-        neco_atproto_repo::commit_manager::ValidateMode::Disabled,
-        None,
-    );
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-        .expect("restore writes");
+    let failed = {
+        let _guard = DirectoryPermissionGuard {
+            path: directory.path().to_path_buf(),
+            restore: std::fs::Permissions::from_mode(0o700),
+        };
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500))
+            .expect("deny writes");
+        state.create_record(
+            &repo,
+            "app.bsky.feed.post",
+            Some("denied"),
+            &test_post("denied"),
+            neco_atproto_repo::commit_manager::ValidateMode::Disabled,
+            None,
+        )
+    };
     assert!(failed.is_err());
     assert_eq!(
         state.repos[repo.as_str()]
@@ -985,6 +1022,10 @@ fn durable_publish_permission_failure_rolls_back_same_process_repository() {
 fn repository_block_flush_failure_keeps_h1_in_process_and_after_restart() {
     use std::os::unix::fs::PermissionsExt;
 
+    if !readonly_directory_denies_writes() {
+        return;
+    }
+
     let directory = tempfile::tempdir().expect("temporary directory");
     let build = || {
         PdsBuilder::new(Did::new("did:web:localhost").expect("did"))
@@ -1017,9 +1058,13 @@ fn repository_block_flush_failure_keeps_h1_in_process_and_after_restart() {
             .clone()
     };
     let block_directory = directory.path().join("repository-blocks");
-    std::fs::set_permissions(&block_directory, std::fs::Permissions::from_mode(0o500))
-        .expect("deny block writes");
     {
+        let _guard = DirectoryPermissionGuard {
+            path: block_directory.clone(),
+            restore: std::fs::Permissions::from_mode(0o700),
+        };
+        std::fs::set_permissions(&block_directory, std::fs::Permissions::from_mode(0o500))
+            .expect("deny block writes");
         let mut state = app.state.lock().expect("state lock");
         for rkey in ["h2", "h3"] {
             assert!(state
@@ -1048,8 +1093,6 @@ fn repository_block_flush_failure_keeps_h1_in_process_and_after_restart() {
         }
         assert!(state.get_record(&repo, "app.bsky.feed.post", "h1").is_ok());
     }
-    std::fs::set_permissions(&block_directory, std::fs::Permissions::from_mode(0o700))
-        .expect("restore block writes");
     drop(app);
 
     let reopened = build().expect("reopen H1");

@@ -1,15 +1,15 @@
 [package]
 name = "neco-atproto-generator"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 publish = false
 
 [dependencies]
-necoherence = "0.3.2"
-necoherence-generator = "0.3.2"
-necoherence-composition-solver = "0.3.2"
-neco-quotient-certificate = "0.2.0"
+necoherence = "0.4.0"
+necoherence-generator = "0.4.1"
+necoherence-composition-solver = "0.4.0"
+neco-quotient-certificate = "0.3.0"
 neco-atproto-adapter = { path = "../adapter" }
 num-bigint = "0.4"
 serde = { version = "1", features = ["derive"] }

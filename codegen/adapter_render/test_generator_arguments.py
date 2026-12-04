@@ -44,7 +44,7 @@ class GeneratorArgumentsTests(unittest.TestCase):
         with patch.object(sys, "argv", argv), patch.object(
             render, "validate_permission_source", return_value={}
         ), patch.object(render, "command") as command, patch.object(
-            render, "render_all", return_value={"counts": {}, "digests": {}}
+            render, "render_all", return_value={"counts": {}, "digests": {}, "materialized_scope_digest": "0" * 64}
         ), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(render.main(), 0)
         first_call = command.call_args_list[0].args[0]
@@ -59,7 +59,7 @@ class GeneratorArgumentsTests(unittest.TestCase):
         with patch.object(sys, "argv", argv), patch.object(
             render, "validate_permission_source", return_value={}
         ) as validate_permission, patch.object(render, "command") as command, patch.object(
-            render, "render_all", return_value={"counts": {}, "digests": {}}
+            render, "render_all", return_value={"counts": {}, "digests": {}, "materialized_scope_digest": "0" * 64}
         ), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(render.main(), 0)
         validate_permission.assert_called_once_with(
@@ -83,6 +83,18 @@ class GeneratorArgumentsTests(unittest.TestCase):
         arguments = [item.value for item in commands[0].elts if isinstance(item, ast.Constant)]
         self.assertEqual(arguments[arguments.index("--permission-source") + 1], "<permission-source>")
         self.assertEqual(arguments[arguments.index("--profile-source") + 1], "<profile-source>")
+
+    def test_demand_flag_is_forwarded_to_generator_arguments(self):
+        source, protocol, permission, profile, output, demand = map(
+            Path, ("source", "protocol", "permission", "profile", "output", "demand.json")
+        )
+        arguments = render.generator_arguments(
+            source, protocol, permission, profile, output, demand=demand
+        )
+        self.assertEqual(
+            arguments[arguments.index("--demand") + 1],
+            str(demand.resolve()),
+        )
 
 
 if __name__ == "__main__":

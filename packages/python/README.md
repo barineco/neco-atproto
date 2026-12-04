@@ -2,9 +2,9 @@
 
 [日本語](README-ja.md) | [Project overview](../../README.md)
 
-AT Protocol Python SDK providing Lexicon-generated types and codecs, pure DRISL, CAR, and firehose decoders, XRPC wire codecs, permission-set evaluation, and goal execution.
+AT Protocol Python SDK providing a thin HTTP client entry point, Lexicon-generated types and codecs, pure DRISL, CAR, and firehose decoders, XRPC wire codecs, permission-set evaluation, and multi-step workflow execution.
 
-Requires Python 3.14 or later with `necoherence` 0.3.0 and its HTTP adapter.
+Requires Python 3.12 or later with `necoherence` 0.4.0 and `necoherence-http-adapter` 0.4.0.
 
 ## Installation
 
@@ -12,7 +12,20 @@ Requires Python 3.14 or later with `necoherence` 0.3.0 and its HTTP adapter.
 pip install ./packages/python
 ```
 
-## Usage
+## Quickstart
+
+Use `AtprotoClient` to log in, read profiles and timelines, publish posts, and fetch post threads:
+
+```python
+from neco_atproto import AtprotoClient
+
+client = AtprotoClient("https://bsky.social")
+authed, _session = client.login("alice.bsky.social", "app-password")
+profile = authed.get_profile("alice.bsky.social")
+post = authed.create_post("Hello from neco-atproto")
+```
+
+Use `call` for arbitrary XRPC operations and `run_recipe` for multi-step workflows. The pure wire codecs also work offline without a network layer:
 
 ```python
 from neco_atproto import adapter, encode_query, operation_value
@@ -26,14 +39,15 @@ query = encode_query(operation, params)
 
 | Module | Role |
 |---|---|
-| `neco_atproto.lexicon` | Lexicon-derived types and value codecs |
-| `neco_atproto.adapter` | Type descriptors, default-aware decoding, grapheme counts, and rkey validation |
+| `neco_atproto.client` | Thin HTTP client entry point (immutable session, generic calls, recipes, and typed errors) |
+| `neco_atproto.lexicon` | Lexicon-derived types, value codecs, and type stubs (`lexicon.pyi`) |
+| `neco_atproto.adapter` | Type descriptors, default-aware decoding, grapheme and rkey validation, and `NotMaterialized` lookup |
 | `neco_atproto.drisl` | Pure deterministic CBOR decoder |
 | `neco_atproto.car` | Pure bounded CAR v1 archive decoder |
 | `neco_atproto.stream` | Firehose frame decoding and schema validation |
 | `neco_atproto.wire` | XRPC request encoding, response decoding, and error classification |
 | `neco_atproto.permission` | Permission-set admission, interpretation, and authorization |
-| `neco_atproto.goals` | Goal and recipe execution backed by `goals_catalog.json.gz` |
+| `neco_atproto.goals` | Multi-step workflow execution backed by `goals_catalog.json.gz` |
 | `neco_atproto.network_binding` | Single-operation HTTP execution (`HttpNetworkExecutor`) and retry policy |
 
 See [docs/languages.md](../../docs/languages.md) for cross-language correspondence and [docs/terminology.md](../../docs/terminology.md) for concept definitions.

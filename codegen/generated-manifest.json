@@ -1,6 +1,7 @@
 {
+  "adapter_asset_sha256": "030e673965e9374a91187bce469ccd459b17bb9e57da7dd22e9a6a0ee97786d2",
   "commands": {
-    "adapter_emitter": "adapter_render.emit_all(adapter_bytes, signature_bytes, generated_sources, rust_indices, typescript_exports, exchange_bytes, basis_bytes)",
+    "adapter_emitter": "adapter_render.emit_all(adapter_bytes, signature_bytes, generated_sources, exchange_bytes, basis_bytes)",
     "generation": [
       "python3",
       "codegen/render.py",
@@ -32,7 +33,7 @@
       "--output",
       "<generated-input>"
     ],
-    "renderer": "necoherence_generator::renderer::render_signature_exchange_for(&target, &expected, &exchange)"
+    "renderer": "necoherence_generator::renderer::render_signature_exchange(&target, &expected, &exchange, &options)"
   },
   "counts": {
     "annotations": 489,
@@ -40,26 +41,31 @@
     "codec_dispatch": {
       "gleam": {
         "codecs": 1838,
+        "materialized": 340,
         "non_codecs": 0,
         "types": 1838
       },
       "java": {
         "codecs": 1838,
+        "materialized": 340,
         "non_codecs": 0,
         "types": 1838
       },
       "python": {
         "codecs": 1838,
+        "materialized": 340,
         "non_codecs": 0,
         "types": 1838
       },
       "rust": {
         "codecs": 1838,
+        "materialized": 340,
         "non_codecs": 0,
         "types": 1838
       },
       "typescript": {
         "codecs": 1838,
+        "materialized": 340,
         "non_codecs": 0,
         "types": 1838
       }
@@ -91,6 +97,7 @@
     "unsupported_attributes": 0,
     "wire_tags": 109
   },
+  "demand_sha256": null,
   "digests": {
     "adapter_library_sha256": "133f4c13957efb487f1aea127afa8556831b28728496a3fee7cd38aaef0cd5c4",
     "basis_sha256": "1da4a5c909f1db4d154a981ac18c8138bdbf341e1ec0edc9669ae7ea7a67bc00",
@@ -2381,9 +2388,11 @@
         "id": "video.upload.status"
       }
     ],
+    "schema": "atproto-goal-catalog@3",
     "selection_sha256": "ac15486e54153dc61ff63d06f19b9dcd59fe320a0a34003b4ffb16c6e757e776",
     "solver_sha256": "609df342c687365afa12c600db5344afd06d15ba801021a7227a3f2423c2a7a9"
   },
+  "graph_asset_sha256": "d0cfd1526c8dab413ee483510fc5cf5fdf11638c77dc2dd306261de19a3a6418",
   "inputs": {
     "adapter_library_sha256": "133f4c13957efb487f1aea127afa8556831b28728496a3fee7cd38aaef0cd5c4",
     "basis_sha256": "1da4a5c909f1db4d154a981ac18c8138bdbf341e1ec0edc9669ae7ea7a67bc00",
@@ -7578,85 +7587,170 @@
     },
     "source_manifest_sha256": "f80d5ab683470fe8f948813b00075ad02cd03c0345b3be5a437ed907e01f6282"
   },
+  "materialized_scope_digest": "8827402c9a9a46bfa39411ffc00e2bcf9952b7090108522d18c0327235e71ba9",
   "necoherence_schema_sha256": "640ac7811659815a124b0b4da8caf2798eb1ffce883dded47423db2b4e4ce58a",
-  "necoherence_version": "0.3.0",
+  "necoherence_version": "0.4.0",
   "outputs": [
     {
-      "bytes": 6727180,
+      "bytes": 257994,
       "kind": "lexicon",
       "language": "python",
       "path": "packages/python/src/neco_atproto/lexicon.py",
-      "sha256": "5f30f07128e6cdbf28f7e2d66390d43a3fd7272f3c5c1fc50654469dea3ca2e1"
+      "sha256": "2714d306901aeef3eab7ab40eae4528262e7a86bab47821020775d51b73b02c4"
     },
     {
-      "bytes": 3891646,
+      "bytes": 692525,
       "kind": "lexicon",
       "language": "rust",
       "path": "packages/rust/src/lexicon.rs",
-      "sha256": "11d8b5018092d6f17d85d509fe3e172bfea658baf0b4aa534b37b7d96a6616d4"
+      "sha256": "55c87c0098a0da599a0d732896aeada5c500c25c898ba70cbdc0d99d07859e64"
     },
     {
-      "bytes": 7942601,
+      "bytes": 221516,
       "kind": "lexicon",
       "language": "typescript",
-      "path": "packages/typescript/src/lexicon.ts",
-      "sha256": "4c8b20a5ebde75e6a8848e636cc16150f21e5df9c3b3384abde08bdba3ce02da"
+      "path": "packages/typescript/src/lexicon.js",
+      "sha256": "91af0da0aed148840bf364c4a47a473f8174e0845919f01d11303b5688cd449e"
     },
     {
-      "bytes": 13758226,
+      "bytes": 5176001,
       "kind": "lexicon",
       "language": "java",
       "path": "packages/java/src/main/java/neco/atproto/lexicon/Lexicon.java",
-      "sha256": "9a2aa3bfd0ac9e5e321cb5573fef28dd4061d8ed53b83eca8656bf0fe06968db"
+      "sha256": "e4c46f29a8b097fc9cda953a1ba780961716e54dd70b109fd59a6602030c0659"
     },
     {
-      "bytes": 9469364,
+      "bytes": 2908334,
       "kind": "lexicon",
       "language": "gleam",
       "path": "packages/gleam/src/neco_atproto/lexicon.gleam",
-      "sha256": "2516443e26f70cd6c13e14a7aa34000f0519987f84e5f286397dbbaef28db4fc"
+      "sha256": "e342dffef357a79c229cf5bd68f7d85921bf110e7086506edc9431a3c4bd613b"
     },
     {
-      "bytes": 3705672,
+      "bytes": 11690,
       "kind": "adapter",
       "language": "python",
       "path": "packages/python/src/neco_atproto/adapter.py",
-      "sha256": "623aec578991d72032971941306287c58b05fb9d134d29b52c4e1ed7bb8704cd"
+      "sha256": "a11f9183cd5abec1fc8516576f9288e42b12a51251e30ccba95bb5e02a71aea6"
     },
     {
-      "bytes": 7398468,
+      "bytes": 106813,
       "kind": "adapter",
       "language": "rust",
       "path": "packages/rust/src/adapter.rs",
-      "sha256": "55de68f4f44536e873abe044535cfd31e17dbe9fd14d2e124a50512ec1199bb5"
+      "sha256": "9f9fd6b916249b1d00f2126e443d7d3a6c8ad4be0ff75dd0d76f0fd2f8ac21d1"
     },
     {
-      "bytes": 2374921,
+      "bytes": 14781,
       "kind": "adapter",
       "language": "typescript",
       "path": "packages/typescript/src/adapter.ts",
-      "sha256": "8fabdbdc7dedce486cd9ae390ae612745a27471bf739ed5a26ad5586f91c6be2"
+      "sha256": "f5747132a21994124cc0f86ab98e71cee69caed0273a8c331a734f93c914fb04"
     },
     {
-      "bytes": 4250938,
+      "bytes": 21807,
       "kind": "adapter",
       "language": "java",
       "path": "packages/java/src/main/java/neco/atproto/adapter/Adapter.java",
-      "sha256": "06472a29c7a8d5df5021eeae02680516e6e83845e896d8acfc623cbebe928f68"
+      "sha256": "f769e92332ddac75013131108fc0cac7169e4a23cec06ffc9b6a049c493b544c"
     },
     {
-      "bytes": 5337070,
+      "bytes": 355036,
       "kind": "adapter",
       "language": "gleam",
       "path": "packages/gleam/src/neco_atproto/adapter.gleam",
-      "sha256": "cc9b5d0d1d79109fb0641d881046351ede56021e2057011777546aecd3baed92"
+      "sha256": "26c7cc40904f1844fb52e0ec0f433b2b8cd5914f886fd5e4ad45712746382b06"
     },
     {
-      "bytes": 40137,
+      "bytes": 841354,
+      "kind": "lexicon_stub",
+      "language": "python",
+      "path": "packages/python/src/neco_atproto/lexicon.pyi",
+      "sha256": "42ecbc6a18b8e4e3f674e8e75756e2f166d58c16253dcbbff665deeae67b630b"
+    },
+    {
+      "bytes": 214033,
+      "kind": "lexicon_stub",
+      "language": "typescript",
+      "path": "packages/typescript/src/lexicon.d.ts",
+      "sha256": "859ce778ebf787a8167b5b054ec550e5dae06cc29dd6b175e4ac3b82ae0a73fb"
+    },
+    {
+      "bytes": 150777,
+      "kind": "graph_asset",
+      "language": "rust",
+      "path": "packages/rust/src/lexicon.graph.json.gz",
+      "sha256": "d0cfd1526c8dab413ee483510fc5cf5fdf11638c77dc2dd306261de19a3a6418"
+    },
+    {
+      "bytes": 150777,
+      "kind": "graph_asset",
+      "language": "python",
+      "path": "packages/python/src/neco_atproto/lexicon.graph.json.gz",
+      "sha256": "d0cfd1526c8dab413ee483510fc5cf5fdf11638c77dc2dd306261de19a3a6418"
+    },
+    {
+      "bytes": 150777,
+      "kind": "graph_asset",
+      "language": "typescript",
+      "path": "packages/typescript/src/lexicon.graph.json.gz",
+      "sha256": "d0cfd1526c8dab413ee483510fc5cf5fdf11638c77dc2dd306261de19a3a6418"
+    },
+    {
+      "bytes": 150777,
+      "kind": "graph_asset",
+      "language": "java",
+      "path": "packages/java/src/main/resources/neco/atproto/lexicon.graph.json.gz",
+      "sha256": "d0cfd1526c8dab413ee483510fc5cf5fdf11638c77dc2dd306261de19a3a6418"
+    },
+    {
+      "bytes": 150777,
+      "kind": "graph_asset",
+      "language": "gleam",
+      "path": "packages/gleam/priv/lexicon.graph.json.gz",
+      "sha256": "d0cfd1526c8dab413ee483510fc5cf5fdf11638c77dc2dd306261de19a3a6418"
+    },
+    {
+      "bytes": 23042,
+      "kind": "adapter_asset",
+      "language": "rust",
+      "path": "packages/rust/src/adapter_library.json.gz",
+      "sha256": "030e673965e9374a91187bce469ccd459b17bb9e57da7dd22e9a6a0ee97786d2"
+    },
+    {
+      "bytes": 23042,
+      "kind": "adapter_asset",
+      "language": "python",
+      "path": "packages/python/src/neco_atproto/adapter_library.json.gz",
+      "sha256": "030e673965e9374a91187bce469ccd459b17bb9e57da7dd22e9a6a0ee97786d2"
+    },
+    {
+      "bytes": 23042,
+      "kind": "adapter_asset",
+      "language": "typescript",
+      "path": "packages/typescript/src/adapter_library.json.gz",
+      "sha256": "030e673965e9374a91187bce469ccd459b17bb9e57da7dd22e9a6a0ee97786d2"
+    },
+    {
+      "bytes": 23042,
+      "kind": "adapter_asset",
+      "language": "java",
+      "path": "packages/java/src/main/resources/neco/atproto/adapter_library.json.gz",
+      "sha256": "030e673965e9374a91187bce469ccd459b17bb9e57da7dd22e9a6a0ee97786d2"
+    },
+    {
+      "bytes": 23042,
+      "kind": "adapter_asset",
+      "language": "gleam",
+      "path": "packages/gleam/priv/adapter_library.json.gz",
+      "sha256": "030e673965e9374a91187bce469ccd459b17bb9e57da7dd22e9a6a0ee97786d2"
+    },
+    {
+      "bytes": 39896,
       "kind": "sdk",
       "language": "rust",
       "path": "packages/rust/src/sdk.rs",
-      "sha256": "58403b95fed535d7e44350882188e17d205ad889d97ee080bfb01d2cb41bd79c"
+      "sha256": "3d3f9c7db201b1641c8fb75748fbfd2f92246ab8f8c7669079a5391662a3e1d3"
     },
     {
       "bytes": 73489,
@@ -7666,46 +7760,46 @@
       "sha256": "3237a5422458090555a0f9433ec77f06dadb3bb86887846d9abca3082dff706d"
     },
     {
-      "bytes": 193748,
+      "bytes": 196907,
       "kind": "goals",
       "language": "rust",
       "path": "packages/rust/src/goals_generated.rs",
-      "sha256": "ab48315e4d70ea23a3502218b158150f1d7ab56b76ac886c69be85e4a72dfcf0"
+      "sha256": "fc82281a9c4765522b907058e21f380f60fbf86589772e4a86e3605fa3837e4e"
     },
     {
-      "bytes": 418374,
+      "bytes": 119323,
       "kind": "goals",
       "language": "rust",
       "path": "packages/rust/src/goals_catalog.json.gz",
-      "sha256": "6033f9734c236157488959336656681f64b9043e774dc3d7eb8afe906518c71c"
+      "sha256": "eba87c1bcf21e97989e023f448398277b652647505d81d865c14ce9204080041"
     },
     {
-      "bytes": 418374,
+      "bytes": 119323,
       "kind": "goals",
       "language": "python",
       "path": "packages/python/src/neco_atproto/goals_catalog.json.gz",
-      "sha256": "6033f9734c236157488959336656681f64b9043e774dc3d7eb8afe906518c71c"
+      "sha256": "eba87c1bcf21e97989e023f448398277b652647505d81d865c14ce9204080041"
     },
     {
-      "bytes": 418374,
+      "bytes": 119323,
       "kind": "goals",
       "language": "typescript",
       "path": "packages/typescript/src/goals_catalog.json.gz",
-      "sha256": "6033f9734c236157488959336656681f64b9043e774dc3d7eb8afe906518c71c"
+      "sha256": "eba87c1bcf21e97989e023f448398277b652647505d81d865c14ce9204080041"
     },
     {
-      "bytes": 418374,
+      "bytes": 119323,
       "kind": "goals",
       "language": "java",
       "path": "packages/java/src/main/resources/neco/atproto/goals_catalog.json.gz",
-      "sha256": "6033f9734c236157488959336656681f64b9043e774dc3d7eb8afe906518c71c"
+      "sha256": "eba87c1bcf21e97989e023f448398277b652647505d81d865c14ce9204080041"
     },
     {
-      "bytes": 418374,
+      "bytes": 119323,
       "kind": "goals",
       "language": "gleam",
       "path": "packages/gleam/priv/goals_catalog.json.gz",
-      "sha256": "6033f9734c236157488959336656681f64b9043e774dc3d7eb8afe906518c71c"
+      "sha256": "eba87c1bcf21e97989e023f448398277b652647505d81d865c14ce9204080041"
     }
   ],
   "public_values": {
@@ -7721,9 +7815,12 @@
       "recognize_format",
       "grapheme_count",
       "grapheme_profile",
-      "validate_record_key"
+      "validate_record_key",
+      "lookup_type",
+      "lookup_definition",
+      "validate_value"
     ],
     "origins_sha256": "557c0558cc98c8605978d924ef42dea3ac3303e23b035fdff22cb72f8589a2e3"
   },
-  "schema": "lexicon-generated-manifest@3"
+  "schema": "lexicon-generated-manifest@4"
 }

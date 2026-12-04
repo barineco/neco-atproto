@@ -2,19 +2,35 @@
 
 [English](README.md) | [プロジェクトの概要](../../README-ja.md)
 
-AT Protocol の生成済み型・コーデックに加え、経路ポリシー検証付きクライアント、型付き操作ファサード、OAuth 2.0、ライブ購読、およびゴール実行エンジンを備えた Rust SDK です。対応環境は Rust 1.88 以降です。
+AT Protocol 向けのライブラリ専用 Rust SDK です。薄い HTTP クライアント入口と生成済み型・コーデックに加え、経路ポリシー検証付きクライアント、型付き操作ファサード、認可フロー、ライブ購読、および複数手順実行エンジンを備えています。対応環境は Rust 1.88 以降で、`necoherence` 0.4.0 を基盤としています。
 
 ## 導入
 
 ```toml
 [dependencies]
-neco-atproto = "0.1"
+neco-atproto = "0.2"
 ```
+
+## クイックスタート
+
+クライアント `AtprotoClient` からログイン・プロフィール取得・タイムライン取得・投稿・スレッド取得を短い記述で呼び出せます。
+
+```rust
+use neco_atproto::AtprotoClient;
+
+let client = AtprotoClient::new("https://bsky.social")?;
+let (authed, _session) = client.login("alice.bsky.social", "app-password")?;
+let profile = authed.get_profile("alice.bsky.social")?;
+let post = authed.create_post("Hello from neco-atproto", None)?;
+```
+
+任意の XRPC 操作には `call` を、複数手順の計画実行には `run_recipe` を使えます。セッションは不変値として扱い、`login` や `with_session` は認証済みの新しいクライアントを返します。
 
 ## 主なモジュール
 
 | モジュール | 役割 |
 |---|---|
+| `atproto_client` | 薄い HTTP クライアント入口 ( 不変セッション・汎用呼び出し・レシピ実行、クレートルートへ再エクスポート ) |
 | `client` | 経路ロール・認証方式を検証しながら XRPC 操作を実行する統一クライアント |
 | `sdk` | Lexicon 操作ファサードと動画アップロード関数 ( クレートルートへ再エクスポート ) |
 | `execution_policy` | 経路ロール・権限モード・プロキシ・保護ヘッダーの検査規則 |
@@ -22,18 +38,19 @@ neco-atproto = "0.1"
 | `oauth` | 認可コードフロー ( PKCE・PAR・DPoP ) クライアント |
 | `subscription` | firehose 購読とカーソル順序検証クライアント |
 | `goals` | ゴール・レシピの静的型付き実行エンジン |
-| `lexicon`, `adapter` | 生成型、値コーデック、型記述子、書記素・レコードキー検証 |
+| `lexicon` | Lexicon 由来の生成型と値コーデック |
+| `adapter` | 型記述子、書記素・レコードキー検証、需要部分集合での `NotMaterialized` 判定 |
 | `wire`, `stream` | XRPC ワイヤー符号化と購読フレームの純粋復号 |
 | `car`, `drisl` | 上限付き CAR v1 と決定論的 CBOR の純粋復号 |
 | `permission` | 権限集合文書の受理・解釈・認可評価 |
 
 他四言語との機能対照は [docs/languages.md](../../docs/languages.md)、用語定義は [docs/terminology.md](../../docs/terminology.md) を参照してください。
 
-## 使い方
+## 詳細な使い方
 
-### 認証と型付き操作の実行
+### 経路ポリシー検証付きの型付き操作
 
-クライアント `Client::new()` でコンテキストと実行ポリシーを初期化し、経路選択と HTTP 実行器から認証コンテキストを作って操作を呼び出します。資格情報は匿名・ベアラー・OAuth・サービスの各コンストラクタで渡します。
+経路ロールや認証種別を厳密に制御したい場合は、`Client::new()` と `ExecutionContext` 経由で型付きファサードを呼び出します。
 
 ```rust
 use neco_atproto::{
@@ -75,7 +92,7 @@ let response = get_profile(&client, &mut ctx, params)?;
 - カーソル保証: 連番は 64 ビット符号付き整数で厳密に扱い、同一接続内で単調増加が崩れた場合はエラーで切断。処理済みカーソルでの再開再接続は呼び出し側が明示的に実行
 - 取り消しと期限: `SubscriptionControl` で協調的キャンセル信号と絶対期限を指定可能
 
-### ゴール実行と純粋コーデック層
+### 複数手順の実行と純粋コーデック層
 
 エンジン `goals::GoalEngine` は `Client` とセッションを結び付け、静的型付きのゴールとレシピを実行します。仕組みは [docs/goals-and-foundations.md](../../docs/goals-and-foundations.md) を参照してください。オフライン用途では生成コーデック・CAR・DRISL・ストリーム・ワイヤー・権限評価の各モジュールを単体で利用できます。
 

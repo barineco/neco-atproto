@@ -298,9 +298,42 @@ fn unknown_keys_and_io_failures_are_reported_on_stderr() {
 }
 
 #[cfg(unix)]
+struct DirectoryPermissionGuard {
+    path: std::path::PathBuf,
+    restore: fs::Permissions,
+}
+
+#[cfg(unix)]
+impl Drop for DirectoryPermissionGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, self.restore.clone());
+    }
+}
+
+#[cfg(unix)]
+fn readonly_directory_denies_writes() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(_) => return false,
+    };
+    if fs::set_permissions(probe.path(), fs::Permissions::from_mode(0o555)).is_err() {
+        return false;
+    }
+    let denied = fs::File::create(probe.path().join("probe")).is_err();
+    let _ = fs::set_permissions(probe.path(), fs::Permissions::from_mode(0o700));
+    denied
+}
+
+#[cfg(unix)]
 #[test]
 fn failed_config_save_preserves_existing_file_and_leaves_no_temporary_file() {
     use std::os::unix::fs::PermissionsExt;
+
+    if !readonly_directory_denies_writes() {
+        return;
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let output = invoke(
@@ -314,12 +347,17 @@ fn failed_config_save_preserves_existing_file_and_leaves_no_temporary_file() {
     let original = fs::read(&path).unwrap();
     let parent = path.parent().unwrap();
     let permissions = fs::metadata(parent).unwrap().permissions();
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_neco-atproto-cli"))
-        .args(["config", "set", "pds-endpoint", "https://example.com"])
-        .env("XDG_CONFIG_HOME", directory.path())
-        .output();
-    fs::set_permissions(parent, permissions).unwrap();
+    let output = {
+        let _guard = DirectoryPermissionGuard {
+            path: parent.to_path_buf(),
+            restore: permissions,
+        };
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_neco-atproto-cli"))
+            .args(["config", "set", "pds-endpoint", "https://example.com"])
+            .env("XDG_CONFIG_HOME", directory.path())
+            .output()
+    };
     let output = output.unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());

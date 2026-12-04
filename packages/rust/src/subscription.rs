@@ -11,8 +11,11 @@ use necoherence::exact_json::JsonValue;
 use std::{fmt, time::Instant};
 
 const OPERATION: &str = "com.atproto.sync.subscribeRepos";
-pub type SubscribeReposParameters =
-    crate::lexicon::com_atproto_sync_subscribeRepos__defs_main_parameters;
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubscribeReposParameters {
+    pub cursor: Option<JsonValue>,
+    pub extras: Vec<(String, JsonValue)>,
+}
 pub type SubscribeReposMessage =
     crate::lexicon::com_atproto_sync_subscribeRepos__defs_main_message_schema;
 #[derive(Clone)]
@@ -114,7 +117,7 @@ pub struct SubscriptionRequest {
 }
 impl SubscriptionRequest {
     pub(crate) fn new(
-        client: &Client,
+        _client: &Client,
         context: &'static Context,
         library: &'static crate::adapter::AdapterLibrary,
         endpoint: SubscriptionEndpoint,
@@ -144,16 +147,29 @@ impl SubscriptionRequest {
                     SubscriptionCondition::Endpoint(condition),
                 ));
             }
-            let value = client
-                .encode_native(OPERATION, &descriptor.params, &parameters)
-                .map_err(|cause| {
+            let mut fields = Vec::new();
+            if let Some(cursor_val) = parameters.cursor {
+                fields.push(("cursor".to_owned(), cursor_val));
+            }
+            let raw_params = JsonValue::Obj(fields);
+            crate::adapter::validate_value(context, &descriptor.params, &raw_params).map_err(
+                |cause| {
                     SubscriptionFailure::local(
                         endpoint.url.as_str(),
                         SubscriptionPhase::Parameters,
                         SubscriptionCondition::Parameters,
                     )
-                    .caused(SubscriptionCause::Sdk(cause))
-                })?;
+                    .caused(SubscriptionCause::Sdk(
+                        crate::client::SdkFailure::new(
+                            OPERATION,
+                            crate::client::ExecutionPhase::Codec,
+                            crate::client::SdkFailureKind::Runtime,
+                            crate::client::SdkCause::Runtime(cause),
+                        ),
+                    ))
+                },
+            )?;
+            let value = raw_params;
             let cursor = if let JsonValue::Obj(ref fields) = value {
                 fields
                     .iter()

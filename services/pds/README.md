@@ -10,7 +10,7 @@ See [docs/pds.md](../../docs/pds.md) (Japanese) for the full endpoint table, sto
 
 ```toml
 [dependencies]
-neco-atproto-pds = "0.1"
+neco-atproto-pds = "0.2"
 ```
 
 ## Usage

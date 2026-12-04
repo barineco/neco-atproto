@@ -10,7 +10,7 @@
 
 ```toml
 [dependencies]
-neco-atproto-pds = "0.1"
+neco-atproto-pds = "0.2"
 ```
 
 ## 使用例

@@ -269,7 +269,7 @@ pub fn decode_native_message(
             let decoded = decoded.ok_or_else(|| {
                 MessageFailure::Structural(failure(OPERATION, "message", "native_projection", None))
             })?;
-            let value = adapter::extract_1817(decoded)
+            let value = adapter::extract(decoded)
                 .map_err(|cause| MessageFailure::schema(type_id, cause))?;
             Ok(NativeStreamMessage::Message {
                 value,

@@ -1,6 +1,6 @@
 [package]
 name = "neco-atproto-server-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -21,17 +21,17 @@ host-adapter = [
 ]
 
 [dependencies]
-necoherence = { version = "0.3.2" }
+necoherence = { version = "0.4.0" }
 serde_json = "1"
-neco-atproto-core = { path = "../../protocol/core", version = "0.1.0" }
-neco-atproto-repo = { path = "../../protocol/repo", version = "0.1.0" }
-neco-atproto-xrpc = { path = "../../protocol/xrpc", version = "0.1.0" }
+neco-atproto-core = { path = "../../protocol/core", version = "0.2.0" }
+neco-atproto-repo = { path = "../../protocol/repo", version = "0.2.0" }
+neco-atproto-xrpc = { path = "../../protocol/xrpc", version = "0.2.0" }
 neco-server-core = { version = "0.1.0", optional = true }
 neco-server-router = { version = "0.1.0", optional = true }
 neco-server-runtime = { version = "0.1.0", optional = true }
 neco-sha1 = { version = "0.2.0", optional = true }
 neco-base64 = { version = "0.2.0", optional = true }
-neco-cbor = { version = "0.2.0" }
+neco-cbor = { version = "0.2.2" }
 neco-cid = { version = "0.3.0" }
 
 [dev-dependencies]

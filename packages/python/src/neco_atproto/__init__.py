@@ -1,4 +1,5 @@
 from .network_binding import *
+from .client import AtprotoClient, ClientError, Session
 from .drisl import CidLink, DecodeFailure, DrislValue, SourceEvidence, decode_drisl, normalize_drisl, normalize_failure
 from .car import CarBlock, CarEnvelope, CarLimits, decode_car, normalize_car
 from .stream import (

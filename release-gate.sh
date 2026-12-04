@@ -7,15 +7,15 @@ work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
 select_python() {
-  for candidate in python3.14 /opt/homebrew/bin/python3.14 python3; do
+  for candidate in python3.12 python3.14 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.14 python3; do
     if command -v "${candidate}" >/dev/null 2>&1; then
-      if "${candidate}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)' 2>/dev/null; then
+      if "${candidate}" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
         command -v "${candidate}"
         return 0
       fi
     fi
   done
-  echo "Python >= 3.14 is required to test packages/python" >&2
+  echo "Python >= 3.12 is required to test packages/python" >&2
   return 1
 }
 
@@ -79,7 +79,8 @@ for smoke in \
   neco.atproto.wire.ValuePathSmoke \
   neco.atproto.permission.PermissionSmoke \
   neco.atproto.network.RetryRuleSetSmoke \
-  neco.atproto.goals.GoalsSmoke; do
+  neco.atproto.goals.GoalsSmoke \
+  neco.atproto.client.ClientSmoke; do
   "${java_bin}" -cp "${java_classpath}" "${smoke}"
 done
 "${java_bin}" -cp "${java_classpath}" neco.atproto.stream.CodecSmoke "${car_fixture}"

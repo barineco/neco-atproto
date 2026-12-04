@@ -1,8 +1,11 @@
 import gleam/bit_array
 import gleam/list
 import gleam/option.{Some}
+import neco_atproto/adapter
 import neco_atproto/goals
+import neco_atproto/lexicon
 import necoherence/exact_json as json
+import necoherence/semantic_signatures as signatures
 
 pub fn catalog_lists_64_goals_and_66_recipes_test() {
   let assert 64 = list.length(goals.goal_ids())
@@ -210,4 +213,48 @@ pub fn invalid_input_and_declared_failure_goal_test() {
   ) = declared
   let assert Ok(json.JsonValueStr("AccountTakedown")) =
     list.key_find(err, "error")
+}
+
+pub fn catalog_resolution_rejects_invalid_refs_test() {
+  let assert Ok(Nil) =
+    goals.resolve_catalog_json(
+      "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"k\":1},{\"nested\":{\"$catalog_ref\":0}}],\"recipes\":[{\"item\":{\"$catalog_ref\":1}}]}",
+    )
+  let invalid = [
+    "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[],\"recipes\":[{\"$catalog_ref\":0}]}",
+    "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"a\":1}],\"recipes\":[{\"$catalog_ref\":1}]}",
+    "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"a\":1}],\"recipes\":[{\"$catalog_ref\":-1}]}",
+    "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"$catalog_ref\":0}],\"recipes\":[]}",
+    "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"$catalog_ref\":1},{\"a\":1}],\"recipes\":[]}",
+    "{\"schema\":\"atproto-goal-catalog@3\",\"shared\":[{\"a\":1}],\"recipes\":[{\"$catalog_ref\":0,\"extra\":1}]}",
+    "{\"schema\":\"atproto-goal-catalog@1\",\"shared\":[],\"recipes\":[]}",
+    "not-json",
+  ]
+  let assert True =
+    list.all(invalid, fn(text) {
+      case goals.resolve_catalog_json(text) {
+        Error(_) -> True
+        Ok(_) -> False
+      }
+    })
+}
+
+pub fn materialization_lookup_distinguishes_states_test() {
+  let assert Ok(checked) = adapter.admitted_generation()
+  let assert Ok(ctx) = lexicon.initialize(checked)
+  let manifest = adapter.materialization_manifest()
+  let assert 340 = list.length(manifest.public_types)
+  let assert signatures.Materialized(_) =
+    adapter.lookup_type(
+      ctx,
+      "app.bsky.actor.getProfile@/defs/main/parameters",
+    )
+  let unmat_id =
+    "app.bsky.actor.defs#bskyAppProgressGuide@/defs/bskyAppProgressGuide/properties/guide"
+  let assert signatures.NotMaterialized(target_ref, scope_digest) =
+    adapter.lookup_type(ctx, unmat_id)
+  let assert True = target_ref == unmat_id
+  let assert True = scope_digest == lexicon.materialized_scope_digest
+  let assert signatures.UnknownTarget("com.example.nonexistent@/defs/missing") =
+    adapter.lookup_type(ctx, "com.example.nonexistent@/defs/missing")
 }

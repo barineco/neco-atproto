@@ -8,7 +8,7 @@ AT Protocol のハンドルと DID の双方向解決、公開鍵の相互変換
 
 ```toml
 [dependencies]
-neco-atproto-identity = "0.1"
+neco-atproto-identity = "0.2"
 ```
 
 ## 使用例

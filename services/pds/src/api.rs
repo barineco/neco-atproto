@@ -1,6 +1,6 @@
-//! PDS の永続化、token、password、署名に関する公開操作。[`PdsApp`] が
-//! サーバー起動を、[`PdsTokenIssuer`] が JWT の issue/verify を、
-//! [`PdsSigningKey`] が commit / PLC 署名を提供する。
+//! PDS の永続化・認証トークン・パスワード検証・署名操作を担うモジュール。
+//! サーバー起動は [`crate::PdsApp`]、トークン発行と検証は [`PdsTokenIssuer`]、
+//! コミットおよび PLC 署名は [`PdsSigningKey`] が提供する。
 
 use neco_atproto_server_core::context::ServerFailure;
 use neco_atproto_server_core::json::JsonValueExt;
@@ -168,6 +168,19 @@ fn encode_jwt_hs256(
     Ok(format!("{signing_input}.{}", encode_url(&sig)))
 }
 
+fn constant_time_eq_32(actual: &[u8], expected: &[u8; 32]) -> bool {
+    let mut diff = if actual.len() == expected.len() {
+        0u8
+    } else {
+        1u8
+    };
+    for (index, expected_byte) in expected.iter().enumerate() {
+        let actual_byte = actual.get(index).copied().unwrap_or(0);
+        diff |= core::hint::black_box(actual_byte ^ *expected_byte);
+    }
+    core::hint::black_box(diff) == 0
+}
+
 fn verify_jwt_hs256(key: &[u8; 32], token: &str, now: u64) -> Result<PdsTokenClaims, PdsError> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -176,7 +189,7 @@ fn verify_jwt_hs256(key: &[u8; 32], token: &str, now: u64) -> Result<PdsTokenCla
     let signing_input = format!("{}.{}", parts[0], parts[1]);
     let sig = decode_url(parts[2]).map_err(|_| PdsError::TokenInvalid)?;
     let expected = Hmac::mac(key, signing_input.as_bytes()).map_err(token_mac_failure)?;
-    if sig.as_slice() != expected {
+    if !constant_time_eq_32(sig.as_slice(), &expected) {
         return Err(PdsError::TokenInvalid);
     }
     let payload_bytes = decode_url(parts[1]).map_err(|_| PdsError::TokenInvalid)?;
@@ -208,7 +221,7 @@ fn verify_jwt_hs256(key: &[u8; 32], token: &str, now: u64) -> Result<PdsTokenCla
 
     Ok(PdsTokenClaims {
         sub,
-        scope: AuthScope::Full, // refined by caller
+        scope: AuthScope::Full,
         raw_scope,
         iat,
         exp,
@@ -410,5 +423,71 @@ mod crypto_tests {
         let unsigned = VerifiedUnsignedCommit::new(&commit).unwrap();
         let sig = CommitSigner::sign(&key, &unsigned).unwrap();
         assert_eq!(sig.len(), 64);
+    }
+
+    #[test]
+    fn constant_time_eq_32_accepts_exact_and_rejects_all_bit_and_length_mismatches() {
+        let expected: [u8; 32] =
+            core::array::from_fn(|index| (index as u8).wrapping_mul(7).wrapping_add(3));
+        assert!(constant_time_eq_32(&expected, &expected));
+
+        for byte_index in 0..32 {
+            for bit in 0..8 {
+                let mut mutated = expected;
+                mutated[byte_index] ^= 1u8 << bit;
+                assert!(
+                    !constant_time_eq_32(&mutated, &expected),
+                    "bit {bit} at byte {byte_index} must be rejected"
+                );
+            }
+        }
+
+        assert!(!constant_time_eq_32(&[], &expected));
+        assert!(!constant_time_eq_32(&expected[..31], &expected));
+        let mut extended = expected.to_vec();
+        extended.push(0);
+        assert!(!constant_time_eq_32(&extended, &expected));
+    }
+
+    #[test]
+    fn verify_jwt_hs256_rejects_any_signature_byte_mutation_and_length_change() {
+        let key = [0x5Au8; 32];
+        let token = encode_jwt_hs256(&key, "did:plc:alice", "com.atproto.access", 1_000, 2_000)
+            .expect("sign token");
+        let claims = verify_jwt_hs256(&key, &token, 1_500).expect("valid token");
+        assert_eq!(claims.sub, "did:plc:alice");
+
+        let parts: Vec<&str> = token.split('.').collect();
+        let original_sig = decode_url(parts[2]).expect("decode signature");
+        assert_eq!(original_sig.len(), 32);
+
+        for byte_index in 0..32 {
+            let mut tampered = original_sig.clone();
+            tampered[byte_index] ^= 0x01;
+            let bad_token = format!("{}.{}.{}", parts[0], parts[1], encode_url(&tampered));
+            assert!(matches!(
+                verify_jwt_hs256(&key, &bad_token, 1_500),
+                Err(PdsError::TokenInvalid)
+            ));
+        }
+
+        let short_token = format!(
+            "{}.{}.{}",
+            parts[0],
+            parts[1],
+            encode_url(&original_sig[..31])
+        );
+        assert!(matches!(
+            verify_jwt_hs256(&key, &short_token, 1_500),
+            Err(PdsError::TokenInvalid)
+        ));
+
+        let mut long_sig = original_sig;
+        long_sig.push(0x00);
+        let long_token = format!("{}.{}.{}", parts[0], parts[1], encode_url(&long_sig));
+        assert!(matches!(
+            verify_jwt_hs256(&key, &long_token, 1_500),
+            Err(PdsError::TokenInvalid)
+        ));
     }
 }

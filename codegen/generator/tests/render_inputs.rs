@@ -76,13 +76,22 @@ fn renderer_inputs_preserve_permission_marker_profile_and_codec_identity() {
                 && node.shape == Shape::Unit)
     );
     let text = wire::encode_signature_generation(&exchange).unwrap();
+    let options = renderer::RenderOptions {
+        demand: None,
+        graph_asset_name: "test.graph.json.gz".into(),
+    };
     let rendered =
-        renderer::render_signature_exchange_for(&Target::Rust, &expected, &text).unwrap();
-    assert!(rendered.contains("pub trait WireValue"));
-    assert!(rendered.contains("pub fn decode_with_defaults"));
-    assert!(rendered.contains("app.example.auth#text@/defs/text"));
-    assert!(!rendered.contains("necoherence_tools"));
-    assert!(!rendered.contains("TYPE_NAMES"));
+        renderer::render_signature_exchange(&Target::Rust, &expected, &text, &options).unwrap();
+    assert!(rendered.primary_source.contains("pub trait WireValue"));
+    assert!(rendered
+        .primary_source
+        .contains("pub fn decode_with_defaults"));
+    assert!(rendered
+        .primary_source
+        .contains("app.example.auth#text@/defs/text"));
+    assert!(!rendered.primary_source.contains("necoherence_tools"));
+    assert!(!rendered.primary_source.contains("TYPE_NAMES"));
+    assert!(!rendered.compressed_graph.is_empty());
     for target in [
         Target::Python,
         Target::TypeScript {
@@ -94,8 +103,12 @@ fn renderer_inputs_preserve_permission_marker_profile_and_codec_identity() {
         }),
         Target::Gleam,
     ] {
-        let out = renderer::render_signature_exchange_for(&target, &expected, &text).unwrap();
-        assert!(!out.is_empty(), "{target:?}");
+        let out = renderer::render_signature_exchange(&target, &expected, &text, &options).unwrap();
+        assert!(!out.primary_source.is_empty(), "{target:?}");
+        assert_eq!(
+            out.compressed_graph_sha256,
+            rendered.compressed_graph_sha256
+        );
     }
 }
 #[test]
@@ -142,4 +155,90 @@ fn admission_rejects_individual_embedded_library_and_entrypoint_mutations() {
         "derivation": {},
     }));
     assert!(admission::admit_signature_generation(&expected, altered).is_err());
+}
+
+#[test]
+fn demand_subset_materializes_only_closure_and_expands_monotonically() {
+    use necoherence_generator::materialization::MaterializationDemand;
+    use std::collections::BTreeSet;
+
+    let bytes = br#"{"lexicon":1,"id":"app.example.demand","defs":{"first":{"type":"string"},"second":{"type":"string"}}}"#.to_vec();
+    let doc = SourceDocument {
+        repository: "example".into(),
+        revision: "1".into(),
+        path: "demand.json".into(),
+        content_digest: content_digest(&bytes),
+        expected_identity: "app.example.demand".into(),
+        bytes,
+    };
+    let preset = preset::load(&preset::default_root()).unwrap();
+    let translation = translate("example", "1", &[doc], preset.profile()).unwrap();
+    let entries: Vec<_> = translation
+        .entrypoint_candidates
+        .iter()
+        .filter(|entry| entry.generate_entrypoint)
+        .map(|entry| SignatureEntrypoint {
+            identity: entry.identity.clone(),
+            definition: entry.definition.clone(),
+        })
+        .collect();
+    let (library, _) = assemble_adapter(translation, AdapterInputs::default()).unwrap();
+    let basis = admission::signature_basis(&library, None, &entries).unwrap();
+    let expected = ExpectedSignatureBasis {
+        basis,
+        observations: None,
+    };
+    let exchange = admission::assemble_signature_generation(library, None, entries).unwrap();
+    let text = wire::encode_signature_generation(&exchange).unwrap();
+
+    let small_demand = MaterializationDemand {
+        types: BTreeSet::new(),
+        definitions: BTreeSet::from(["app.example.demand#first".to_owned()]),
+        goals: BTreeSet::new(),
+    };
+    let expanded_demand = MaterializationDemand {
+        types: BTreeSet::new(),
+        definitions: BTreeSet::from([
+            "app.example.demand#first".to_owned(),
+            "app.example.demand#second".to_owned(),
+        ]),
+        goals: BTreeSet::new(),
+    };
+    let small = renderer::render_signature_exchange(
+        &Target::Python,
+        &expected,
+        &text,
+        &renderer::RenderOptions {
+            demand: Some(small_demand),
+            graph_asset_name: "demand.graph.json.gz".into(),
+        },
+    )
+    .unwrap();
+    let expanded = renderer::render_signature_exchange(
+        &Target::Python,
+        &expected,
+        &text,
+        &renderer::RenderOptions {
+            demand: Some(expanded_demand),
+            graph_asset_name: "demand.graph.json.gz".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        small.compressed_graph_sha256,
+        expanded.compressed_graph_sha256
+    );
+    assert_ne!(small.primary_source, expanded.primary_source);
+    assert!(small
+        .primary_source
+        .contains("app.example.demand#first@/defs/first"));
+    assert!(!small
+        .primary_source
+        .contains("\"app.example.demand#second@/defs/second\""));
+    assert!(expanded
+        .primary_source
+        .contains("app.example.demand#first@/defs/first"));
+    assert!(expanded
+        .primary_source
+        .contains("app.example.demand#second@/defs/second"));
 }

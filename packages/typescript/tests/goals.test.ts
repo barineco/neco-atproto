@@ -1,8 +1,8 @@
 import { describe, expect, test } from "vitest";
 import { semanticValues as V } from "necoherence";
-import { goals } from "../dist/lib.js";
+import { adapter, goals } from "../dist/lib.js";
 
-describe("5-language goals via necoherence 0.3.0", () => {
+describe("5-language goals via necoherence 0.4.0", () => {
   test("catalog lists all 64 goals and 66 recipes", () => {
     expect(goals.goalIds().length).toBe(64);
     expect(goals.recipeIds().length).toBe(66);
@@ -134,5 +134,47 @@ describe("5-language goals via necoherence 0.3.0", () => {
       expect(declared.embedding).toBe("login:error:AccountTakedown:error");
       expect(V.fromExact(declared.value!)).toEqual({ error: "AccountTakedown", message: "taken down" });
     }
+  });
+
+  test("catalog resolution rejects missing, negative, cyclic, and malformed $catalog_ref", () => {
+    const valid = goals.resolveCatalog({
+      schema: "atproto-goal-catalog@3",
+      identity: "test",
+      goals: [],
+      shared: [{ k: 1 }, { nested: { $catalog_ref: 0 } }],
+      recipes: [{ item: { $catalog_ref: 1 } }],
+    });
+    expect((valid.recipes[0] as unknown as { item: { nested: { k: number } } }).item.nested.k).toBe(1);
+
+    const invalidCases: unknown[] = [
+      { schema: "atproto-goal-catalog@3", shared: [], recipes: [{ $catalog_ref: 0 }] },
+      { schema: "atproto-goal-catalog@3", shared: [{ a: 1 }], recipes: [{ $catalog_ref: 1 }] },
+      { schema: "atproto-goal-catalog@3", shared: [{ a: 1 }], recipes: [{ $catalog_ref: -1 }] },
+      { schema: "atproto-goal-catalog@3", shared: [{ $catalog_ref: 0 }], recipes: [] },
+      { schema: "atproto-goal-catalog@3", shared: [{ $catalog_ref: 1 }, { a: 1 }], recipes: [] },
+      { schema: "atproto-goal-catalog@3", shared: [{ a: 1 }], recipes: [{ $catalog_ref: 0, extra: 1 }] },
+      { schema: "atproto-goal-catalog@3", shared: [{ a: 1 }], recipes: [{ $catalog_ref: "0" }] },
+      { schema: "atproto-goal-catalog@1", shared: [], recipes: [] },
+    ];
+    for (const invalid of invalidCases) {
+      expect(() => goals.resolveCatalog(invalid)).toThrow(goals.CatalogResolutionError);
+    }
+  });
+
+  test("materialization lookup distinguishes Materialized, NotMaterialized, and UnknownTarget", () => {
+    expect(adapter.materializationManifest.public_types.length).toBe(340);
+    const mat = adapter.lookupType("app.bsky.actor.getProfile@/defs/main/parameters");
+    expect(mat.tag).toBe("Materialized");
+
+    const unmatId = "app.bsky.actor.defs#bskyAppProgressGuide@/defs/bskyAppProgressGuide/properties/guide";
+    const unmat = adapter.lookupType(unmatId);
+    expect(unmat.tag).toBe("NotMaterialized");
+    if (unmat.tag === "NotMaterialized") {
+      expect(unmat.target_ref).toBe(unmatId);
+      expect(unmat.materialized_scope_digest).toBe(adapter.materializedScopeDigest);
+    }
+
+    const unknown = adapter.lookupType("com.example.nonexistent@/defs/missing");
+    expect(unknown.tag).toBe("UnknownTarget");
   });
 });

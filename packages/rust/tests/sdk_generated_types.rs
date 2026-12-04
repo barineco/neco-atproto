@@ -138,3 +138,61 @@ fn json_preservation_generated_defaults_and_closed_union_validation() {
         )
         .is_err());
 }
+
+#[test]
+fn materialization_lookup_distinguishes_materialized_not_materialized_and_unknown() {
+    use necoherence::semantic_codegen_runtime::MaterializationLookup;
+
+    let context = initialize_lexicon().unwrap();
+    let req = adapter::materialization_requirement();
+    let manifest = adapter::materialization_manifest();
+    assert_eq!(manifest.public_types.len(), 340);
+    assert!(matches!(
+        adapter::lookup_type(context, "app.bsky.actor.getProfile@/defs/main/parameters").unwrap(),
+        MaterializationLookup::Materialized(_)
+    ));
+    let unmat_id =
+        "app.bsky.actor.defs#bskyAppProgressGuide@/defs/bskyAppProgressGuide/properties/guide";
+    match adapter::lookup_type(context, unmat_id).unwrap() {
+        MaterializationLookup::NotMaterialized(info) => {
+            assert_eq!(info.target_ref, unmat_id);
+            assert_eq!(
+                info.materialized_scope_digest,
+                req.materialized_scope_digest
+            );
+        }
+        other => panic!("expected NotMaterialized, got {other:?}"),
+    }
+    match adapter::lookup_type(context, "com.example.nonexistent@/defs/missing").unwrap() {
+        MaterializationLookup::UnknownTarget(info) => {
+            assert_eq!(info.target_ref, "com.example.nonexistent@/defs/missing");
+        }
+        other => panic!("expected UnknownTarget, got {other:?}"),
+    }
+}
+
+#[test]
+fn catalog_resolution_rejects_missing_negative_cyclic_and_malformed_refs() {
+    use neco_atproto::goals::resolve_catalog_json;
+
+    let valid = r#"{"schema":"atproto-goal-catalog@3","shared":[{"k":1},{"nested":{"$catalog_ref":0}}],"recipes":[{"item":{"$catalog_ref":1}}]}"#;
+    let resolved = resolve_catalog_json(valid).unwrap();
+    assert_eq!(resolved["recipes"][0]["item"]["nested"]["k"], 1);
+
+    for invalid in [
+        r#"{"schema":"atproto-goal-catalog@3","shared":[],"recipes":[{"$catalog_ref":0}]}"#,
+        r#"{"schema":"atproto-goal-catalog@3","shared":[{"a":1}],"recipes":[{"$catalog_ref":1}]}"#,
+        r#"{"schema":"atproto-goal-catalog@3","shared":[{"a":1}],"recipes":[{"$catalog_ref":-1}]}"#,
+        r#"{"schema":"atproto-goal-catalog@3","shared":[{"$catalog_ref":0}],"recipes":[]}"#,
+        r#"{"schema":"atproto-goal-catalog@3","shared":[{"$catalog_ref":1},{"a":1}],"recipes":[]}"#,
+        r#"{"schema":"atproto-goal-catalog@3","shared":[{"a":1}],"recipes":[{"$catalog_ref":0,"extra":true}]}"#,
+        r#"{"schema":"atproto-goal-catalog@3","shared":[{"a":1}],"recipes":[{"$catalog_ref":"0"}]}"#,
+        r#"{"schema":"atproto-goal-catalog@1","shared":[],"recipes":[]}"#,
+        "not-json",
+    ] {
+        assert!(
+            resolve_catalog_json(invalid).is_err(),
+            "must reject invalid catalog: {invalid}"
+        );
+    }
+}

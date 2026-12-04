@@ -1,6 +1,6 @@
 pub use crate::goals_generated::{
-    admit_recipe, GoalDeclaredFailure, GoalExecutionFailure, GoalId, GoalInput, GoalValue,
-    RecipeId, SessionValue,
+    admit_recipe, resolve_catalog_json, GoalDeclaredFailure, GoalExecutionFailure, GoalId,
+    GoalInput, GoalValue, RecipeId, SessionValue,
 };
 use crate::{
     client::BinaryOutput,
@@ -540,13 +540,15 @@ pub struct GoalEngine<'a> {
 }
 impl<'a> GoalEngine<'a> {
     pub fn new(client: &'a Client) -> Result<Self, GoalFailure> {
-        let generation = lexicon::initialize().map_err(|cause| GoalFailure {
-            goal: None,
-            recipe: None,
-            cause: GoalFailureCause::Preparation(cause),
-            receipts: Vec::new(),
-            effects: Vec::new(),
-        })?;
+        let generation = crate::adapter::initialize()
+            .map_err(|cause| GoalFailure {
+                goal: None,
+                recipe: None,
+                cause: GoalFailureCause::Preparation(cause),
+                receipts: Vec::new(),
+                effects: Vec::new(),
+            })?
+            .into_generation();
         Ok(Self { client, generation })
     }
     pub fn input_json(
@@ -556,10 +558,16 @@ impl<'a> GoalEngine<'a> {
         text: &str,
     ) -> Result<GoalInput, GoalFailure> {
         let required = caller_port(recipe, port)?;
-        let cx = lexicon::Context::new(&self.generation);
+        let cx = lexicon::initialize(&self.generation).map_err(|cause| {
+            input_failure(
+                recipe,
+                port,
+                rt::representation(format!("lexicon basis mismatch: {cause:?}")),
+            )
+        })?;
         let reference = type_reference(&self.generation, required.type_id)
             .map_err(|cause| input_failure(recipe, port, cause))?;
-        match GoalInput::from_json(required.type_id, &cx, reference, text) {
+        match GoalInput::from_json(required.type_id, &cx, &self.generation, reference, text) {
             Some(result) => result.map_err(|cause| input_failure(recipe, port, cause)),
             None => Err(selection_failure(
                 recipe,
@@ -592,15 +600,22 @@ impl<'a> GoalEngine<'a> {
         })
     }
     pub fn value_json<'v>(&self, value: &'v GoalValue) -> Result<GoalValueView<'v>, GoalFailure> {
-        value
-            .view(&lexicon::Context::new(&self.generation))
-            .map_err(|cause| GoalFailure {
-                goal: None,
-                recipe: None,
-                cause: GoalFailureCause::Output(cause),
-                receipts: Vec::new(),
-                effects: Vec::new(),
-            })
+        let cx = lexicon::initialize(&self.generation).map_err(|cause| GoalFailure {
+            goal: None,
+            recipe: None,
+            cause: GoalFailureCause::Output(rt::representation(format!(
+                "lexicon basis mismatch: {cause:?}"
+            ))),
+            receipts: Vec::new(),
+            effects: Vec::new(),
+        })?;
+        value.view(&cx).map_err(|cause| GoalFailure {
+            goal: None,
+            recipe: None,
+            cause: GoalFailureCause::Output(cause),
+            receipts: Vec::new(),
+            effects: Vec::new(),
+        })
     }
     pub fn execute(&self, request: GoalRequest, effects: &mut GoalExecution<'_>) -> GoalOutcome {
         let goal = request.goal;
@@ -622,7 +637,16 @@ impl<'a> GoalEngine<'a> {
                 GoalSelectionFailure::RecipeGoalMismatch,
             ));
         }
-        let cx = lexicon::Context::new(&self.generation);
+        let cx = match lexicon::initialize(&self.generation) {
+            Ok(cx) => cx,
+            Err(cause) => {
+                return early(GoalFailureCause::Preparation(
+                    necoherence::semantic_exchange::GenerationFailure::Encoding(format!(
+                        "lexicon basis mismatch: {cause:?}"
+                    )),
+                ))
+            }
+        };
         let mut inputs = GoalInputs::new();
         for ((recipe, port), input) in request.inputs.values {
             if recipe.goal() != goal {
@@ -1010,14 +1034,18 @@ impl GoalRun<'_, '_> {
             .exp
             .clone()
             .ok_or(GoalProviderFailure::Policy(PolicyFailure::Expiry))?;
-        let expires_at: lexicon::com_atproto_server_getServiceAuth__defs_main_parameters_properties_exp = native(
-            self.cx,
-            self.generation,
-            "com.atproto.server.getServiceAuth@/defs/main/parameters/properties/exp",
-            exp,
-        )?;
-        let expires_at = u64::try_from(expires_at.0)
+        let cx = lexicon::initialize(self.generation)
             .map_err(|_| GoalProviderFailure::Policy(PolicyFailure::Expiry))?;
+        cx.validate_value(
+            "com.atproto.server.getServiceAuth@/defs/main/parameters/properties/exp",
+            &exp,
+        )
+        .map_err(|_| GoalProviderFailure::Policy(PolicyFailure::Expiry))?;
+        let expires_at = match &exp {
+            JsonValue::Num(value) => u64::try_from(value)
+                .map_err(|_| GoalProviderFailure::Policy(PolicyFailure::Expiry))?,
+            _ => return Err(GoalProviderFailure::Policy(PolicyFailure::Expiry)),
+        };
         let (purpose, recipient) = match &self.effects.video {
             Some(VideoContract::Lexicon { purpose, recipient }) => (*purpose, recipient.clone()),
             Some(VideoContract::BlueskyVideoUpload { .. }) => self

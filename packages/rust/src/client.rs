@@ -277,7 +277,12 @@ pub struct SdkFailure {
     cause: SdkCause,
 }
 impl SdkFailure {
-    fn new(identity: &str, phase: ExecutionPhase, kind: SdkFailureKind, cause: SdkCause) -> Self {
+    pub(crate) fn new(
+        identity: &str,
+        phase: ExecutionPhase,
+        kind: SdkFailureKind,
+        cause: SdkCause,
+    ) -> Self {
         Self {
             operation_identity: identity.into(),
             phase,

@@ -102,7 +102,7 @@ fn evidence(path: &'static str, first_line: usize, last_line: usize) -> SourceEv
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum DrislValue<'a> {
     Null,
     Boolean(bool),
@@ -113,6 +113,64 @@ pub enum DrislValue<'a> {
     Link(&'a [u8]),
     List(Vec<DrislValue<'a>>),
     Map(Vec<(&'a str, DrislValue<'a>)>),
+}
+
+impl Drop for DrislValue<'_> {
+    fn drop(&mut self) {
+        let mut worklist = Vec::new();
+        match self {
+            Self::List(values) => worklist.append(values),
+            Self::Map(entries) => {
+                for (_, value) in entries.drain(..) {
+                    worklist.push(value);
+                }
+            }
+            _ => return,
+        }
+        while let Some(mut item) = worklist.pop() {
+            match &mut item {
+                Self::List(values) => worklist.append(values),
+                Self::Map(entries) => {
+                    for (_, value) in entries.drain(..) {
+                        worklist.push(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl PartialEq for DrislValue<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((left, right)) = stack.pop() {
+            match (left, right) {
+                (Self::Null, Self::Null) => {}
+                (Self::Boolean(a), Self::Boolean(b)) if a == b => {}
+                (Self::Integer(a), Self::Integer(b)) if a == b => {}
+                (Self::Float(a), Self::Float(b)) if a == b => {}
+                (Self::String(a), Self::String(b)) if a == b => {}
+                (Self::Bytes(a), Self::Bytes(b)) if a == b => {}
+                (Self::Link(a), Self::Link(b)) if a == b => {}
+                (Self::List(a), Self::List(b)) if a.len() == b.len() => {
+                    for (la, lb) in a.iter().zip(b.iter()) {
+                        stack.push((la, lb));
+                    }
+                }
+                (Self::Map(a), Self::Map(b)) if a.len() == b.len() => {
+                    for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+                        if ka != kb {
+                            return false;
+                        }
+                        stack.push((va, vb));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
 }
 
 impl DrislValue<'_> {
@@ -150,46 +208,116 @@ impl DrislValue<'_> {
     }
 
     pub(crate) fn validate_at_model(&self, operation: &'static str) -> Result<(), DecodeFailure> {
-        self.check_at_scalar(operation)?;
-        match self {
-            Self::List(values) => {
-                for value in values {
-                    value.validate_at_model(operation)?;
+        let mut stack = vec![self];
+        while let Some(current) = stack.pop() {
+            current.check_at_scalar(operation)?;
+            match current {
+                Self::List(values) => {
+                    for value in values.iter().rev() {
+                        stack.push(value);
+                    }
                 }
-            }
-            Self::Map(values) => {
-                for (_, value) in values {
-                    value.validate_at_model(operation)?;
+                Self::Map(values) => {
+                    for (_, value) in values.iter().rev() {
+                        stack.push(value);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         Ok(())
     }
 
     pub(crate) fn to_at_json(&self, operation: &'static str) -> Result<Value, DecodeFailure> {
-        self.check_at_scalar(operation)?;
-        Ok(match self {
-            Self::Null => Value::Null,
-            Self::Boolean(value) => json!(value),
-            Self::Integer(value) => json!(*value as i64),
-            Self::Float(value) => json!(value),
-            Self::String(value) => json!(value),
-            Self::Bytes(value) => json!({"$bytes": base64(value)}),
-            Self::Link(value) => json!({"$link": cid_string(value)}),
-            Self::List(values) => Value::Array(
-                values
-                    .iter()
-                    .map(|value| value.to_at_json(operation))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Self::Map(values) => Value::Object(
-                values
-                    .iter()
-                    .map(|(key, value)| Ok(((*key).to_owned(), value.to_at_json(operation)?)))
-                    .collect::<Result<_, DecodeFailure>>()?,
-            ),
-        })
+        enum Frame<'a> {
+            List {
+                remaining: usize,
+                items: Vec<Value>,
+            },
+            Map {
+                remaining: usize,
+                keys: Vec<&'a str>,
+                entries: serde_json::Map<String, Value>,
+            },
+        }
+        let mut work: Vec<&DrislValue<'_>> = vec![self];
+        let mut frames: Vec<Frame<'_>> = Vec::new();
+        while let Some(current) = work.pop() {
+            current.check_at_scalar(operation)?;
+            let mut produced = match current {
+                Self::Null => Value::Null,
+                Self::Boolean(value) => json!(value),
+                Self::Integer(value) => json!(*value as i64),
+                Self::Float(value) => json!(value),
+                Self::String(value) => json!(value),
+                Self::Bytes(value) => json!({"$bytes": base64(value)}),
+                Self::Link(value) => json!({"$link": cid_string(value)}),
+                Self::List(values) if !values.is_empty() => {
+                    frames.push(Frame::List {
+                        remaining: values.len(),
+                        items: Vec::with_capacity(values.len()),
+                    });
+                    for value in values.iter().rev() {
+                        work.push(value);
+                    }
+                    continue;
+                }
+                Self::List(_) => Value::Array(Vec::new()),
+                Self::Map(values) if !values.is_empty() => {
+                    let mut keys = Vec::with_capacity(values.len());
+                    for (key, value) in values.iter().rev() {
+                        keys.push(*key);
+                        work.push(value);
+                    }
+                    frames.push(Frame::Map {
+                        remaining: values.len(),
+                        keys,
+                        entries: serde_json::Map::with_capacity(values.len()),
+                    });
+                    continue;
+                }
+                Self::Map(_) => Value::Object(serde_json::Map::new()),
+            };
+            loop {
+                match frames.pop() {
+                    None => return Ok(produced),
+                    Some(Frame::List {
+                        mut remaining,
+                        mut items,
+                    }) => {
+                        items.push(produced);
+                        remaining -= 1;
+                        if remaining == 0 {
+                            produced = Value::Array(items);
+                        } else {
+                            frames.push(Frame::List { remaining, items });
+                            break;
+                        }
+                    }
+                    Some(Frame::Map {
+                        mut remaining,
+                        mut keys,
+                        mut entries,
+                    }) => {
+                        if let Some(key) = keys.pop() {
+                            entries.insert(key.to_owned(), produced);
+                        }
+                        remaining -= 1;
+                        if remaining == 0 {
+                            produced = Value::Object(entries);
+                        } else {
+                            frames.push(Frame::Map {
+                                remaining,
+                                keys,
+                                entries,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Err(failure(operation, "message", "invalid_payload", None))
     }
 }
 
@@ -342,116 +470,210 @@ impl<'a> Parser<'a> {
     }
 
     fn value(&mut self) -> Result<DrislValue<'a>, DecodeFailure> {
-        let start = self.position;
-        let token = self.take(1)?[0];
-        let major = token >> 5;
-        let minor = token & 31;
-        if major == 7 {
-            return match minor {
-                20 => Ok(DrislValue::Boolean(false)),
-                21 => Ok(DrislValue::Boolean(true)),
-                22 => Ok(DrislValue::Null),
-                25 | 26 => Err(self.fail("invalid_float_width", start)),
-                27 => {
-                    let mut raw = [0; 8];
-                    raw.copy_from_slice(
-                        self.take(8)
-                            .map_err(|_| self.fail("truncated_cbor", start))?,
-                    );
-                    let number = f64::from_be_bytes(raw);
-                    if !number.is_finite() {
-                        Err(self.fail("non_finite_float", start))
-                    } else if self.profile == CborProfile::Drisl
-                        && number == 0.0
-                        && number.is_sign_negative()
-                    {
-                        Err(self.fail("negative_zero", start))
-                    } else {
-                        Ok(DrislValue::Float(number))
-                    }
-                }
-                31 => Err(self.fail("indefinite_length", start)),
-                28..=30 => Err(self.fail("invalid_cbor_argument", start)),
-                _ => Err(self.fail("invalid_simple", start)),
-            };
+        enum Container<'a> {
+            List {
+                remaining: u64,
+                values: Vec<DrislValue<'a>>,
+            },
+            Map {
+                remaining: u64,
+                entries: Vec<(&'a str, DrislValue<'a>)>,
+                previous: Option<&'a str>,
+                key: Option<&'a str>,
+                key_start: usize,
+            },
+            Tag {
+                start: usize,
+            },
         }
-        let argument = self.argument(minor, start)?;
-        match major {
-            0 | 1 => {
-                let integer = i128::from(argument);
-                Ok(DrislValue::Integer(if major == 0 {
-                    integer
-                } else {
-                    -1 - integer
-                }))
+        let mut stack: Vec<Container<'a>> = Vec::new();
+        loop {
+            if let Some(Container::Map {
+                key: None,
+                key_start,
+                ..
+            }) = stack.last_mut()
+            {
+                *key_start = self.position;
             }
-            2 | 3 => {
-                let length =
-                    usize::try_from(argument).map_err(|_| self.fail("truncated_cbor", start))?;
-                let bytes = self
-                    .take(length)
-                    .map_err(|_| self.fail("truncated_cbor", start))?;
-                if major == 2 {
-                    Ok(DrislValue::Bytes(bytes))
-                } else {
-                    Ok(DrislValue::String(
-                        std::str::from_utf8(bytes).map_err(|_| self.fail("invalid_utf8", start))?,
-                    ))
-                }
-            }
-            4 => {
-                let mut values = Vec::new();
-                for _ in 0..argument {
-                    values.push(self.value()?);
-                }
-                Ok(DrislValue::List(values))
-            }
-            5 => {
-                let mut entries: Vec<(&str, DrislValue<'a>)> = Vec::new();
-                let mut previous: Option<&str> = None;
-                for _ in 0..argument {
-                    let key_start = self.position;
-                    let key = match self.value()? {
-                        DrislValue::String(key) => key,
-                        _ => return Err(self.fail("invalid_map_key", key_start)),
-                    };
-                    if entries
-                        .binary_search_by(|(prior, _)| {
-                            (prior.len(), prior.as_bytes()).cmp(&(key.len(), key.as_bytes()))
-                        })
-                        .is_ok()
-                    {
-                        return Err(self.fail("duplicate_map_key", key_start));
-                    }
-                    if let Some(prior) = previous {
-                        if (prior.len(), prior.as_bytes()) >= (key.len(), key.as_bytes()) {
-                            return Err(self.fail("map_key_order", key_start));
+            let start = self.position;
+            let token = self.take(1)?[0];
+            let major = token >> 5;
+            let minor = token & 31;
+            let mut value = if major == 7 {
+                match minor {
+                    20 => DrislValue::Boolean(false),
+                    21 => DrislValue::Boolean(true),
+                    22 => DrislValue::Null,
+                    25 | 26 => return Err(self.fail("invalid_float_width", start)),
+                    27 => {
+                        let mut raw = [0; 8];
+                        raw.copy_from_slice(
+                            self.take(8)
+                                .map_err(|_| self.fail("truncated_cbor", start))?,
+                        );
+                        let number = f64::from_be_bytes(raw);
+                        if !number.is_finite() {
+                            return Err(self.fail("non_finite_float", start));
+                        } else if self.profile == CborProfile::Drisl
+                            && number == 0.0
+                            && number.is_sign_negative()
+                        {
+                            return Err(self.fail("negative_zero", start));
+                        } else {
+                            DrislValue::Float(number)
                         }
                     }
-                    previous = Some(key);
-                    entries.push((key, self.value()?));
+                    31 => return Err(self.fail("indefinite_length", start)),
+                    28..=30 => return Err(self.fail("invalid_cbor_argument", start)),
+                    _ => return Err(self.fail("invalid_simple", start)),
                 }
-                Ok(DrislValue::Map(entries))
+            } else {
+                let argument = self.argument(minor, start)?;
+                match major {
+                    0 | 1 => {
+                        let integer = i128::from(argument);
+                        DrislValue::Integer(if major == 0 { integer } else { -1 - integer })
+                    }
+                    2 | 3 => {
+                        let length = usize::try_from(argument)
+                            .map_err(|_| self.fail("truncated_cbor", start))?;
+                        let bytes = self
+                            .take(length)
+                            .map_err(|_| self.fail("truncated_cbor", start))?;
+                        if major == 2 {
+                            DrislValue::Bytes(bytes)
+                        } else {
+                            DrislValue::String(
+                                std::str::from_utf8(bytes)
+                                    .map_err(|_| self.fail("invalid_utf8", start))?,
+                            )
+                        }
+                    }
+                    4 => {
+                        if argument == 0 {
+                            DrislValue::List(Vec::new())
+                        } else {
+                            stack.push(Container::List {
+                                remaining: argument,
+                                values: Vec::new(),
+                            });
+                            continue;
+                        }
+                    }
+                    5 => {
+                        if argument == 0 {
+                            DrislValue::Map(Vec::new())
+                        } else {
+                            stack.push(Container::Map {
+                                remaining: argument,
+                                entries: Vec::new(),
+                                previous: None,
+                                key: None,
+                                key_start: 0,
+                            });
+                            continue;
+                        }
+                    }
+                    6 => {
+                        if argument != 42 {
+                            return Err(self.fail("invalid_tag", start));
+                        }
+                        stack.push(Container::Tag { start });
+                        continue;
+                    }
+                    _ => return Err(self.fail("invalid_simple", start)),
+                }
+            };
+            loop {
+                match stack.pop() {
+                    None => return Ok(value),
+                    Some(Container::Tag { start: tag_start }) => {
+                        let encoded = match value {
+                            DrislValue::Bytes(encoded) => encoded,
+                            _ => return Err(self.fail("invalid_cid", tag_start)),
+                        };
+                        if encoded.first() != Some(&0) {
+                            return Err(self.fail("invalid_cid", tag_start));
+                        }
+                        let cid = &encoded[1..];
+                        let end =
+                            cid_end(cid, 0).map_err(|condition| self.fail(condition, tag_start))?;
+                        if end != cid.len() {
+                            return Err(self.fail("invalid_cid", tag_start));
+                        }
+                        value = DrislValue::Link(cid);
+                    }
+                    Some(Container::List {
+                        mut remaining,
+                        mut values,
+                    }) => {
+                        values.push(value);
+                        remaining -= 1;
+                        if remaining == 0 {
+                            value = DrislValue::List(values);
+                        } else {
+                            stack.push(Container::List { remaining, values });
+                            break;
+                        }
+                    }
+                    Some(Container::Map {
+                        mut remaining,
+                        mut entries,
+                        mut previous,
+                        mut key,
+                        key_start,
+                    }) => {
+                        if let Some(active_key) = key.take() {
+                            entries.push((active_key, value));
+                            remaining -= 1;
+                            if remaining == 0 {
+                                value = DrislValue::Map(entries);
+                            } else {
+                                stack.push(Container::Map {
+                                    remaining,
+                                    entries,
+                                    previous,
+                                    key,
+                                    key_start,
+                                });
+                                break;
+                            }
+                        } else {
+                            let parsed_key = match value {
+                                DrislValue::String(parsed_key) => parsed_key,
+                                _ => return Err(self.fail("invalid_map_key", key_start)),
+                            };
+                            if entries
+                                .binary_search_by(|(prior, _)| {
+                                    (prior.len(), prior.as_bytes())
+                                        .cmp(&(parsed_key.len(), parsed_key.as_bytes()))
+                                })
+                                .is_ok()
+                            {
+                                return Err(self.fail("duplicate_map_key", key_start));
+                            }
+                            if let Some(prior) = previous {
+                                if (prior.len(), prior.as_bytes())
+                                    >= (parsed_key.len(), parsed_key.as_bytes())
+                                {
+                                    return Err(self.fail("map_key_order", key_start));
+                                }
+                            }
+                            previous = Some(parsed_key);
+                            key = Some(parsed_key);
+                            stack.push(Container::Map {
+                                remaining,
+                                entries,
+                                previous,
+                                key,
+                                key_start,
+                            });
+                            break;
+                        }
+                    }
+                }
             }
-            6 => {
-                if argument != 42 {
-                    return Err(self.fail("invalid_tag", start));
-                }
-                let encoded = match self.value()? {
-                    DrislValue::Bytes(encoded) => encoded,
-                    _ => return Err(self.fail("invalid_cid", start)),
-                };
-                if encoded.first() != Some(&0) {
-                    return Err(self.fail("invalid_cid", start));
-                }
-                let cid = &encoded[1..];
-                let end = cid_end(cid, 0).map_err(|condition| self.fail(condition, start))?;
-                if end != cid.len() {
-                    return Err(self.fail("invalid_cid", start));
-                }
-                Ok(DrislValue::Link(cid))
-            }
-            _ => Err(self.fail("invalid_simple", start)),
         }
     }
 }
@@ -628,5 +850,35 @@ mod tests {
                 ("truncated_cbor", Some(offset))
             );
         }
+    }
+
+    #[test]
+    fn drisl_handles_deep_nesting_without_call_stack_overflow() {
+        let truncated_arrays = vec![0x81u8; 4096];
+        let error = decode_drisl(&truncated_arrays).unwrap_err();
+        assert_eq!(
+            (error.condition, error.offset),
+            ("truncated_cbor", Some(4096))
+        );
+
+        let truncated_maps = [0xa1u8, 0x61, b'a'].repeat(2048);
+        let error = decode_drisl(&truncated_maps).unwrap_err();
+        assert_eq!(
+            (error.condition, error.offset),
+            ("truncated_cbor", Some(6144))
+        );
+
+        let truncated_tags = [0xd8u8, 0x2a].repeat(4096);
+        let error = decode_drisl(&truncated_tags).unwrap_err();
+        assert_eq!(
+            (error.condition, error.offset),
+            ("truncated_cbor", Some(8192))
+        );
+
+        let mut valid_deep = vec![0x81u8; 4096];
+        valid_deep.push(0xf6);
+        let decoded = decode_drisl(&valid_deep).unwrap();
+        decoded.validate_at_model("drisl").unwrap();
+        assert_eq!(decoded, decode_drisl(&valid_deep).unwrap());
     }
 }

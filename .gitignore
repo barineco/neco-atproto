@@ -18,3 +18,7 @@ codegen/inputs/lexicon/sources/
 codegen/inputs/permission/sources/
 codegen/inputs/protocol/sources/
 codegen/inputs/pds-lexicon-cache/
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/Cargo.lock
+verification/differential/Cargo.lock

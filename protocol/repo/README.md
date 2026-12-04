@@ -8,7 +8,7 @@ AT Protocol v3 repository primitives in Rust (Rust 1.82+): content-addressed blo
 
 ```toml
 [dependencies]
-neco-atproto-repo = "0.1"
+neco-atproto-repo = "0.2"
 ```
 
 ## Usage

@@ -14,6 +14,51 @@ from necoherence import type_signatures as ts
 from necoherence.request_progression import ExecutionHandle, RequestIdentity
 from necoherence.signature_values import ABSENT_VALUE, NULL_VALUE, PresentValue
 
+from . import adapter
+
+CATALOG_REF_KEY = "$catalog_ref"
+
+
+class CatalogResolutionError(ValueError):
+    pass
+
+
+def _resolve_node(value: Any, resolved: list[Any], limit: int) -> Any:
+    if isinstance(value, list):
+        return [_resolve_node(item, resolved, limit) for item in value]
+    if isinstance(value, dict):
+        if CATALOG_REF_KEY in value:
+            if len(value) != 1:
+                raise CatalogResolutionError("malformed $catalog_ref object")
+            idx = value[CATALOG_REF_KEY]
+            if type(idx) is not int or idx < 0 or idx >= limit:
+                raise CatalogResolutionError(f"missing or cyclic $catalog_ref: {idx!r}")
+            return resolved[idx]
+        return {k: _resolve_node(v, resolved, limit) for k, v in value.items()}
+    return value
+
+
+def resolve_catalog(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise CatalogResolutionError("goal catalog root must be an object")
+    schema = raw.get("schema")
+    if schema != "atproto-goal-catalog@3":
+        raise CatalogResolutionError(f"unsupported goal catalog schema: {schema!r}")
+    shared_raw = raw.get("shared")
+    if not isinstance(shared_raw, list):
+        raise CatalogResolutionError("goal catalog missing shared table")
+    recipes_raw = raw.get("recipes")
+    if not isinstance(recipes_raw, list):
+        raise CatalogResolutionError("goal catalog missing recipes array")
+    resolved_shared: list[Any] = []
+    for idx, item in enumerate(shared_raw):
+        resolved_shared.append(_resolve_node(item, resolved_shared, idx))
+    resolved_recipes = [_resolve_node(recipe, resolved_shared, len(resolved_shared)) for recipe in recipes_raw]
+    out = dict(raw)
+    out.pop("shared", None)
+    out["recipes"] = resolved_recipes
+    return out
+
 
 @dataclass(frozen=True, slots=True)
 class SiteCall:
@@ -73,7 +118,7 @@ def _catalog() -> dict[str, Any]:
     global _CATALOG_CACHE
     if _CATALOG_CACHE is None:
         raw = resources.files("neco_atproto").joinpath("goals_catalog.json.gz").read_bytes()
-        _CATALOG_CACHE = json.loads(gzip.decompress(raw).decode("utf-8"))
+        _CATALOG_CACHE = resolve_catalog(json.loads(gzip.decompress(raw).decode("utf-8")))
     return _CATALOG_CACHE
 
 
@@ -116,7 +161,7 @@ def admit_recipe(recipe_id: str) -> ts.CheckedSignatureGeneration:
     exchange = {
         "schema": "ncoh-checked-generation@5",
         "basis": entry["basis"],
-        "signatures": catalog["signatures"],
+        "signatures": adapter.SIGNATURE_LIBRARY,
         "composition": entry["composition"],
         "entrypoints": [],
     }
@@ -144,14 +189,17 @@ def execute_recipe(
     inputs: Mapping[str, Any],
     dispatch: SiteDispatcher,
 ) -> GoalResult:
-    admitted = admit_recipe(recipe_id)
+    try:
+        admitted = admit_recipe(recipe_id)
+    except KeyError:
+        return GoalExecutionFailure(recipe_id, "", f"unknown recipe {recipe_id}")
     composition = admitted.admitted_composition
     if composition is None:
         return GoalExecutionFailure(recipe_id, "", "recipe composition absent")
     descriptor = recipe_descriptor(recipe_id)
     goal_id = descriptor["goal"]
     initial_values = tuple(
-        (sc.InputId(arg["id"]), PresentValue(inputs[arg["id"]]))
+        (sc.InputId(arg["id"]), NULL_VALUE if inputs[arg["id"]] is None else PresentValue(inputs[arg["id"]]))
         for arg in descriptor["arguments"]
         if arg["id"] in inputs
     )
@@ -226,8 +274,11 @@ def execute_recipe(
         if isinstance(instruction, se.Send):
             target = instruction.command.prepared.input.instruction.target
             site_id = target.removeprefix("https://goal.local/")
-            site = sites_by_id[site_id]
-            params_val, body_val = pending_args.pop(site_id)
+            site = sites_by_id.get(site_id)
+            args = pending_args.pop(site_id, None)
+            if site is None or args is None:
+                return GoalExecutionFailure(recipe_id, goal_id, f"unknown site {site_id}")
+            params_val, body_val = args
             try:
                 outcome = dispatch(
                     SiteCall(
@@ -272,6 +323,7 @@ def execute_recipe(
 
 
 __all__ = [
+    "CatalogResolutionError",
     "GoalDeclaredFailure",
     "GoalExecutionFailure",
     "GoalResult",
@@ -285,4 +337,5 @@ __all__ = [
     "recipe_descriptor",
     "recipe_ids",
     "recipes_for_goal",
+    "resolve_catalog",
 ]

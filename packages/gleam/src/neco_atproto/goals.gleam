@@ -73,6 +73,9 @@ type RawRecipe =
 @external(erlang, "goals_ffi", "load_catalog")
 fn ffi_load_catalog() -> Result(#(List(String), List(RawRecipe)), String)
 
+@external(erlang, "goals_ffi", "resolve_catalog_json")
+pub fn resolve_catalog_json(text: String) -> Result(Nil, String)
+
 @external(erlang, "goals_ffi", "cache_get")
 fn ffi_cache_get(key: String) -> Result(signatures.CheckedGeneration, Nil)
 

@@ -8,10 +8,10 @@ AT Protocol firehose wire frame codec, replayable multi-subscriber event bus, du
 
 ```toml
 [dependencies]
-neco-atproto-sync = "0.1"
+neco-atproto-sync = "0.2"
 
 # Enable WebSocket frame client
-neco-atproto-sync = { version = "0.1", features = ["websocket"] }
+neco-atproto-sync = { version = "0.2", features = ["websocket"] }
 ```
 
 ## Usage
