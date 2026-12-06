@@ -199,8 +199,11 @@ pub fn normalize_frame(value: RawStreamFrame) -> json.JsonValue {
   stream.normalize_frame(value)
 }
 
-pub fn normalize_message(value: StreamMessage) -> json.JsonValue {
-  stream.normalize_message(value)
+pub fn normalize_message(
+  context: WireContext,
+  value: StreamMessage,
+) -> Result(json.JsonValue, ValueFailure) {
+  stream.normalize_message(context, value)
 }
 
 pub fn normalize_decode_failure(value: DecodeFailure) -> json.JsonValue {

@@ -1,7 +1,8 @@
 use crate::{
+    adapter,
     client::{
-        Client, ExecutionContext, InputBody, OperationInput, OperationOutput, OperationSelection,
-        SdkFailure,
+        Client, ExecutionContext, InputBody, OperationInput, OperationOutput, OperationResponse,
+        OperationSelection, SdkFailure,
     },
     credentials::StoredSession,
     execution_policy::{RouteAuthority, RouteRole, RouteSelection, SessionTokenPurpose},
@@ -10,7 +11,7 @@ use crate::{
         GoalResponse, GoalSite, RecipeId, RecipeSelection,
     },
     http::xrpc_http_configuration,
-    initialize_adapter,
+    initialize_adapter, lexicon,
 };
 use neco_atproto_core::Did;
 use neco_atproto_xrpc::{HttpHostAdapter, OperationExecutor};
@@ -186,6 +187,29 @@ impl AtprotoClient {
         body: Option<JsonValue>,
         executor: &mut dyn OperationExecutor,
     ) -> Result<Option<JsonValue>, ClientFailure> {
+        let response = self.execute_operation(operation_id, params, body, executor)?;
+        match response.output {
+            OperationOutput::Empty => Ok(None),
+            OperationOutput::Json(_) => {
+                let text = std::str::from_utf8(response.http.body())
+                    .map_err(|_| ClientFailure::ResponseShape("response body is not UTF-8"))?;
+                let value = necoherence::exact_json::parse_json_text(text)
+                    .map_err(|_| ClientFailure::ResponseShape("invalid response JSON"))?;
+                Ok(Some(value))
+            }
+            OperationOutput::Binary { .. } => Err(ClientFailure::ResponseShape(
+                "expected JSON or empty output",
+            )),
+        }
+    }
+
+    fn execute_operation(
+        &self,
+        operation_id: &str,
+        params: Option<JsonValue>,
+        body: Option<JsonValue>,
+        executor: &mut dyn OperationExecutor,
+    ) -> Result<OperationResponse, ClientFailure> {
         let static_id = static_operation_id(operation_id)?;
         let (authority, role) = self.select_route(static_id)?;
         let route = RouteSelection::for_operation(static_id, &self.endpoint, role)
@@ -223,22 +247,28 @@ impl AtprotoClient {
                 None => InputBody::Empty,
             },
         };
-        let response =
-            self.client
-                .execute(OperationSelection::Lexicon(static_id), input, &mut context)?;
-        match response.output {
-            OperationOutput::Empty => Ok(None),
-            OperationOutput::Json(_) => {
-                let text = std::str::from_utf8(response.http.body())
-                    .map_err(|_| ClientFailure::ResponseShape("response body is not UTF-8"))?;
-                let value = necoherence::exact_json::parse_json_text(text)
-                    .map_err(|_| ClientFailure::ResponseShape("invalid response JSON"))?;
-                Ok(Some(value))
-            }
-            OperationOutput::Binary { .. } => Err(ClientFailure::ResponseShape(
-                "expected JSON or empty output",
-            )),
-        }
+        self.client
+            .execute(OperationSelection::Lexicon(static_id), input, &mut context)
+            .map_err(ClientFailure::Sdk)
+    }
+
+    fn call_typed<T: lexicon::WireValue + 'static>(
+        &self,
+        operation_id: &str,
+        params: Option<JsonValue>,
+        body: Option<JsonValue>,
+    ) -> Result<T, ClientFailure> {
+        let mut transport = HttpHostAdapter::new(
+            &self.endpoint,
+            "neco-atproto-client@1",
+            xrpc_http_configuration(),
+        );
+        let response = self.execute_operation(operation_id, params, body, &mut transport)?;
+        let typed = self
+            .client
+            .project(response, adapter::extract::<T>)
+            .map_err(ClientFailure::Sdk)?;
+        Ok(typed.output)
     }
 
     pub fn run_recipe(
@@ -325,17 +355,19 @@ impl AtprotoClient {
         Ok((self.with_session(session.clone()), session))
     }
 
-    pub fn get_profile(&self, actor: &str) -> Result<JsonValue, ClientFailure> {
+    pub fn get_profile(
+        &self,
+        actor: &str,
+    ) -> Result<lexicon::app_bsky_actor_getProfile__defs_main_output_schema, ClientFailure> {
         let params = JsonValue::Obj(vec![("actor".to_owned(), JsonValue::Str(actor.to_owned()))]);
-        self.call("app.bsky.actor.getProfile", Some(params), None)?
-            .ok_or(ClientFailure::ResponseShape("missing getProfile payload"))
+        self.call_typed("app.bsky.actor.getProfile", Some(params), None)
     }
 
     pub fn get_timeline(
         &self,
         limit: Option<u64>,
         cursor: Option<&str>,
-    ) -> Result<JsonValue, ClientFailure> {
+    ) -> Result<lexicon::app_bsky_feed_getTimeline__defs_main_output_schema, ClientFailure> {
         let mut fields = Vec::new();
         if let Some(limit) = limit {
             let num = necoherence::exact_json::parse_json_text(&limit.to_string())
@@ -345,19 +377,19 @@ impl AtprotoClient {
         if let Some(cursor) = cursor {
             fields.push(("cursor".to_owned(), JsonValue::Str(cursor.to_owned())));
         }
-        self.call(
+        self.call_typed(
             "app.bsky.feed.getTimeline",
             Some(JsonValue::Obj(fields)),
             None,
-        )?
-        .ok_or(ClientFailure::ResponseShape("missing getTimeline payload"))
+        )
     }
 
     pub fn create_post(
         &self,
         text: &str,
         created_at: Option<&str>,
-    ) -> Result<JsonValue, ClientFailure> {
+    ) -> Result<lexicon::com_atproto_repo_createRecord__defs_main_output_schema, ClientFailure>
+    {
         let session = self.session.as_ref().ok_or_else(|| {
             ClientFailure::MissingSession("com.atproto.repo.createRecord".to_owned())
         })?;
@@ -381,29 +413,25 @@ impl AtprotoClient {
             ),
             ("record".to_owned(), record),
         ]);
-        self.call("com.atproto.repo.createRecord", None, Some(body))?
-            .ok_or(ClientFailure::ResponseShape("missing createRecord payload"))
+        self.call_typed("com.atproto.repo.createRecord", None, Some(body))
     }
 
     pub fn get_post_thread(
         &self,
         uri: &str,
         depth: Option<u64>,
-    ) -> Result<JsonValue, ClientFailure> {
+    ) -> Result<lexicon::app_bsky_feed_getPostThread__defs_main_output_schema, ClientFailure> {
         let mut fields = vec![("uri".to_owned(), JsonValue::Str(uri.to_owned()))];
         if let Some(depth) = depth {
             let num = necoherence::exact_json::parse_json_text(&depth.to_string())
                 .map_err(|_| ClientFailure::ResponseShape("invalid thread depth"))?;
             fields.push(("depth".to_owned(), num));
         }
-        self.call(
+        self.call_typed(
             "app.bsky.feed.getPostThread",
             Some(JsonValue::Obj(fields)),
             None,
-        )?
-        .ok_or(ClientFailure::ResponseShape(
-            "missing getPostThread payload",
-        ))
+        )
     }
 
     fn select_route(

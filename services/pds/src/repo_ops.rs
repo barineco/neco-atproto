@@ -25,7 +25,7 @@ use neco_atproto_server_core::context::{
 use neco_atproto_server_core::dag_cbor::encode_record;
 use neco_atproto_server_core::json::JsonValueExt;
 use neco_atproto_sync::{
-    encode_commit_event, repo_event_to_wire, verify_repository_event, PdsEventAuthScope,
+    encode_commit_event, repo_event_to_wire, verify_repository_event_local, PdsEventAuthScope,
     PdsEventCoverage, PdsEventCursor, PdsEventIdentity, PdsEventNamespace, PdsEventProvenance,
     PdsSourceGeneration,
 };
@@ -183,7 +183,7 @@ pub(crate) fn resolve_handle_typed(
     core: &PdsCore,
     handle: &Handle,
 ) -> Result<Did, PdsContextError> {
-    if let Some(did_str) = core
+    let did_str = core
         .store
         .resolve_handle(handle.as_str())
         .map_err(|e| {
@@ -191,20 +191,8 @@ pub(crate) fn resolve_handle_typed(
         })?
         .into_iter()
         .next()
-    {
-        return Did::new(did_str).map_err(|cause| {
-            PdsContextError::Internal(
-                ServerFailure::new("invalid stored did")
-                    .with_subject(cause.input())
-                    .with_source(cause),
-            )
-        });
-    }
-    let did_str = core
-        .handle_index
-        .get(handle.as_str())
         .ok_or(PdsContextError::NotFound)?;
-    Did::new(did_str.clone()).map_err(|cause| {
+    Did::new(did_str).map_err(|cause| {
         PdsContextError::Internal(
             ServerFailure::new("invalid stored did")
                 .with_subject(cause.input())
@@ -219,8 +207,7 @@ pub(crate) fn describe_repo_typed(
 ) -> Result<JsonValue, PdsContextError> {
     let did = repository_did(core, repo)?;
     let account = core
-        .accounts
-        .get(did.as_str())
+        .load_account(did.as_str())?
         .ok_or(PdsContextError::NotFound)?;
     let collections = list_collections_from_repo_entry(core.repo(&did));
     Ok(JsonValue::Obj(vec![
@@ -362,16 +349,19 @@ pub(crate) fn sync_get_record_typed(
     let (commit_cid, _) = manager
         .head()
         .ok_or(RepositoryOperationFailure::RepoNotFound)?;
-    let generation = if let Some(repository_store) = &core.repository_store {
-        let persistent = repository_store.persistent().map_err(|cause| {
+    let generation = {
+        let persistent = core.repository_store.persistent().map_err(|cause| {
             RepositoryOperationFailure::Context(PdsContextError::Internal(
                 ServerFailure::new("repository state lock failed").with_source(cause),
             ))
         })?;
         let durable = persistent
-            .state()
-            .repo_heads
-            .get(input.did.as_str())
+            .get_repo_head(input.did.as_str())
+            .map_err(|cause| {
+                RepositoryOperationFailure::Context(PdsContextError::Internal(
+                    ServerFailure::new("repository head reading failed").with_source(cause),
+                ))
+            })?
             .ok_or(RepositoryOperationFailure::RepoNotFound)?;
         if durable.commit_cid != commit_cid.as_str() {
             return Err(RepositoryOperationFailure::Context(
@@ -380,15 +370,10 @@ pub(crate) fn sync_get_record_typed(
                 )),
             ));
         }
-        persistent.state().event_generation_identity.clone()
-    } else {
-        crate::content_hash::sha256_hex(
-            format!("{}|{}", core.server_did.as_str(), core.pds_endpoint).as_bytes(),
-        )
-        .map_err(|error| {
-            RepositoryOperationFailure::Context(crate::content_hash::internal(
-                "event generation digest failed",
-            )(error))
+        persistent.event_generation_identity().map_err(|cause| {
+            RepositoryOperationFailure::Context(PdsContextError::Internal(
+                ServerFailure::new("event generation reading failed").with_source(cause),
+            ))
         })?
     };
     let snapshot = CurrentHeadSnapshot::verify(
@@ -486,7 +471,7 @@ fn persist_repository_commit(
     repo: &Did,
     previous: Option<neco_atproto_core::Cid>,
 ) -> Result<(), PdsContextError> {
-    let repository_store = core.repository_store.clone();
+    let mut repository_store = core.repository_store.clone();
     #[cfg(test)]
     if core.repository_failure_injection.take()
         == Some(crate::core::RepositoryFailureInjection::CorruptPendingCommit)
@@ -515,15 +500,37 @@ fn persist_repository_commit(
             .commit_manager()
             .head()
             .ok_or(PdsContextError::NotFound)?;
-        let (head, blocks) = crate::persistent_state::materialize_repository_head(
-            entry.state.commit_manager().store(),
-            commit_cid,
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("repository head materialization failed").with_source(error),
-            )
-        })?;
+        let mut blocks = entry.state.commit_manager().store().pending_blocks();
+        if !blocks.contains_key(commit_cid.as_str()) {
+            let commit_bytes = entry
+                .state
+                .commit_manager()
+                .store()
+                .read_block(commit_cid)
+                .map_err(|error| {
+                    PdsContextError::Internal(
+                        ServerFailure::new("repository commit reading failed").with_source(error),
+                    )
+                })?
+                .ok_or_else(|| {
+                    PdsContextError::Internal(ServerFailure::new(
+                        "repository commit block is absent",
+                    ))
+                })?;
+            blocks.insert(
+                commit_cid.as_str().to_owned(),
+                crate::persistent_state::StoredBlock {
+                    codec: crate::persistent_state::StoredBlockCodec::DagCbor,
+                    bytes: commit_bytes,
+                },
+            );
+        }
+        let head = crate::persistent_state::RepoHead {
+            did: commit.did().as_str().to_owned(),
+            revision: commit.rev().as_str().to_owned(),
+            commit_cid: commit_cid.as_str().to_owned(),
+            reachable_blocks: Vec::new(),
+        };
         let payload = neco_atproto_repo::build_diff_car(
             entry.state.commit_manager().store(),
             previous.as_ref(),
@@ -554,15 +561,6 @@ fn persist_repository_commit(
         )
     };
     let notifications = reply_notifications(core, repo, &ops)?;
-    let Some(mut repository_store) = repository_store else {
-        for (recipient_did, values) in notifications {
-            core.notifications
-                .entry(recipient_did)
-                .or_default()
-                .extend(values);
-        }
-        return Ok(());
-    };
     let public_sync_grant = crate::account::authorize_persistent_public_sync(core, repo)?;
     crate::account::consume_persistent_public_sync(core, repo, &public_sync_grant)?;
     let public_sync_identity = public_sync_grant.identity().map_err(|error| {
@@ -578,17 +576,21 @@ fn persist_repository_commit(
             ServerFailure::new("repository state lock failed").with_source(error),
         )
     })?;
-    let sequence = persistent
-        .state()
-        .events
-        .last()
-        .map_or(1, |event| event.cursor() + 1);
+    let sequence = persistent.last_event_seq().map_err(|error| {
+        PdsContextError::Internal(
+            ServerFailure::new("event sequence reading failed").with_source(error),
+        )
+    })? + 1;
     let sequenced_at = neco_atproto_sync::producer::sequence_time().map_err(|cause| {
         PdsContextError::Internal(
             ServerFailure::new("event sequencing clock failed").with_source(cause),
         )
     })?;
-    let generation_identity = persistent.state().event_generation_identity.clone();
+    let generation_identity = persistent.event_generation_identity().map_err(|error| {
+        PdsContextError::Internal(
+            ServerFailure::new("event generation reading failed").with_source(error),
+        )
+    })?;
     drop(persistent);
     let source_identity = format!("{}|{}", core.server_did.as_str(), core.pds_endpoint);
     let namespace = PdsEventNamespace::new(
@@ -649,7 +651,7 @@ fn persist_repository_commit(
             ServerFailure::new("event coverage is invalid").with_source(error),
         )
     })?;
-    let (repository_receipt, event_witness) = verify_repository_event(
+    let (repository_receipt, event_witness) = verify_repository_event_local(
         core.repo(repo)
             .ok_or(PdsContextError::NotFound)?
             .state
@@ -695,7 +697,7 @@ fn persist_repository_commit(
             )
         })?;
     repository_store
-        .publish(
+        .publish_delta(
             format!("repo:{}:{}", repo.as_str(), commit_cid.as_str()),
             repo.as_str().to_owned(),
             previous.as_ref().map(|cid| cid.as_str().to_owned()),
@@ -711,12 +713,6 @@ fn persist_repository_commit(
                 ServerFailure::new("repository publication failed").with_source(error),
             )
         })?;
-    for (recipient_did, values) in notifications {
-        core.notifications
-            .entry(recipient_did)
-            .or_default()
-            .extend(values);
-    }
     if let Some(bus) = &core.event_bus {
         let repository_event = CommitEvent {
             commit_cid: commit_cid.clone(),
@@ -814,8 +810,7 @@ fn reply_notifications(
             continue;
         }
         let actor = core
-            .accounts
-            .get(actor_did.as_str())
+            .load_account(actor_did.as_str())?
             .ok_or(PdsContextError::NotFound)?;
         let indexed_at = value
             .get("createdAt")
@@ -853,51 +848,37 @@ pub(crate) fn derive_repository_ops<S: BlockStore>(
     previous: Option<&neco_atproto_core::Cid>,
     current: &neco_atproto_repo::CommitData,
 ) -> Result<Vec<neco_atproto_repo::RepoOp>, String> {
-    let records = |root: &neco_atproto_core::Cid| {
-        MstWalker::new(store, &DagCborMstDecoder)
-            .list_by_prefix(root, "", None, None)
-            .map(|entries| {
-                entries
-                    .into_iter()
-                    .collect::<std::collections::BTreeMap<_, _>>()
-            })
-            .map_err(|error| error.to_string())
-    };
-    let previous_records = if let Some(previous) = previous {
+    let old_root = if let Some(previous) = previous {
         let bytes = store
             .read_block(previous)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "previous repository commit is absent".to_owned())?;
         let commit =
             neco_atproto_repo::CommitData::decode(&bytes).map_err(|error| error.to_string())?;
-        records(commit.data())?
+        Some(commit.data().clone())
     } else {
-        std::collections::BTreeMap::new()
+        None
     };
-    let current_records = records(current.data())?;
-    let mut operations = Vec::new();
-    for (path, cid) in &current_records {
-        match previous_records.get(path) {
-            None => operations.push(neco_atproto_repo::RepoOp::Create {
-                path: path.clone(),
-                cid: cid.clone(),
+    let diffs =
+        neco_atproto_repo::diff_mst(store, &DagCborMstDecoder, old_root.as_ref(), current.data())
+            .map_err(|error| error.to_string())?;
+    let mut operations = Vec::with_capacity(diffs.len());
+    for entry in diffs {
+        match (entry.old_cid, entry.new_cid) {
+            (None, Some(cid)) => operations.push(neco_atproto_repo::RepoOp::Create {
+                path: entry.path,
+                cid,
             }),
-            Some(previous_cid) if previous_cid != cid => {
-                operations.push(neco_atproto_repo::RepoOp::Update {
-                    path: path.clone(),
-                    prev_cid: previous_cid.clone(),
-                    cid: cid.clone(),
-                });
-            }
-            Some(_) => {}
-        }
-    }
-    for (path, previous_cid) in &previous_records {
-        if !current_records.contains_key(path) {
-            operations.push(neco_atproto_repo::RepoOp::Delete {
-                path: path.clone(),
-                prev_cid: previous_cid.clone(),
-            });
+            (Some(prev_cid), Some(cid)) => operations.push(neco_atproto_repo::RepoOp::Update {
+                path: entry.path,
+                prev_cid,
+                cid,
+            }),
+            (Some(prev_cid), None) => operations.push(neco_atproto_repo::RepoOp::Delete {
+                path: entry.path,
+                prev_cid,
+            }),
+            (None, None) => {}
         }
     }
     Ok(operations)

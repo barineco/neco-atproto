@@ -58,42 +58,38 @@ fn expected_authority_after_crash(
     data: &std::path::Path,
     crash_point: &str,
 ) -> ExpectedAccountAuthority {
-    let state: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(data.join("pds-state.json")).expect("crashed PDS state"),
-    )
-    .expect("crashed PDS state JSON");
-    let pending = state["pending_plc_geneses"]
-        .as_object()
+    let store = neco_atproto_pds::persistent_state::PersistentStateStore::open(data)
+        .expect("crashed PDS state");
+    let pending = store
+        .all_pending_plc_geneses()
         .expect("pending PLC genesis");
-    let (did, repository_did_key, preparation_identity) =
-        if let Some(intent) = pending.values().next() {
-            assert_eq!(pending.len(), 1, "one pending PLC genesis");
-            (
-                intent["did"].as_str().expect("pending DID").to_owned(),
-                intent["repository_did_key"]
-                    .as_str()
-                    .expect("pending repository did:key")
-                    .to_owned(),
-                intent["preparation_identity"]
-                    .as_str()
-                    .expect("pending preparation Identity")
-                    .to_owned(),
-            )
-        } else {
-            assert_eq!(crash_point, "AccountPublishedBeforeResponse");
-            let accounts = state["accounts"].as_object().expect("published accounts");
-            assert_eq!(accounts.len(), 1, "one account must be published");
-            let did = accounts.keys().next().expect("published DID").to_owned();
-            let receipt = decode_saved_json(&state["did_document_receipts"][&did]);
-            (
-                did,
-                receipt["didKey"]
-                    .as_str()
-                    .expect("published repository did:key")
-                    .to_owned(),
-                preparation_identity_from_disk(data),
-            )
-        };
+    let (did, repository_did_key, preparation_identity) = if let Some(intent) = pending.first() {
+        assert_eq!(pending.len(), 1, "one pending PLC genesis");
+        (
+            intent.did.clone(),
+            intent.repository_did_key.clone(),
+            intent.preparation_identity.clone(),
+        )
+    } else {
+        assert_eq!(crash_point, "AccountPublishedBeforeResponse");
+        let accounts = store.all_accounts().expect("published accounts");
+        assert_eq!(accounts.len(), 1, "one account must be published");
+        let did = accounts[0].0.clone();
+        let receipt_bytes = store
+            .get_did_document_receipt(&did)
+            .expect("receipt lookup")
+            .expect("published receipt");
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&receipt_bytes).expect("published receipt JSON");
+        (
+            did,
+            receipt["didKey"]
+                .as_str()
+                .expect("published repository did:key")
+                .to_owned(),
+            preparation_identity_from_disk(data),
+        )
+    };
     let prepared_path = data
         .join("repository-keys/prepared")
         .join(format!("{preparation_identity}.k256"));
@@ -451,9 +447,17 @@ fn read_ws_binary_frame(stream: &mut TcpStream) -> Vec<u8> {
     payload
 }
 
-fn persistent_state(data: &std::path::Path) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(data.join("pds-state.json")).expect("PDS state"))
-        .expect("PDS state JSON")
+fn persistent_events(
+    data: &std::path::Path,
+) -> Vec<neco_atproto_pds::persistent_state::DurableEvent> {
+    use neco_atproto_pds::storage_ports::EventLogStore;
+    let log = neco_atproto_pds::event_log::FileEventLogStore::open(data.join("events"))
+        .expect("PDS event log");
+    log.all_events()
+        .expect("read PDS events")
+        .into_iter()
+        .map(|bytes| serde_json::from_slice(&bytes).expect("event JSON"))
+        .collect()
 }
 
 #[test]
@@ -527,16 +531,13 @@ fn durable_firehose_resumes_exactly_once_across_process_restart() {
     let account: serde_json::Value = serde_json::from_slice(&account.1).expect("account");
     let did = account["did"].as_str().expect("DID");
     let access = account["accessJwt"].as_str().expect("access");
-    let initial = persistent_state(data.path());
-    let generation = initial["event_generation_identity"]
-        .as_str()
-        .expect("generation")
+    let initial = persistent_events(data.path());
+    let generation = initial
+        .last()
+        .expect("initial event")
+        .generation_identity()
         .to_owned();
-    let baseline = initial["events"]
-        .as_array()
-        .and_then(|events| events.last())
-        .and_then(|event| event["cursor"]["sequence"].as_u64())
-        .unwrap_or(0);
+    let baseline = initial.last().map_or(0, |event| event.cursor());
     let mut live = connect_subscribe_repos(port, baseline);
     assert_eq!(
         request(
@@ -552,21 +553,12 @@ fn durable_firehose_resumes_exactly_once_across_process_restart() {
         200
     );
     assert!(!read_ws_binary_frame(&mut live).is_empty());
-    let after_first = persistent_state(data.path());
-    let first_cursor = after_first["events"]
-        .as_array()
-        .expect("events")
-        .last()
-        .expect("first event")["cursor"]["sequence"]
-        .as_u64()
-        .expect("first cursor");
+    let after_first = persistent_events(data.path());
+    let first_event = after_first.last().expect("first event");
+    let first_cursor = first_event.cursor();
     assert!(
-        !after_first["events"]
-            .as_array()
-            .expect("events")
-            .last()
-            .expect("first event")["ops"]
-            .as_array()
+        !first_event
+            .repository_ops()
             .expect("durable operations")
             .is_empty(),
         "durable commit operations"
@@ -577,7 +569,10 @@ fn durable_firehose_resumes_exactly_once_across_process_restart() {
     let mut restarted = spawn_pds(port, data.path(), &submit, &resolver, None);
     wait_ready(&mut restarted, port);
     assert_eq!(
-        persistent_state(data.path())["event_generation_identity"],
+        persistent_events(data.path())
+            .last()
+            .expect("restarted event")
+            .generation_identity(),
         generation
     );
     let mut resumed = connect_subscribe_repos(port, first_cursor);
@@ -595,16 +590,10 @@ fn durable_firehose_resumes_exactly_once_across_process_restart() {
         200
     );
     assert!(!read_ws_binary_frame(&mut resumed).is_empty());
-    let after_second = persistent_state(data.path());
-    let replay_count = after_second["events"]
-        .as_array()
-        .expect("events")
+    let after_second = persistent_events(data.path());
+    let replay_count = after_second
         .iter()
-        .filter(|event| {
-            event["cursor"]["sequence"]
-                .as_u64()
-                .is_some_and(|cursor| cursor > baseline)
-        })
+        .filter(|event| event.cursor() > baseline)
         .count();
     assert_eq!(replay_count, 2, "two durable events after baseline");
     let mut replay = connect_subscribe_repos(port, baseline);
@@ -708,29 +697,37 @@ fn account_creation_crash_matrix_converges_across_process_restart() {
             200,
             "{crash_point} must retain the bound repository key"
         );
-        let state: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(data.path().join("pds-state.json")).expect("PDS state"),
-        )
-        .expect("PDS state JSON");
-        assert_eq!(state["accounts"].as_object().expect("accounts").len(), 1);
-        assert!(state["pending_plc_geneses"]
-            .as_object()
+        restarted.kill().expect("stop restarted PDS");
+        restarted.wait().expect("wait restarted PDS");
+        let store = neco_atproto_pds::persistent_state::PersistentStateStore::open(data.path())
+            .expect("PDS state");
+        let accounts = store.all_accounts().expect("accounts");
+        assert_eq!(accounts.len(), 1);
+        assert!(store
+            .all_pending_plc_geneses()
             .expect("pending PLC genesis")
             .is_empty());
-        assert!(state["accounts"]
-            .as_object()
-            .expect("accounts")
-            .contains_key(&expected.did));
+        assert!(store
+            .get_account(&expected.did)
+            .expect("account lookup")
+            .is_some());
         assert_eq!(
-            state["signing_key_references"][&expected.did]
-                .as_str()
+            store
+                .get_signing_key_reference(&expected.did)
+                .expect("signing key lookup")
                 .expect("signing key reference"),
             expected.key_identity
         );
-        let receipt = decode_saved_json(&state["did_document_receipts"][&expected.did]);
+        let receipt_bytes = store
+            .get_did_document_receipt(&expected.did)
+            .expect("receipt lookup")
+            .expect("receipt");
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&receipt_bytes).expect("receipt JSON");
         assert_eq!(receipt["did"], expected.did);
         assert_eq!(receipt["didKey"], expected.repository_did_key);
         assert_eq!(receipt["keyIdentity"], expected.key_identity);
+        drop(store);
         let key_port = FileRepositoryKeyPort::open(data.path().join("repository-keys"))
             .expect("converged repository key port");
         let public = key_port
@@ -754,8 +751,6 @@ fn account_creation_crash_matrix_converges_across_process_restart() {
             );
         }
 
-        restarted.kill().expect("stop restarted PDS");
-        restarted.wait().expect("wait restarted PDS");
         let mut verified = spawn_pds(port, data.path(), &submit, &resolver, None);
         wait_ready(&mut verified, port);
         assert_eq!(

@@ -8,7 +8,7 @@ AT Protocol v3 リポジトリのブロックストア、MST、コミットの�
 
 ```toml
 [dependencies]
-neco-atproto-repo = "0.2"
+neco-atproto-repo = "0.3"
 ```
 
 ## 使用例

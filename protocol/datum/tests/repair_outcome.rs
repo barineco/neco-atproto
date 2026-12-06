@@ -110,24 +110,19 @@ fn file_store_repairs_verified_payload_and_preserves_valid_idempotence() {
     for (member, bytes) in source.iter() {
         files.write_block(member.clone(), bytes.to_vec()).unwrap();
     }
-    std::fs::write(directory.path().join(cid.as_str()), b"corrupted").unwrap();
+    let block_path = files.block_path(&cid);
+    std::fs::write(&block_path, b"corrupted").unwrap();
     let recovering =
         RecoveringBlockStore::new(Box::new(files), parity, "did:plc:alice123".into()).unwrap();
     let repaired = recovering.read_repaired(&cid).unwrap().unwrap();
     assert!(repaired.repaired());
     assert_eq!(repaired.bytes(), b"payload");
-    assert_eq!(
-        std::fs::read(directory.path().join(cid.as_str())).unwrap(),
-        b"payload"
-    );
+    assert_eq!(std::fs::read(&block_path).unwrap(), b"payload");
     assert!(!recovering.read_repaired(&cid).unwrap().unwrap().repaired());
     let mut files = FileBlockStore::new(directory.path()).unwrap();
     files.write_block(cid.clone(), b"payload".to_vec()).unwrap();
     assert!(files.write_block(cid.clone(), b"wrong".to_vec()).is_err());
-    assert_eq!(
-        std::fs::read(directory.path().join(cid.as_str())).unwrap(),
-        b"payload"
-    );
+    assert_eq!(std::fs::read(&block_path).unwrap(), b"payload");
 }
 
 #[test]
@@ -135,17 +130,18 @@ fn file_store_write_preserves_existing_file_io_failure() {
     use neco_atproto_repo::blockstore::FileBlockStore;
     let (_, cid, _) = setup();
     let directory = tempfile::tempdir().unwrap();
-    std::fs::create_dir(directory.path().join(cid.as_str())).unwrap();
     let mut files = FileBlockStore::new(directory.path()).unwrap();
+    let block_path = files.block_path(&cid);
+    std::fs::create_dir_all(&block_path).unwrap();
     let failure = files
         .write_block(cid.clone(), b"payload".to_vec())
         .unwrap_err();
     assert!(
-        matches!(&failure, BlockStoreError::FileIo { operation: "read block file", path, .. } if path == &directory.path().join(cid.as_str()))
+        matches!(&failure, BlockStoreError::FileIo { operation: "read block file", path, .. } if path == &block_path)
     );
     assert!(std::error::Error::source(&failure)
         .unwrap()
         .downcast_ref::<std::io::Error>()
         .is_some());
-    assert!(directory.path().join(cid.as_str()).is_dir());
+    assert!(block_path.is_dir());
 }

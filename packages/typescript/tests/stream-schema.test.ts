@@ -45,7 +45,16 @@ describe('subscribeRepos message constraints', () => {
     ['#sync', { ...identity, blocks: new Uint8Array(), rev: 'future' }],
     ['#commit', commit],
   ] as const)('accepts declared variant %s and preserves payload values', (variant, value) => {
-    const actual = normalizeMessage(decode(variant, value));
+    const decoded = decode(variant, value);
+    expect(decoded.kind).toBe('message');
+    if (decoded.kind === 'message') {
+      expect(decoded.value.branch).toBe(`com.atproto.sync.subscribeRepos${variant}`);
+      if (decoded.value.branch === 'com.atproto.sync.subscribeRepos#commit') {
+        expect(decoded.value.value.repo).toBe(identity.did);
+        expect(decoded.value.value.seq).toBe(1n);
+      }
+    }
+    const actual = normalizeMessage(decoded);
     expect(actual).toEqual({ kind: 'message', variant, value: 'blocks' in value ? { ...value, blocks: { $bytes: '' } } : value });
   });
 

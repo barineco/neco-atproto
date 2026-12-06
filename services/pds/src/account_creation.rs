@@ -7,7 +7,6 @@ use neco_atproto_server_core::{
 use neco_atproto_sync::{
     encode_account_event, encode_identity_event, PdsEventAuthScope, PdsEventCoverage,
     PdsEventCursor, PdsEventIdentity, PdsEventNamespace, PdsEventProvenance, PdsSourceGeneration,
-    SubscribeReposFrame,
 };
 
 use crate::core::{PdsCore, RepoBlockStore};
@@ -62,14 +61,10 @@ pub(crate) fn prepare(
         car,
         time,
     };
-    if let Some(store) = &core.repository_store {
-        let persistent = store.persistent().map_err(failure)?;
-        let sequence = persistent
-            .state()
-            .events
-            .last()
-            .map_or(1, |event| event.cursor() + 1);
-        let generation_identity = persistent.state().event_generation_identity.clone();
+    {
+        let persistent = core.repository_store.persistent().map_err(failure)?;
+        let sequence = persistent.last_event_seq().map_err(failure)? + 1;
+        let generation_identity = persistent.event_generation_identity().map_err(failure)?;
         drop(persistent);
         let grant =
             crate::account::authorize_public_sync(did, availability, true, 1).map_err(failure)?;
@@ -217,66 +212,21 @@ pub(crate) fn prepare(
 
 pub(crate) fn publish(
     core: &PdsCore,
-    did: &Did,
-    handle: &Handle,
+    _did: &Did,
+    _handle: &Handle,
     created: &CreatedRepository,
 ) -> Result<(), PdsContextError> {
     let Some(bus) = &core.event_bus else {
         return Ok(());
     };
-    if core.repository_store.is_some() {
-        let frames =
-            crate::firehose::durable_event_frames_since(&created.events, 0).map_err(|error| {
-                PdsContextError::Internal(
-                    ServerFailure::new("account event encoding failed").with_subject(error),
-                )
-            })?;
-        for frame in frames {
-            bus.publish_durable(frame).map_err(failure)?;
-        }
-    } else {
-        for kind in [
-            neco_atproto_sync::helper::SubscribeReposKind::Identity,
-            neco_atproto_sync::helper::SubscribeReposKind::Account,
-            neco_atproto_sync::helper::SubscribeReposKind::Commit,
-            neco_atproto_sync::helper::SubscribeReposKind::Sync,
-        ] {
-            bus.publish_commit(|seq| {
-                let payload = match kind {
-                    neco_atproto_sync::helper::SubscribeReposKind::Identity => {
-                        encode_identity_event(seq, did, &created.time, Some(handle))?
-                    }
-                    neco_atproto_sync::helper::SubscribeReposKind::Account => {
-                        encode_account_event(seq, did, &created.time, true, None)?
-                    }
-                    neco_atproto_sync::helper::SubscribeReposKind::Commit => {
-                        let wire = neco_atproto_sync::repo_event_to_wire(
-                            did,
-                            seq,
-                            &created.event,
-                            created.car.clone(),
-                            &created.time,
-                        );
-                        neco_atproto_sync::encode_commit_event(&wire)?
-                    }
-                    _ => {
-                        let wire = neco_atproto_sync::producer::repo_sync_to_wire(
-                            did,
-                            seq,
-                            &created.event,
-                            created.car.clone(),
-                            &created.time,
-                        )
-                        .map_err(|_| {
-                            neco_atproto_sync::error::SyncError::Encode("invalid sync time")
-                        })?;
-                        neco_atproto_sync::encode::encode_sync_event(&wire)?
-                    }
-                };
-                Ok(SubscribeReposFrame { seq, kind, payload })
-            })
-            .map_err(failure)?;
-        }
+    let frames =
+        crate::firehose::durable_event_frames_since(&created.events, 0).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("account event encoding failed").with_subject(error),
+            )
+        })?;
+    for frame in frames {
+        bus.publish_durable(frame).map_err(failure)?;
     }
     Ok(())
 }

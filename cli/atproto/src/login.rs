@@ -10,7 +10,6 @@ use neco_atproto::{
 use neco_atproto_cli_interaction::{read_hidden_secret, InputEvent, InputFailure, ReplContext};
 use neco_atproto_core::Did;
 use neco_atproto_identity::{IdentityFailure, IdentityFailureKind};
-use necoherence::exact_json::JsonValue;
 
 pub fn execute(identifier: &str) -> Result<String, CliFailure> {
     execute_with_reader(identifier, || read_hidden_secret("App password: "))
@@ -42,14 +41,13 @@ fn execute_with_reader(
         com_atproto_server_createSession__defs_main_input_schema {
             allowTakendown: None,
             authFactorToken: None,
-            identifier: Some(JsonValue::Str(identifier.to_owned())),
-            password: Some(JsonValue::Str(password)),
+            identifier: identifier.to_owned(),
+            password,
             extras: Vec::new(),
         },
     )?
     .output;
-    let did = field(response.did, "did")?;
-    let did = Did::new(&did).map_err(|failure| {
+    let did = Did::new(&response.did).map_err(|failure| {
         IdentityFailure::new(
             IdentityFailureKind::MalformedResponse,
             "create_session",
@@ -59,9 +57,7 @@ fn execute_with_reader(
         )
         .with_witness(format!("{:?}", failure))
     })?;
-    let access = field(response.accessJwt, "accessJwt")?;
-    let refresh = field(response.refreshJwt, "refreshJwt")?;
-    let session = StoredSession::bearer(did, origin, access, Some(refresh))
+    let session = StoredSession::bearer(did, origin, response.accessJwt, Some(response.refreshJwt))
         .map_err(SessionFailure::Credential)?;
     let bytes = session.encode().map_err(SessionFailure::Credential)?;
     FileSessionStore::from_environment()?
@@ -71,31 +67,4 @@ fn execute_with_reader(
         "logged in did={}\n",
         session.binding().did().as_str()
     ))
-}
-
-pub(crate) fn field(
-    value: Option<JsonValue>,
-    field: &'static str,
-) -> Result<String, SessionFailure> {
-    match &value {
-        Some(JsonValue::Str(value)) => Ok(value.clone()),
-        _ => Err(SessionFailure::MissingField { field }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_session_fields_identify_the_field() {
-        for name in ["did", "accessJwt", "refreshJwt"] {
-            assert!(
-                matches!(field(None, name), Err(SessionFailure::MissingField { field }) if field == name)
-            );
-            assert!(
-                matches!(field(Some(JsonValue::Bool(true)), name), Err(SessionFailure::MissingField { field }) if field == name)
-            );
-        }
-    }
 }

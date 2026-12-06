@@ -128,10 +128,14 @@ fn handle_connection(mut stream: TcpStream, observed: &Arc<Mutex<Vec<ObservedReq
             )
         }
     } else if target.starts_with("/xrpc/app.bsky.actor.getProfile?") {
-        (
-            "200 OK",
-            r#"{"did":"did:plc:alice","handle":"alice.test","displayName":"Alice"}"#,
-        )
+        if target.contains("actor=invalid-profile.test") {
+            ("200 OK", r#"{"handle":"alice.test"}"#)
+        } else {
+            (
+                "200 OK",
+                r#"{"did":"did:plc:alice","handle":"alice.test","displayName":"Alice"}"#,
+            )
+        }
     } else if target.starts_with("/xrpc/app.bsky.feed.getTimeline") {
         ("200 OK", r#"{"feed":[]}"#)
     } else if target == "/xrpc/com.atproto.repo.createRecord" {
@@ -186,32 +190,42 @@ fn thin_client_login_helpers_call_recipe_and_errors_over_loopback_http() {
     assert!(!format!("{session:?}").contains("access-tok"));
 
     let profile = authed.get_profile("alice.test").unwrap();
-    assert_eq!(
-        serde_json::to_value(&profile).unwrap()["displayName"],
-        "Alice"
-    );
+    assert_eq!(profile.did, "did:plc:alice");
+    assert_eq!(profile.handle, "alice.test");
+    assert_eq!(profile.displayName.as_deref(), Some("Alice"));
 
     let timeline = authed.get_timeline(Some(10), None).unwrap();
-    assert_eq!(
-        serde_json::to_value(&timeline).unwrap()["feed"],
-        serde_json::json!([])
-    );
+    assert!(timeline.feed.is_empty());
 
     let post = authed
         .create_post("Hello AT Protocol!", Some("2026-12-04T00:00:00Z"))
         .unwrap();
+    assert_eq!(post.uri, "at://did:plc:alice/app.bsky.feed.post/3k2post");
     assert_eq!(
-        serde_json::to_value(&post).unwrap()["uri"],
-        "at://did:plc:alice/app.bsky.feed.post/3k2post"
+        post.cid,
+        "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     );
 
     let thread = authed
         .get_post_thread("at://did:plc:alice/app.bsky.feed.post/3k2post", Some(3))
         .unwrap();
-    assert_eq!(
-        serde_json::to_value(&thread).unwrap()["thread"]["notFound"],
-        true
-    );
+    match thread.thread {
+        lexicon::app_bsky_feed_getPostThread__defs_main_output_schema_properties_thread::app_bsky_feed_defs_notFoundPost(
+            not_found,
+        ) => {
+            assert!(not_found.notFound);
+            assert_eq!(
+                not_found.uri,
+                "at://did:plc:alice/app.bsky.feed.post/3k2post"
+            );
+        }
+        other => panic!("unexpected thread variant: {other:?}"),
+    }
+
+    assert!(matches!(
+        authed.get_profile("invalid-profile.test"),
+        Err(ClientFailure::Sdk(_))
+    ));
 
     let resolved = client
         .call(
@@ -235,8 +249,8 @@ fn thin_client_login_helpers_call_recipe_and_errors_over_loopback_http() {
         "login.input",
         GoalInput::ComAtprotoServerCreateSessionDefsMainInputSchema(
             lexicon::com_atproto_server_createSession__defs_main_input_schema {
-                identifier: Some(JsonValue::Str("alice.test".into())),
-                password: Some(JsonValue::Str("app-password".into())),
+                identifier: "alice.test".into(),
+                password: "app-password".into(),
                 allowTakendown: None,
                 authFactorToken: None,
                 extras: Vec::new(),

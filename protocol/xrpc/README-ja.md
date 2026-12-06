@@ -8,7 +8,7 @@ AT Protocol の XRPC クエリおよびプロシージャ要求を型付きで�
 
 ```toml
 [dependencies]
-neco-atproto-xrpc = "0.2"
+neco-atproto-xrpc = "0.3"
 ```
 
 ## 使用例

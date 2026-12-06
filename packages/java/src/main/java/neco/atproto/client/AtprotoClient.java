@@ -4,6 +4,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
@@ -14,7 +18,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import neco.atproto.adapter.Adapter;
 import neco.atproto.goals.Goals;
+import neco.atproto.lexicon.Lexicon;
 import neco.atproto.network.NetworkBinding;
 import neco.atproto.wire.Json;
 import neco.atproto.wire.Wire;
@@ -23,6 +29,8 @@ import necoherence.network.ByteString;
 import necoherence.network.NetworkEffect;
 import necoherence.semantic.ExactJson;
 import necoherence.semantic.SemanticValues;
+import necoherence.semantic.SemanticValues.ValueRejection;
+import necoherence.semantic.WireFailure;
 import necoherence.semantic.WireJson;
 
 public final class AtprotoClient {
@@ -147,11 +155,18 @@ public final class AtprotoClient {
         return "";
     }
 
+    @FunctionalInterface
+    private interface TypedDecoder<T> {
+        T decode(Lexicon.Runtime runtime, String text) throws ValueRejection;
+    }
+
+    private record RawCallResult(Wire.Operation operation, byte[] rawBody) {}
+
     public JsonNode call(String operationId, JsonNode params, JsonNode body) {
         return callInternal(operationId, params, body, null);
     }
 
-    private JsonNode callInternal(
+    private RawCallResult callRawBody(
             String operationId,
             JsonNode params,
             JsonNode body,
@@ -236,8 +251,18 @@ public final class AtprotoClient {
                     "XRPC error for " + operationId + " (HTTP " + response.status() + ")",
                     err);
         }
+        return new RawCallResult(op, rawBody);
+    }
+
+    private JsonNode callInternal(
+            String operationId,
+            JsonNode params,
+            JsonNode body,
+            Session sessionOverride) {
+        RawCallResult raw = callRawBody(operationId, params, body, sessionOverride);
+        byte[] rawBody = raw.rawBody();
         if (rawBody.length == 0) {
-            if (op.output().flatMap(neco.atproto.adapter.Adapter.Body::encoding).isEmpty()) {
+            if (raw.operation().output().flatMap(Adapter.Body::encoding).isEmpty()) {
                 return null;
             }
             throw new ClientException("decode", "missing response body for " + operationId, null);
@@ -246,6 +271,43 @@ public final class AtprotoClient {
             return MAPPER.readTree(rawBody);
         } catch (IOException error) {
             throw new ClientException("decode", "invalid JSON response for " + operationId, error.getMessage(), error);
+        }
+    }
+
+    private static String decodeUtf8Strict(String operationId, byte[] rawBody) {
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            return decoder.decode(ByteBuffer.wrap(rawBody)).toString();
+        } catch (CharacterCodingException error) {
+            throw new ClientException(
+                    "decode",
+                    "response body is not valid UTF-8 for " + operationId,
+                    error.getMessage(),
+                    error);
+        }
+    }
+
+    private <T> T callTyped(
+            String operationId,
+            JsonNode params,
+            JsonNode body,
+            TypedDecoder<T> decoder) {
+        RawCallResult raw = callRawBody(operationId, params, body, null);
+        byte[] rawBody = raw.rawBody();
+        if (rawBody.length == 0) {
+            throw new ClientException("decode", "missing response body for " + operationId, null);
+        }
+        String text = decodeUtf8Strict(operationId, rawBody);
+        try {
+            return decoder.decode(Adapter.LEXICON_RUNTIME, text);
+        } catch (ValueRejection | WireFailure.WireException error) {
+            throw new ClientException(
+                    "response_shape",
+                    "invalid typed response for " + operationId + ": " + error.getMessage(),
+                    error,
+                    error);
         }
     }
 
@@ -315,23 +377,31 @@ public final class AtprotoClient {
         return new LoginResult(withSession(next), next);
     }
 
-    public JsonNode getProfile(String actor) {
+    public Lexicon.TypeAppBskyActorGetProfileDefsMainOutputSchema getProfile(String actor) {
         ObjectNode params = MAPPER.createObjectNode().put("actor", actor);
-        return call("app.bsky.actor.getProfile", params, null);
+        return callTyped(
+                "app.bsky.actor.getProfile",
+                params,
+                null,
+                Lexicon.TypeAppBskyActorGetProfileDefsMainOutputSchema::decode);
     }
 
-    public JsonNode getTimeline(Integer limit, String cursor) {
+    public Lexicon.TypeAppBskyFeedGetTimelineDefsMainOutputSchema getTimeline(Integer limit, String cursor) {
         ObjectNode params = MAPPER.createObjectNode();
         if (limit != null) params.put("limit", limit);
         if (cursor != null) params.put("cursor", cursor);
-        return call("app.bsky.feed.getTimeline", params, null);
+        return callTyped(
+                "app.bsky.feed.getTimeline",
+                params,
+                null,
+                Lexicon.TypeAppBskyFeedGetTimelineDefsMainOutputSchema::decode);
     }
 
-    public JsonNode createPost(String text) {
+    public Lexicon.TypeComAtprotoRepoCreateRecordDefsMainOutputSchema createPost(String text) {
         return createPost(text, null);
     }
 
-    public JsonNode createPost(String text, String createdAt) {
+    public Lexicon.TypeComAtprotoRepoCreateRecordDefsMainOutputSchema createPost(String text, String createdAt) {
         if (session == null) {
             throw new ClientException("missing_session", "authenticated session required for createPost", null);
         }
@@ -346,13 +416,21 @@ public final class AtprotoClient {
                 .put("repo", session.did())
                 .put("collection", "app.bsky.feed.post");
         body.set("record", record);
-        return call("com.atproto.repo.createRecord", null, body);
+        return callTyped(
+                "com.atproto.repo.createRecord",
+                null,
+                body,
+                Lexicon.TypeComAtprotoRepoCreateRecordDefsMainOutputSchema::decode);
     }
 
-    public JsonNode getPostThread(String uri, Integer depth) {
+    public Lexicon.TypeAppBskyFeedGetPostThreadDefsMainOutputSchema getPostThread(String uri, Integer depth) {
         ObjectNode params = MAPPER.createObjectNode().put("uri", uri);
         if (depth != null) params.put("depth", depth);
-        return call("app.bsky.feed.getPostThread", params, null);
+        return callTyped(
+                "app.bsky.feed.getPostThread",
+                params,
+                null,
+                Lexicon.TypeAppBskyFeedGetPostThreadDefsMainOutputSchema::decode);
     }
 
     private static JsonNode toJsonNode(ExactJson.JsonValue value) {

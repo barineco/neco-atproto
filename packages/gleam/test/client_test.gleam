@@ -4,8 +4,10 @@ import gleam/option.{None, Some}
 import gleam/string
 import neco_atproto/client
 import neco_atproto/goals
+import neco_atproto/lexicon
 import neco_atproto/wire
 import necoherence/exact_json as json
+import necoherence/semantic_types as types
 
 pub type Peer
 
@@ -18,7 +20,7 @@ fn peer_stop(peer: Peer) -> List(#(String, String, String))
 pub fn thin_client_login_helpers_call_recipe_and_errors_test() {
   let assert Error(client.InvalidEndpoint(_)) = client.new("ftp://invalid")
 
-  let #(peer, port) = peer_start(9)
+  let #(peer, port) = peer_start(10)
   let endpoint = "http://127.0.0.1:" <> int.to_string(port)
   let assert Ok(c) = client.new(endpoint)
   let assert None = client.session(c)
@@ -33,35 +35,51 @@ pub fn thin_client_login_helpers_call_recipe_and_errors_test() {
   let assert "alice.test" = session.handle
   let assert Some(_) = client.session(authed)
 
-  let assert Ok(json.JsonValueObj(profile)) =
-    client.get_profile(authed, "alice.test")
-  let assert Ok(json.JsonValueStr("Alice")) =
-    list.key_find(profile, "displayName")
+  let assert Ok(profile) = client.get_profile(authed, "alice.test")
+  let profile_payload =
+    lexicon.value_appbskyactordefsprofileviewdetaileddefsprofileviewdetailed(
+      lexicon.value_appbskyactorgetprofiledefsmainoutputschema(profile),
+    )
+  let assert types.Present("did:plc:alice") = profile_payload.did
+  let assert types.Present("alice.test") = profile_payload.handle
+  let assert types.Present("Alice") = profile_payload.displayname
 
-  let assert Ok(json.JsonValueObj(timeline)) =
-    client.get_timeline(authed, Some(10), None)
-  let assert Ok(json.JsonValueArr([])) = list.key_find(timeline, "feed")
+  let assert Ok(timeline) = client.get_timeline(authed, Some(10), None)
+  let timeline_payload =
+    lexicon.value_appbskyfeedgettimelinedefsmainoutputschema(timeline)
+  let assert types.Present([]) = timeline_payload.feed
 
-  let assert Ok(json.JsonValueObj(post)) =
+  let assert Ok(post) =
     client.create_post(
       authed,
       "Hello AT Protocol!",
       Some("2026-12-04T00:00:00Z"),
     )
-  let assert Ok(json.JsonValueStr(
-    "at://did:plc:alice/app.bsky.feed.post/3k2post",
-  )) = list.key_find(post, "uri")
+  let post_payload =
+    lexicon.value_comatprotorepocreaterecorddefsmainoutputschema(post)
+  let assert types.Present("at://did:plc:alice/app.bsky.feed.post/3k2post") =
+    post_payload.uri
+  let assert types.Present(
+    "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  ) = post_payload.cid
 
-  let assert Ok(json.JsonValueObj(thread)) =
+  let assert Ok(thread) =
     client.get_post_thread(
       authed,
       "at://did:plc:alice/app.bsky.feed.post/3k2post",
       Some(3),
     )
-  let assert Ok(json.JsonValueObj(inner_thread)) =
-    list.key_find(thread, "thread")
-  let assert Ok(json.JsonValueBool(True)) =
-    list.key_find(inner_thread, "notFound")
+  let thread_payload =
+    lexicon.value_appbskyfeedgetpostthreaddefsmainoutputschema(thread)
+  let assert types.Present(
+    lexicon.AppBskyFeedGetPostThreadDefsMainOutputSchemaPropertiesThreadAppBskyFeedDefsNotFoundPost(
+      not_found_product,
+    ),
+  ) = thread_payload.thread
+  let not_found = lexicon.preserved_product_value(not_found_product)
+  let assert types.Present(True) = not_found.notfound
+  let assert types.Present("at://did:plc:alice/app.bsky.feed.post/3k2post") =
+    not_found.uri
 
   let assert Ok(Some(json.JsonValueObj(resolved))) =
     client.call(
@@ -92,9 +110,15 @@ pub fn thin_client_login_helpers_call_recipe_and_errors_test() {
     wire.DeclaredError(_, "AccountTakedown", Some("taken down")),
   )) = client.login(c, "alice.test", "bad-password")
 
+  let assert Error(client.WireError(wire.ValueFailure(
+    "app.bsky.actor.getProfile",
+    "output",
+    _,
+  ))) = client.get_profile(authed, "invalid-profile.test")
+
   let observed = peer_stop(peer)
-  let assert 9 = list.length(observed)
-  let assert [r0, r1, r2, r3, _r4, _r5, r6, r7, _r8] = observed
+  let assert 10 = list.length(observed)
+  let assert [r0, r1, r2, r3, _r4, _r5, r6, r7, _r8, _r9] = observed
   let assert "" = r0.1
   let assert "Bearer access-tok" = r1.1
   let assert "Bearer access-tok" = r2.1

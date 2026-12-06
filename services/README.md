@@ -11,13 +11,13 @@ Enable only the server components you need (`core` is enabled by default):
 ```toml
 [dependencies]
 # Personal Data Server (enables core and sync)
-neco-atproto-server = { version = "0.2", features = ["pds"] }
+neco-atproto-server = { version = "0.3", features = ["pds"] }
 
 # Relay / Big Graph Service (enables core and sync)
-neco-atproto-server = { version = "0.2", features = ["bgs"] }
+neco-atproto-server = { version = "0.3", features = ["bgs"] }
 
 # All server crates
-neco-atproto-server = { version = "0.2", features = ["full"] }
+neco-atproto-server = { version = "0.3", features = ["full"] }
 ```
 
 ## Features and re-exports

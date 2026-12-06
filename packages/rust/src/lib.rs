@@ -16,6 +16,7 @@ pub mod credentials;
 pub mod execution_policy;
 pub mod oauth;
 pub mod permission;
+pub mod service_auth;
 #[rustfmt::skip]
 #[allow(clippy::all, non_snake_case, non_camel_case_types, unused_variables, unused_mut, unused_imports, dead_code)]
 pub mod sdk;
@@ -51,6 +52,11 @@ pub use subscription::{
 
 pub use car::{decode_car, CarBlock, CarEnvelope, CarLimits};
 pub use drisl::{decode_drisl, DecodeFailure, DrislValue, SourceEvidence};
+pub use service_auth::{
+    parse_service_auth_jwt, verify_service_auth_jwt, verify_service_auth_with_resolver,
+    ServiceAuthAlgorithm, ServiceAuthClaims, ServiceAuthFailure, ServiceAuthPolicy,
+    UnverifiedServiceAuth, VerifiedServiceAuth,
+};
 pub use stream::{decode_frame, decode_message, MessageFailure, RawStreamFrame, StreamMessage};
 
 #[derive(Debug, Clone)]

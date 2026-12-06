@@ -1,6 +1,6 @@
 {
   "name": "neco-atproto",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "AT Protocol Lexicon types, codecs, DRISL/CAR, permission sets, and goal catalog for TypeScript",
   "license": "MIT",
   "homepage": "https://github.com/barineco/neco-atproto",

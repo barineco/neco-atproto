@@ -49,7 +49,11 @@ describe("AtprotoClient thin HTTP entry layer", () => {
             });
           }
         } else if (url.startsWith("/xrpc/app.bsky.actor.getProfile?")) {
-          send(200, { did: "did:plc:alice", handle: "alice.test", displayName: "Alice" });
+          if (url.includes("actor=invalid-profile.test")) {
+            send(200, { handle: "alice.test" });
+          } else {
+            send(200, { did: "did:plc:alice", handle: "alice.test", displayName: "Alice" });
+          }
         } else if (url.startsWith("/xrpc/app.bsky.feed.getTimeline")) {
           send(200, { feed: [] });
         } else if (url === "/xrpc/com.atproto.repo.createRecord") {
@@ -97,21 +101,28 @@ describe("AtprotoClient thin HTTP entry layer", () => {
     expect(session.did).toBe("did:plc:alice");
     expect(authed.session).toEqual(session);
 
-    const profile = (await authed.getProfile("alice.test")) as { displayName: string };
+    const profile = await authed.getProfile("alice.test");
+    expect(profile.did).toBe("did:plc:alice");
+    expect(profile.handle).toBe("alice.test");
     expect(profile.displayName).toBe("Alice");
 
-    const timeline = (await authed.getTimeline({ limit: 10 })) as { feed: unknown[] };
+    const timeline = await authed.getTimeline({ limit: 10 });
     expect(timeline.feed).toEqual([]);
 
-    const post = (await authed.createPost("Hello AT Protocol!", {
+    const post = await authed.createPost("Hello AT Protocol!", {
       createdAt: "2026-12-04T00:00:00Z",
-    })) as { uri: string };
+    });
     expect(post.uri).toBe("at://did:plc:alice/app.bsky.feed.post/3k2post");
+    expect(post.cid).toBe("bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 
-    const thread = (await authed.getPostThread("at://did:plc:alice/app.bsky.feed.post/3k2post", {
+    const thread = await authed.getPostThread("at://did:plc:alice/app.bsky.feed.post/3k2post", {
       depth: 3,
-    })) as { thread: { notFound: boolean } };
-    expect(thread.thread.notFound).toBe(true);
+    });
+    expect(thread.thread.branch).toBe("app.bsky.feed.defs#notFoundPost");
+    if (thread.thread.branch === "app.bsky.feed.defs#notFoundPost") {
+      expect(thread.thread.value.notFound).toBe(true);
+      expect(thread.thread.value.uri).toBe("at://did:plc:alice/app.bsky.feed.post/3k2post");
+    }
 
     const resolved = await client.call("com.atproto.identity.resolveHandle", {
       params: { handle: "alice.test" },
@@ -141,5 +152,9 @@ describe("AtprotoClient thin HTTP entry layer", () => {
     expect(observed[7]?.authorization).toBe("Bearer access-tok");
     expect(JSON.stringify(authed.session)).not.toContain("access-tok");
     expect(JSON.stringify(authed.session)).not.toContain("refresh-tok");
+
+    await expect(authed.getProfile("invalid-profile.test")).rejects.toMatchObject({
+      kind: "response_shape",
+    });
   });
 });

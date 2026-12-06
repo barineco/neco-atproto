@@ -8,7 +8,7 @@ Bidirectional handle and DID resolution, key encoding and parsing, and DID PLC o
 
 ```toml
 [dependencies]
-neco-atproto-identity = "0.2"
+neco-atproto-identity = "0.3"
 ```
 
 ## Usage

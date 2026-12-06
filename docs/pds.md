@@ -72,25 +72,61 @@
 
 このほか HTTP 経路 `GET /.well-known/atproto-did` がリクエストのホスト名から対応アカウントの DID を返します。ローカル開発ランタイムで起動した場合は、加えて `GET /did:plc:<id>` が組込みローカル PLC ディレクトリの DID 文書を応答します。
 
+### 管理 API とヘルスエンドポイント
+
+外部ダッシュボードや運用ツールからサーバー状態・アカウント・招待コード・リポジトリを操作するため、公開ヘルスエンドポイント 1 種と Admin Basic 認証必須の管理エンドポイント 9 種を提供します。
+
+| エンドポイント | メソッド | 認証 | 役割 |
+|---|---|---|---|
+| `/xrpc/_health` | GET | なし | サーバー稼働確認とバージョン返却 |
+| `/xrpc/com.atproto.admin.getAccountInfo` | GET | Admin Basic | 単一アカウントの状態・リビジョン・セッション対件数を取得 |
+| `/xrpc/neco.pds.admin.listAccounts` | GET | Admin Basic | DID 昇順でアカウント一覧をページネーション取得 |
+| `/xrpc/com.atproto.admin.updateSubjectStatus` | POST | Admin Basic | AT Protocol 標準形式でテイクダウン・非アクティブ化・復帰を実行 |
+| `/xrpc/neco.pds.admin.updateAccountStatus` | POST | Admin Basic | アカウントの有効化・一時停止・テイクダウンを実行 |
+| `/xrpc/com.atproto.server.createInviteCode` | POST | Admin Basic | ランダム招待コードを発行して永続化 |
+| `/xrpc/neco.pds.admin.listInviteCodes` | GET | Admin Basic | 発行済み招待コード一覧と使用履歴を返却 |
+| `/xrpc/com.atproto.admin.disableInviteCodes` | POST | Admin Basic | 指定コードまたは紐付けアカウントの招待コードを無効化 |
+| `/xrpc/neco.pds.admin.listRepos` | GET | Admin Basic | DID 昇順でリポジトリ先頭・状態一覧をページネーション取得 |
+| `/xrpc/neco.pds.admin.getServerStats` | GET | Admin Basic | アカウント・リポジトリ・ブロブ・firehose・ストレージ・招待の統計を返却 |
+
+- 認証境界: 管理者パスワード ( `PdsBuilder::admin_password` ) が設定されている場合のみ、ユーザー名 `admin` の認証情報を定数時間比較で検証し、未設定時は全管理経路を 401 で拒否
+- 招待コード必須化: `PdsBuilder::invite_code_required` を有効にすると、サーバー情報応答で必須フラグが真になり、アカウント作成時は DID 生成前の事前検証とアカウント永続化トランザクション内での原子的消費を実行
+
+### OAuth 2.0 認可サーバー
+
+サーバーは AT Protocol 準拠の認可サーバーエンドポイントを提供し、アクセス認証を要する経路で DPoP 証明付きのアクセストークンを受理します。更新専用の経路では DPoP アクセストークンを 401 で拒否します。
+
+| エンドポイント | メソッド | 役割 |
+|---|---|---|
+| `/.well-known/oauth-protected-resource` | GET | 保護リソースメタデータを返却 |
+| `/.well-known/oauth-authorization-server` | GET | 認可サーバーメタデータを返却 |
+| `/oauth/par` | POST | 事前認可要求を受理し 201 で応答 |
+| `/oauth/authorize` | GET / POST | ログイン・同意フォームを表示し認可コードを発行または拒否 |
+| `/oauth/token` | POST | 認可コード交換とリフレッシュ更新を実行 |
+| `/oauth/revoke` | POST | 指定した OAuth トークン対を失効 |
+
+認可サーバーおよび DPoP 認証付き XRPC の応答は、成功時とエラー時の双方で最新のノンスを応答ヘッダへ付与します。
+
+```sh
+cargo run -p neco-atproto-pds --example local_oauth_demo
+```
+
 ## 永続ストレージとクラッシュ回復
 
-ファイル永続化モードでは、指定ディレクトリ配下へ次の領域を保存します。状態ファイルは権限 `0600` とし、一時ファイルの同期後に原子的に置き換えます。
+ファイル永続化モードでは、指定ディレクトリ配下へ 4 領域の永続ストレージと署名鍵領域を分離して保存します。
 
-- 状態ファイル: `pds-state.json`
-- ブロックストア: `repository-blocks/`
+- メタデータストア ( `redb` ): `pds-meta.redb` ( アカウント可用性・ハンドルおよびセッションの副次索引・利用者設定・リポジトリ先頭・ブロブメタ情報・返信通知・イベント識別子索引・取り込み候補と欠落ブロブ一覧・署名鍵参照・DID 観測記録・操作完了記録・各ジャーナル・OAuth 状態用 5 テーブル・招待コードテーブル )
+- リポジトリブロックストア ( 2 文字プレフィクスシャード ): `repository-blocks/` ( MST およびレコードブロック )
+- ブロブストア ( 2 文字プレフィクスシャード ): `blobs/` ( ブロブ実体 )
+- 永続イベントログ: `events/` ( イベント CAR ペイロード )
 - 署名鍵ディレクトリ: `repository-keys/`
-
-スキーマ版、保存対象、およびクラッシュ回復の仕組みは次のとおりです。
-
-- 現在のスキーマ版: `PDS_SCHEMA_VERSION = 6` ( 上限は状態ファイル 64 MiB、単一ブロック 16 MiB )
-- 保存対象: アカウント可用性、ハッシュ化済みセッション、利用者設定、リポジトリ先頭・ブロック・レコード、ブロブ、返信通知、永続イベント列、取り込み候補と欠落ブロブ一覧、署名鍵参照、DID 観測記録、操作完了記録、および各ジャーナル
+- 現在のスキーマ版: `PDS_STORAGE_SCHEMA_VERSION = 7`
 - ジャーナルによる回復: リポジトリ更新、アカウント状態遷移、PLC 初期作成、および PLC 更新のそれぞれに段階的なジャーナルを持ち、異常終了後の再起動時に未完了トランザクションを照合・回復
-
-旧スキーマからの移行では、アカウントなしの版 1 と版 4 が起動時に版 6 へ自動変換されます。アカウントを含む版 1 は `migrate_v1_with_observed_authority`、版 2 は `migrate_v2_account_availability` で変換します。
+- 旧スキーマ拒否: 未対応のスキーマ版や `pds-state.json` のみの旧形式ディレクトリは起動時に `UnsupportedSchemaVersion` として拒否
 
 ## firehose とカーソル再送
 
-メソッド `PdsBuilder::enable_firehose()` を有効にすると `com.atproto.sync.subscribeRepos` の WebSocket 接続を受け付け、ファイル永続化モードでは起動時に最後の永続シーケンス番号から連番を引き継ぎます。カーソル指定ごとの動作は次のとおりです。
+メソッド `PdsBuilder::enable_firehose()` を有効にすると `com.atproto.sync.subscribeRepos` の WebSocket 接続を受け付け、ファイル永続化モードでは起動時に最後の永続シーケンス番号から連番を引き継ぎます。
 
 | カーソル指定 | 動作 |
 |---|---|
@@ -99,20 +135,16 @@
 | ファイル保存で最新連番以下 | 永続イベントログから指定値より新しい全件を再送しライブ配信へ移行 |
 | メモリ保存で保持範囲より古い値 ( 0 を除く ) | 情報フレーム `OutdatedCursor` を送った後、保持中の全フレームとライブ配信を送出 |
 
-ライフサイクル操作に応じて発行されるイベント列は次のとおりです。
-
 - 新規アカウント作成時: identity、account、commit、sync を順に発行
 - アカウント有効化時: identity、account、commit を順に発行
 
 ## リポジトリ取り込みと欠落ブロブ
 
-非アクティブ状態のアカウントは、現行のリポジトリ先頭とは分離された候補領域へ CAR アーカイブを取り込めます。取り込み時の上限は次のとおりです。
+非アクティブ状態のアカウントは、現行のリポジトリ先頭とは分離された候補領域へ CAR アーカイブを取り込めます。
 
 - アーカイブ全体: 最大 32 MiB ( 一時ファイルへストリーム退避して検証 )
 - ブロック数とブロックサイズ: 最大 200,000 ブロック、1 ブロック最大 2 MiB
 - MST の最大深さ: 128
-
-取り込み手順は次の流れで進みます。
 
 1. `com.atproto.repo.importRepo`: コミットの決定論的 DAG-CBOR 符号化・署名・MST 整合性・閉包を検証して候補を保存し、参照ブロブ一覧を生成
 2. `com.atproto.repo.listMissingBlobs`: 未アップロードのブロブを確認 ( 最大 1,000 件、既定 500 件 )

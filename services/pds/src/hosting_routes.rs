@@ -84,24 +84,18 @@ fn persist_receipt(
     core: &mut PdsCore,
     receipt: &HostingActionReceipt,
 ) -> Result<(), PdsContextError> {
-    let Some(store) = core.repository_store.as_ref() else {
-        core.memory_hosting_receipts
-            .insert(receipt.action_identity().to_owned(), receipt.clone());
-        return Ok(());
-    };
-    let mut persistent = store.persistent().map_err(|error| {
+    let persistent = core.repository_store.persistent().map_err(|error| {
         PdsContextError::Internal(
             ServerFailure::new("hosting state lock failed").with_source(error),
         )
     })?;
-    let mut next = persistent.state().clone();
-    next.hosting_action_receipts
-        .insert(receipt.action_identity().to_owned(), receipt.clone());
-    persistent.replace(next).map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("hosting receipt persistence failed").with_source(error),
-        )
-    })
+    persistent
+        .put_hosting_action_receipt(receipt.action_identity(), receipt)
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("hosting receipt persistence failed").with_source(error),
+            )
+        })
 }
 
 fn record_repository_action(
@@ -280,8 +274,7 @@ pub(crate) fn get_recommended_did_credentials(
         .as_ref()
         .map(|signer| signer.did_key().to_owned());
     let handle = core
-        .accounts
-        .get(did.as_str())
+        .load_account(did.as_str())?
         .map(|account| account.handle.as_str().to_owned());
     let endpoint = core.pds_endpoint.clone();
     let rotation_keys = rotation
@@ -665,7 +658,7 @@ fn submit_plc_operation_inner(
     if raw["verificationMethods"]["atproto"].as_str() != Some(signing_key.as_str()) {
         return Err(invalid("Incorrect signing key"));
     }
-    if let Some(account) = core.accounts.get(did.as_str()) {
+    if let Some(account) = core.load_account(did.as_str())? {
         let alias = format!("at://{}", account.handle.as_str());
         if raw["alsoKnownAs"]
             .get(0)
@@ -717,31 +710,16 @@ pub(crate) fn publish_plc_identity(
         PdsEventProvenance, PdsSourceGeneration,
     };
     let account = core
-        .accounts
-        .get(did.as_str())
+        .load_account(did.as_str())?
         .ok_or_else(|| invalid("account not found"))?;
     let time = neco_atproto_sync::producer::sequence_time()
         .map_err(|cause| plc_failure("identity event time failed", cause))?;
-    let Some(store) = core.repository_store.as_ref() else {
-        if let Some(bus) = &core.event_bus {
-            bus.publish_commit(|seq| {
-                let payload = neco_atproto_sync::encode_identity_event(
-                    seq,
-                    did,
-                    &time,
-                    Some(&account.handle),
-                )?;
-                Ok(crate::firehose::build_identity_firehose_frame(seq, payload))
-            })
-            .map_err(|cause| plc_failure("identity event publication failed", cause))?;
-        }
-        return Ok(());
-    };
     let authority = core
         .repository_signing
         .refresh_account_authority(state)
         .map_err(|cause| plc_failure("DID authority refresh failed", cause))?;
-    let mut persistent = store
+    let persistent = core
+        .repository_store
         .persistent()
         .map_err(|cause| plc_failure("event state loading failed", cause))?;
     let capability = digest_hex(
@@ -758,11 +736,12 @@ pub(crate) fn publish_plc_identity(
         declaration_revision: 1,
     };
     let seq = persistent
-        .state()
-        .events
-        .last()
-        .map_or(1, |event| event.cursor() + 1);
-    let generation_identity = persistent.state().event_generation_identity.clone();
+        .last_event_seq()
+        .map_err(|cause| plc_failure("event sequence reading failed", cause))?
+        + 1;
+    let generation_identity = persistent
+        .event_generation_identity()
+        .map_err(|cause| plc_failure("event generation reading failed", cause))?;
     let namespace = PdsEventNamespace::new(
         core.server_did.as_str().to_owned(),
         core.pds_endpoint.clone(),
@@ -811,27 +790,35 @@ pub(crate) fn publish_plc_identity(
         capability,
     )
     .map_err(|cause| plc_failure("identity event construction failed", cause))?;
-    let mut next = persistent.state().clone();
-    let pending = next
-        .pending_plc_updates
-        .get(did.as_str())
+    let pending = persistent
+        .get_pending_plc_update(did.as_str())
+        .map_err(|cause| plc_failure("pending PLC update reading failed", cause))?
         .ok_or_else(|| invalid("pending PLC update is absent"))?;
     if pending.cid != state.cid().as_str() || &pending.operation != state.operation().raw() {
         return Err(invalid(
             "pending PLC update differs from accepted operation",
         ));
     }
-    next.pending_plc_updates.remove(did.as_str());
-    next.events.push(event.clone());
-    next.did_document_receipts.insert(
-        did.as_str().to_owned(),
-        authority
-            .encode()
-            .map_err(|cause| plc_failure("DID authority encoding failed", cause))?,
-    );
+    let authority_bytes = authority
+        .encode()
+        .map_err(|cause| plc_failure("DID authority encoding failed", cause))?;
     persistent
-        .replace(next)
+        .append_event(&event)
         .map_err(|cause| plc_failure("identity event persistence failed", cause))?;
+    persistent
+        .metadata()
+        .apply_batch(&[
+            crate::storage_ports::MetadataBatchOp::Delete {
+                table: crate::storage_ports::TABLE_PENDING_PLC_UPDATES,
+                key: did.as_str().to_owned(),
+            },
+            crate::storage_ports::MetadataBatchOp::Put {
+                table: crate::storage_ports::TABLE_DID_DOC_RECEIPTS,
+                key: did.as_str().to_owned(),
+                value: authority_bytes,
+            },
+        ])
+        .map_err(|cause| plc_failure("identity authority persistence failed", cause))?;
     drop(persistent);
     if let Some(bus) = &core.event_bus {
         let frames = crate::firehose::durable_event_frames_since(&[event], 0).map_err(|cause| {

@@ -13,8 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::account::{authorize_repository_import, AccountAvailability};
 use crate::content_hash::{sha256_hex, ContentHashFailure};
 use crate::core::PdsCore;
-use crate::persistent_state::{PdsPersistentState, StoredBlock, StoredBlockCodec};
+use crate::persistent_state::{PersistentStateStore, StoredBlock, StoredBlockCodec};
 use crate::signing::CommitDidAuthorityReceipt;
+use crate::storage_ports::{
+    BlobStore, MetadataBatchOp, TABLE_INACTIVE_IMPORT_CANDIDATES, TABLE_MISSING_BLOB_SNAPSHOTS,
+    TABLE_REPO_RETENTION,
+};
 
 pub const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_IMPORT_BLOCKS: usize = 200_000;
@@ -86,10 +90,10 @@ pub struct InactiveImportCandidate {
     account_observation_revision: u64,
     root_commit_cid: String,
     revision: String,
-    blocks: BTreeMap<String, StoredBlock>,
+    block_cids: BTreeSet<String>,
     records: BTreeMap<String, String>,
     standard_blob_references: BTreeSet<StandardBlobReference>,
-    uploaded_blobs: BTreeMap<String, Vec<u8>>,
+    uploaded_blob_cids: BTreeSet<String>,
     authority_receipt: CommitDidAuthorityReceipt,
 }
 
@@ -131,7 +135,11 @@ impl InactiveImportCandidate {
         &self.authority_receipt
     }
 
-    pub(crate) fn validate(&self) -> Result<(), InactiveImportFailure> {
+    pub(crate) fn validate_with_stores(
+        &self,
+        blocks: &dyn BlockStore,
+        blobs: &dyn BlobStore,
+    ) -> Result<(), InactiveImportFailure> {
         if self.identity != self.compute_identity()?
             || Did::new(&self.did).is_err()
             || self.account_observation_identity.is_empty()
@@ -144,43 +152,52 @@ impl InactiveImportCandidate {
         self.authority_receipt
             .validate_preserved()
             .map_err(|_| InactiveImportFailure::SignatureInvalid)?;
-        for (cid, block) in &self.blocks {
-            validate_stored_cid(cid, block)?;
+        let mut store = neco_atproto_repo::blockstore::MemoryBlockStore::new();
+        for cid_str in &self.block_cids {
+            let cid = Cid::new(cid_str).map_err(|_| InactiveImportFailure::RecordCidMismatch)?;
+            let bytes = blocks
+                .read_block(&cid)
+                .map_err(|_| InactiveImportFailure::Persistence("candidate blocks".to_owned()))?
+                .ok_or(InactiveImportFailure::RecordMissing)?;
+            validate_stored_cid(
+                cid_str,
+                &StoredBlock {
+                    codec: StoredBlockCodec::DagCbor,
+                    bytes: bytes.clone(),
+                },
+            )?;
+            store
+                .write_block(cid, bytes)
+                .map_err(|_| InactiveImportFailure::Persistence("candidate blocks".to_owned()))?;
         }
-        for (cid, bytes) in &self.uploaded_blobs {
-            validate_raw_cid(cid, bytes)?;
+        for cid_str in &self.uploaded_blob_cids {
             if !self
                 .standard_blob_references
                 .iter()
-                .any(|reference| reference.cid == *cid)
+                .any(|reference| reference.cid == *cid_str)
             {
                 return Err(InactiveImportFailure::BlobNotReferenced);
             }
+            if !blobs
+                .has_blob(cid_str)
+                .map_err(|_| InactiveImportFailure::Persistence("candidate blobs".to_owned()))?
+            {
+                return Err(InactiveImportFailure::RecordMissing);
+            }
         }
-        let commit_block = self
-            .blocks
-            .get(&self.root_commit_cid)
+        let root_cid =
+            Cid::new(&self.root_commit_cid).map_err(|_| InactiveImportFailure::CarInvalid)?;
+        let commit_bytes = store
+            .read_block(&root_cid)
+            .map_err(|_| InactiveImportFailure::Persistence("candidate commit".to_owned()))?
             .ok_or(InactiveImportFailure::RecordMissing)?;
-        let commit = decode_canonical_commit(&commit_block.bytes)?;
+        let commit = decode_canonical_commit(&commit_bytes)?;
         if commit.did().as_str() != self.did || commit.rev().as_str() != self.revision {
             return Err(InactiveImportFailure::DidMismatch);
         }
         self.authority_receipt
-            .verify_preserved_commit(
-                &Cid::new(&self.root_commit_cid).map_err(|_| InactiveImportFailure::CarInvalid)?,
-                &commit,
-                &commit_block.bytes,
-            )
+            .verify_preserved_commit(&root_cid, &commit, &commit_bytes)
             .map_err(|_| InactiveImportFailure::SignatureInvalid)?;
-        let mut store = neco_atproto_repo::blockstore::MemoryBlockStore::new();
-        for (cid, block) in &self.blocks {
-            store
-                .write_block(
-                    Cid::new(cid).map_err(|_| InactiveImportFailure::RecordCidMismatch)?,
-                    block.bytes.clone(),
-                )
-                .map_err(|_| InactiveImportFailure::Persistence("candidate blocks".to_owned()))?;
-        }
         verify_import_mst(&store, commit.data())?;
         let (records, mst_nodes) = collect_records_and_nodes(&store, commit.data())?;
         if records != self.records {
@@ -193,7 +210,7 @@ impl InactiveImportCandidate {
         let mut closure = mst_nodes;
         closure.insert(self.root_commit_cid.clone());
         closure.extend(records.values().cloned());
-        if closure != self.blocks.keys().cloned().collect() {
+        if closure != self.block_cids {
             return Err(InactiveImportFailure::CarInvalid);
         }
         Ok(())
@@ -205,11 +222,11 @@ impl InactiveImportCandidate {
             .map(|reference| reference.cid.clone())
     }
 
-    pub(crate) fn block_cids(&self) -> impl Iterator<Item = &String> {
-        self.blocks.keys()
+    pub fn block_cids(&self) -> impl Iterator<Item = &String> {
+        self.block_cids.iter()
     }
 
-    pub(crate) fn blob_cids(&self) -> impl Iterator<Item = String> + '_ {
+    pub fn blob_cids(&self) -> impl Iterator<Item = String> + '_ {
         self.all_blob_cids()
     }
 
@@ -296,15 +313,11 @@ pub(crate) fn import_repository_reader<R: std::io::Read>(
     reader: &mut R,
     content_length: usize,
 ) -> Result<InactiveImportCandidate, InactiveImportFailure> {
-    let repository_store = core
+    let persistent = core
         .repository_store
-        .as_ref()
-        .ok_or(InactiveImportFailure::PersistentStoreRequired)?;
-    let mut persistent = repository_store
         .persistent()
         .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
-    let current = persistent.state();
-    let availability = inactive_account(current, did)?;
+    let availability = inactive_account(&persistent, did)?;
     let _grant = authorize_repository_import(&availability, did)
         .map_err(|_| InactiveImportFailure::AuthorizationDenied)?;
     let limits = ImportRepoLimits {
@@ -334,23 +347,27 @@ pub(crate) fn import_repository_reader<R: std::io::Read>(
         .map_err(|_| InactiveImportFailure::SignatureInvalid)?;
     let records = collect_records(&store, commit.data())?;
     let standard_blob_references = collect_standard_blobs(did, &store, &records)?;
-    if let Some(previous) = current.inactive_import_candidates.get(did.as_str()) {
+    let previous = persistent
+        .get_inactive_import_candidate(did.as_str())
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
+    if let Some(previous) = &previous {
         if commit.rev().as_str() < previous.revision() {
             return Err(InactiveImportFailure::RevisionOlder);
         }
     }
-    let blocks = store
-        .iter()
-        .map(|(cid, bytes)| {
-            (
-                cid.as_str().to_owned(),
-                StoredBlock {
+    let mut block_cids = BTreeSet::new();
+    for (cid, bytes) in store.iter() {
+        persistent
+            .write_block(
+                cid.as_str(),
+                &StoredBlock {
                     codec: StoredBlockCodec::DagCbor,
                     bytes: bytes.to_vec(),
                 },
             )
-        })
-        .collect();
+            .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
+        block_cids.insert(cid.as_str().to_owned());
+    }
     let mut candidate = InactiveImportCandidate {
         identity: String::new(),
         did: did.as_str().to_owned(),
@@ -358,49 +375,56 @@ pub(crate) fn import_repository_reader<R: std::io::Read>(
         account_observation_revision: availability.receipt().observation_revision(),
         root_commit_cid: root.as_str().to_owned(),
         revision: commit.rev().as_str().to_owned(),
-        blocks,
+        block_cids,
         records,
         standard_blob_references,
-        uploaded_blobs: BTreeMap::new(),
+        uploaded_blob_cids: BTreeSet::new(),
         authority_receipt,
     };
     candidate.identity = candidate.compute_identity()?;
-    candidate.validate()?;
+    candidate.validate_with_stores(persistent.blocks(), persistent.blobs().as_ref())?;
 
-    let event_count = current.events.len();
-    let active_head = current.repo_heads.get(did.as_str()).cloned();
-    let mut next = current.clone();
-    let previous_identity = next
-        .inactive_import_candidates
-        .insert(did.as_str().to_owned(), candidate.clone())
-        .map(|previous| previous.identity);
-    next.missing_blob_inventory_snapshots.insert(
-        did.as_str().to_owned(),
-        MissingBlobInventorySnapshot::from_candidate(&candidate)?,
-    );
-    if !next
-        .repository_retention
-        .entry(did.as_str().to_owned())
-        .or_default()
-        .supersede_inactive_candidate(
-            previous_identity.as_deref(),
-            &candidate.identity,
-            candidate.blocks.keys().cloned(),
-            candidate.all_blob_cids(),
-        )
-    {
+    let previous_identity = previous.map(|prev| prev.identity);
+    let snapshot = MissingBlobInventorySnapshot::from_candidate(&candidate)?;
+    let mut retention = persistent
+        .get_repository_retention(did.as_str())
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?
+        .unwrap_or_default();
+    if !retention.supersede_inactive_candidate(
+        previous_identity.as_deref(),
+        &candidate.identity,
+        candidate.block_cids.iter().cloned(),
+        candidate.all_blob_cids(),
+    ) {
         return Err(InactiveImportFailure::Persistence(
             "inactive candidate ownership replacement failed".to_owned(),
         ));
     }
-    if next.events.len() != event_count || next.repo_heads.get(did.as_str()) != active_head.as_ref()
-    {
-        return Err(InactiveImportFailure::Persistence(
-            "inactive import changed public state".to_owned(),
-        ));
-    }
+    let candidate_bytes = serde_json::to_vec(&candidate)
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
+    let snapshot_bytes = serde_json::to_vec(&snapshot)
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
+    let retention_bytes = serde_json::to_vec(&retention)
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
     persistent
-        .replace(next)
+        .metadata()
+        .apply_batch(&[
+            MetadataBatchOp::Put {
+                table: TABLE_INACTIVE_IMPORT_CANDIDATES,
+                key: did.as_str().to_owned(),
+                value: candidate_bytes,
+            },
+            MetadataBatchOp::Put {
+                table: TABLE_MISSING_BLOB_SNAPSHOTS,
+                key: did.as_str().to_owned(),
+                value: snapshot_bytes,
+            },
+            MetadataBatchOp::Put {
+                table: TABLE_REPO_RETENTION,
+                key: did.as_str().to_owned(),
+                value: retention_bytes,
+            },
+        ])
         .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
     Ok(candidate)
 }
@@ -411,21 +435,16 @@ pub(crate) fn upload_inactive_blob(
     bytes: &[u8],
 ) -> Result<Cid, InactiveImportFailure> {
     let cid = crate::core::compute_blob_cid(bytes).map_err(InactiveImportFailure::Hash)?;
-    let repository_store = core
+    let persistent = core
         .repository_store
-        .as_ref()
-        .ok_or(InactiveImportFailure::PersistentStoreRequired)?;
-    let mut persistent = repository_store
         .persistent()
         .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
-    let current = persistent.state();
-    let availability = inactive_account(current, did)?;
+    let availability = inactive_account(&persistent, did)?;
     let _grant = authorize_repository_import(&availability, did)
         .map_err(|_| InactiveImportFailure::AuthorizationDenied)?;
-    let mut next = current.clone();
-    let candidate = next
-        .inactive_import_candidates
-        .get_mut(did.as_str())
+    let mut candidate = persistent
+        .get_inactive_import_candidate(did.as_str())
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?
         .ok_or(InactiveImportFailure::CandidateMissing)?;
     if !candidate
         .standard_blob_references
@@ -435,12 +454,13 @@ pub(crate) fn upload_inactive_blob(
         return Err(InactiveImportFailure::BlobNotReferenced);
     }
     validate_raw_cid(cid.as_str(), bytes)?;
-    candidate
-        .uploaded_blobs
-        .insert(cid.as_str().to_owned(), bytes.to_vec());
-    candidate.validate()?;
     persistent
-        .replace(next)
+        .put_blob(cid.as_str(), bytes, None)
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
+    candidate.uploaded_blob_cids.insert(cid.as_str().to_owned());
+    candidate.validate_with_stores(persistent.blocks(), persistent.blobs().as_ref())?;
+    persistent
+        .put_inactive_import_candidate(did.as_str(), &candidate)
         .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
     Ok(cid)
 }
@@ -455,26 +475,22 @@ pub(crate) fn list_missing_blobs(
     if !(1..=1000).contains(&limit) {
         return Err(InactiveImportFailure::LimitInvalid);
     }
-    let repository_store = core
+    let persistent = core
         .repository_store
-        .as_ref()
-        .ok_or(InactiveImportFailure::PersistentStoreRequired)?;
-    let mut persistent = repository_store
         .persistent()
         .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
-    let current = persistent.state();
-    let availability = inactive_account(current, did)?;
+    let availability = inactive_account(&persistent, did)?;
     let _grant = authorize_repository_import(&availability, did)
         .map_err(|_| InactiveImportFailure::AuthorizationDenied)?;
-    let candidate = current
-        .inactive_import_candidates
-        .get(did.as_str())
+    let candidate = persistent
+        .get_inactive_import_candidate(did.as_str())
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?
         .ok_or(InactiveImportFailure::CandidateMissing)?;
-    let snapshot = current
-        .missing_blob_inventory_snapshots
-        .get(did.as_str())
+    let mut snapshot = persistent
+        .get_missing_blob_snapshot(did.as_str())
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?
         .ok_or(InactiveImportFailure::CursorInvalid)?;
-    snapshot.validate(candidate)?;
+    snapshot.validate(&candidate)?;
     let decoded = cursor.map(decode_blob_cursor).transpose()?;
     if decoded.as_ref().is_some_and(|cursor| {
         cursor.candidate_identity != snapshot.candidate_identity
@@ -487,7 +503,7 @@ pub(crate) fn list_missing_blobs(
     let after = decoded.as_ref().map(|cursor| &cursor.last);
     let mut missing = snapshot.references.iter().filter(|reference| {
         after.is_none_or(|last| *reference > last)
-            && !candidate.uploaded_blobs.contains_key(&reference.cid)
+            && !candidate.uploaded_blob_cids.contains(&reference.cid)
     });
     let blobs = missing.by_ref().take(limit).cloned().collect::<Vec<_>>();
     let has_more = missing.next().is_some();
@@ -499,14 +515,9 @@ pub(crate) fn list_missing_blobs(
         )
     });
     if let Some(last) = blobs.last().filter(|_| cursor.is_some()) {
-        let mut next = current.clone();
-        next.missing_blob_inventory_snapshots
-            .get_mut(did.as_str())
-            .ok_or(InactiveImportFailure::CursorInvalid)?
-            .issued_positions
-            .insert(last.clone());
+        snapshot.issued_positions.insert(last.clone());
         persistent
-            .replace(next)
+            .put_missing_blob_snapshot(did.as_str(), &snapshot)
             .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?;
     }
     Ok(MissingBlobPage { cursor, blobs })
@@ -535,25 +546,22 @@ pub(crate) fn missing_blob_page_json(page: MissingBlobPage) -> JsonValue {
 }
 
 pub(crate) fn is_inactive_account(core: &PdsCore, did: &Did) -> bool {
-    let Some(repository_store) = core.repository_store.as_ref() else {
+    let Ok(persistent) = core.repository_store.persistent() else {
         return false;
     };
-    let Ok(persistent) = repository_store.persistent() else {
-        return false;
-    };
-    inactive_account(persistent.state(), did).is_ok()
+    inactive_account(&persistent, did).is_ok()
 }
 
 fn inactive_account(
-    state: &PdsPersistentState,
+    store: &PersistentStateStore,
     did: &Did,
 ) -> Result<AccountAvailability, InactiveImportFailure> {
-    let bytes = state
-        .accounts
-        .get(did.as_str())
+    let bytes = store
+        .get_account(did.as_str())
+        .map_err(|error| InactiveImportFailure::Persistence(error.to_string()))?
         .ok_or(InactiveImportFailure::AccountMissing)?;
     let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| InactiveImportFailure::AccountInvalid)?;
+        serde_json::from_slice(&bytes).map_err(|_| InactiveImportFailure::AccountInvalid)?;
     if value.get("lifecycle").and_then(serde_json::Value::as_str) != Some("EmbeddedPdsInactive") {
         return Err(InactiveImportFailure::AccountNotInactive);
     }
@@ -1044,7 +1052,7 @@ mod tests {
             .data_dir(directory)
             .build_file_test_fixture()
             .expect("file PDS");
-        let mut core = app.state.lock().expect("state");
+        let core = app.state.lock().expect("state");
         let availability = AccountAvailability::from_wire(
             did,
             "https://pds.example",
@@ -1066,16 +1074,6 @@ mod tests {
         core.store
             .put_account(did.as_str(), "inactive.test", &account_bytes)
             .expect("stored account");
-        core.accounts.insert(
-            did.as_str().to_owned(),
-            crate::core::Account {
-                did: did.clone(),
-                handle: neco_atproto_core::Handle::new("inactive.test").expect("handle"),
-                email: None,
-                password_hash: "hash".to_owned(),
-                credentials_revoked: false,
-            },
-        );
         drop(core);
         app
     }
@@ -1144,26 +1142,24 @@ mod tests {
         let app = inactive_app(directory.path(), &did);
         {
             let mut core = app.state.lock().expect("state");
-            let before = core
-                .repository_store
-                .as_ref()
-                .expect("store")
-                .persistent()
-                .expect("persistent")
-                .state()
-                .clone();
+            let (before_heads, before_events) = {
+                let persistent = core.repository_store.persistent().expect("persistent");
+                (
+                    persistent.all_repo_heads().expect("heads"),
+                    persistent.all_events().expect("events"),
+                )
+            };
             let candidate = import_repository(&mut core, &did, &car).expect("import");
             assert_eq!(candidate.records().len(), 1);
-            let after = core
-                .repository_store
-                .as_ref()
-                .expect("store")
-                .persistent()
-                .expect("persistent")
-                .state()
-                .clone();
-            assert_eq!(after.repo_heads, before.repo_heads);
-            assert_eq!(after.events, before.events);
+            let (after_heads, after_events) = {
+                let persistent = core.repository_store.persistent().expect("persistent");
+                (
+                    persistent.all_repo_heads().expect("heads"),
+                    persistent.all_events().expect("events"),
+                )
+            };
+            assert_eq!(after_heads, before_heads);
+            assert_eq!(after_events, before_events);
 
             let first = list_missing_blobs(&mut core, &did, None, Some(2)).expect("first page");
             assert_eq!(first.blobs.len(), 2);
@@ -1214,18 +1210,16 @@ mod tests {
             .build_file_test_fixture()
             .expect("reopen");
         let core = reopened.state.lock().expect("state");
-        let persistent = core
-            .repository_store
-            .as_ref()
-            .expect("store")
-            .persistent()
-            .expect("persistent");
+        let persistent = core.repository_store.persistent().expect("persistent");
         assert!(persistent
-            .state()
-            .inactive_import_candidates
-            .contains_key(did.as_str()));
-        assert!(persistent.state().events.is_empty());
-        assert!(!persistent.state().repo_heads.contains_key(did.as_str()));
+            .get_inactive_import_candidate(did.as_str())
+            .expect("candidate")
+            .is_some());
+        assert!(persistent.all_events().expect("events").is_empty());
+        assert!(persistent
+            .get_repo_head(did.as_str())
+            .expect("head")
+            .is_none());
     }
 
     #[test]
@@ -1320,13 +1314,11 @@ mod tests {
         let core = state.lock().expect("state");
         assert!(core
             .repository_store
-            .as_ref()
-            .expect("store")
             .persistent()
             .expect("persistent")
-            .state()
-            .inactive_import_candidates
-            .contains_key(did.as_str()));
+            .get_inactive_import_candidate(did.as_str())
+            .expect("candidate")
+            .is_some());
     }
 
     #[test]
@@ -1385,9 +1377,9 @@ mod tests {
             .expect("surplus CAR");
         let candidate =
             import_repository(&mut core, &did, &surplus).expect("surplus excluded from closure");
-        assert!(!candidate.blocks.contains_key(unrelated_cid.as_str()));
+        assert!(!candidate.block_cids.contains(unrelated_cid.as_str()));
         let exact = import_repository(&mut core, &did, &car).expect("exact export closure");
-        assert_eq!(candidate.blocks, exact.blocks);
+        assert_eq!(candidate.block_cids, exact.block_cids);
         assert_eq!(candidate.records, exact.records);
     }
 
@@ -1455,13 +1447,10 @@ mod tests {
             .is_empty());
         let root = core
             .repository_store
-            .as_ref()
-            .expect("store")
             .persistent()
             .expect("persistent")
-            .state()
-            .inactive_import_candidates
-            .get(did.as_str())
+            .get_inactive_import_candidate(did.as_str())
+            .expect("candidate read")
             .expect("candidate")
             .root_commit_cid()
             .to_owned();
@@ -1475,13 +1464,10 @@ mod tests {
         );
         assert_eq!(
             core.repository_store
-                .as_ref()
-                .expect("store")
                 .persistent()
                 .expect("persistent")
-                .state()
-                .inactive_import_candidates
-                .get(did.as_str())
+                .get_inactive_import_candidate(did.as_str())
+                .expect("candidate read")
                 .expect("candidate")
                 .root_commit_cid(),
             root

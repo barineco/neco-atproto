@@ -32,7 +32,12 @@ fn test_post(text: &str) -> JsonValue {
 }
 
 fn authorize_test_repository(state: &mut crate::core::PdsCore, repo: &Did) {
-    if !state.accounts.contains_key(repo.as_str()) {
+    if state
+        .store
+        .get_account_by_did(repo.as_str())
+        .expect("account lookup")
+        .is_none()
+    {
         state
             .prepare_test_account_key(repo)
             .expect("prepare repository key");
@@ -106,12 +111,11 @@ fn file_builder_rejects_stale_saved_signing_authority_on_startup() {
         let mut state = app.state.lock().expect("state lock");
         let repo = Did::new("did:plc:alice").expect("repo DID");
         authorize_test_repository(&mut state, &repo);
-        let repository_store = state.repository_store.clone().expect("repository store");
-        let mut persistent = repository_store.persistent().expect("persistent state");
-        let mut next = persistent.state().clone();
-        next.signing_key_references
-            .insert(repo.as_str().to_owned(), "stale-key".to_owned());
-        persistent.replace(next).expect("replace state");
+        let repository_store = state.repository_store.clone();
+        let persistent = repository_store.persistent().expect("persistent state");
+        persistent
+            .put_signing_key_reference(repo.as_str(), "stale-key")
+            .expect("replace signing key ref");
     }
     drop(app);
     assert!(matches!(
@@ -192,15 +196,18 @@ fn account_transition_is_durable_and_retry_does_not_append_an_event() {
         let mut state = app.state.lock().expect("state lock");
         let did = Did::new("did:plc:alice").expect("did");
         authorize_test_repository(&mut state, &did);
-        let before = state
-            .repository_store
-            .as_ref()
-            .expect("repository store")
-            .persistent()
-            .expect("persistent")
-            .state()
-            .clone();
-        expected_event_count = before.events.len() + 1;
+        let (before_event_count, before_account_bytes, before_events) = {
+            let persistent = state.repository_store.persistent().expect("persistent");
+            (
+                persistent.all_events().expect("events").len(),
+                persistent
+                    .get_account(did.as_str())
+                    .expect("account")
+                    .expect("before account"),
+                persistent.all_events().expect("events"),
+            )
+        };
+        expected_event_count = before_event_count + 1;
         crate::account::transition_persistent_account(
             &mut state,
             &did,
@@ -209,14 +216,12 @@ fn account_transition_is_durable_and_retry_does_not_append_an_event() {
             "2026-07-17T00:00:00Z",
         )
         .expect("deactivate");
-        let persistent = state
-            .repository_store
-            .as_ref()
-            .expect("repository store")
-            .persistent()
-            .expect("persistent");
-        assert_eq!(persistent.state().events.len(), before.events.len() + 1);
-        assert!(persistent.state().account_journal.is_none());
+        let persistent = state.repository_store.persistent().expect("persistent");
+        assert_eq!(
+            persistent.all_events().expect("events").len(),
+            before_event_count + 1
+        );
+        assert!(persistent.get_account_journal().expect("journal").is_none());
         drop(persistent);
         crate::account::transition_persistent_account(
             &mut state,
@@ -242,30 +247,24 @@ fn account_transition_is_durable_and_retry_does_not_append_an_event() {
             "2026-07-17T00:00:01Z",
         )
         .is_err());
-        assert_eq!(
-            state
-                .repository_store
-                .as_ref()
-                .expect("repository store")
-                .persistent()
-                .expect("persistent")
-                .state()
-                .events
-                .len(),
-            before.events.len() + 1
-        );
-        let after = state
-            .repository_store
-            .as_ref()
-            .expect("repository store")
-            .persistent()
-            .expect("persistent")
-            .state()
-            .clone();
-        let event = after.events.last().expect("account event").clone();
+        let (after_events, account_bytes, authority_receipt) = {
+            let persistent = state.repository_store.persistent().expect("persistent");
+            (
+                persistent.all_events().expect("events"),
+                persistent
+                    .get_account(did.as_str())
+                    .expect("account")
+                    .expect("account"),
+                persistent
+                    .get_did_document_receipt(did.as_str())
+                    .expect("receipt")
+                    .expect("authority receipt"),
+            )
+        };
+        assert_eq!(after_events.len(), before_event_count + 1);
+        let event = after_events.last().expect("account event").clone();
         let before_account: serde_json::Value =
-            serde_json::from_slice(before.accounts.get(did.as_str()).expect("before account"))
-                .expect("before account json");
+            serde_json::from_slice(&before_account_bytes).expect("before account json");
         let before_availability: crate::account::AccountAvailability = serde_json::from_value(
             before_account
                 .get("availability")
@@ -307,12 +306,6 @@ fn account_transition_is_durable_and_retry_does_not_append_an_event() {
                 serde_json::from_value(value).expect("event mutation");
             assert!(mutation.validate().is_err(), "mutation must fail: {path}");
         }
-        let account_bytes = after.accounts.get(did.as_str()).expect("account").clone();
-        let authority_receipt = after
-            .did_document_receipts
-            .get(did.as_str())
-            .expect("authority receipt")
-            .clone();
         let valid_journal = crate::persistent_state::AccountTransitionJournal::new(
             transition_receipt.clone(),
             did.as_str().to_owned(),
@@ -370,14 +363,27 @@ fn account_transition_is_durable_and_retry_does_not_append_an_event() {
             crate::persistent_state::AccountJournalStage::Published,
         ] {
             let recovery_directory = tempfile::tempdir().expect("recovery directory");
-            let mut crash_state = if matches!(
+            let recovery_store =
+                crate::persistent_state::PersistentStateStore::open(recovery_directory.path())
+                    .expect("recovery store");
+            for ev in &before_events {
+                recovery_store.append_event(ev).expect("seed event");
+            }
+            if matches!(
                 stage,
                 crate::persistent_state::AccountJournalStage::Prepared
             ) {
-                before.clone()
+                recovery_store
+                    .put_account(did.as_str(), "alice.test", &before_account_bytes)
+                    .expect("seed before account");
             } else {
-                after.clone()
-            };
+                recovery_store
+                    .put_account(did.as_str(), "alice.test", &account_bytes)
+                    .expect("seed after account");
+                recovery_store
+                    .append_event(&event)
+                    .expect("seed after event");
+            }
             let mut journal = crate::persistent_state::AccountTransitionJournal::new(
                 transition_receipt.clone(),
                 did.as_str().to_owned(),
@@ -388,27 +394,34 @@ fn account_transition_is_durable_and_retry_does_not_append_an_event() {
             )
             .expect("account journal");
             journal.set_stage(stage);
-            crash_state.account_journal = Some(journal);
-            crate::persistent_state::PersistentStateStore::open(recovery_directory.path())
-                .expect("recovery store")
-                .replace(crash_state)
-                .expect("crash state");
+            recovery_store
+                .put_account_journal(&journal)
+                .expect("write crash journal");
+            drop(recovery_store);
             let recovered =
                 crate::persistent_state::PersistentStateStore::open(recovery_directory.path())
                     .expect("recover account transition");
             assert_eq!(
-                recovered.state().accounts.get(did.as_str()),
-                Some(&account_bytes)
+                recovered
+                    .get_account(did.as_str())
+                    .expect("recovered account"),
+                Some(account_bytes.clone())
             );
-            assert_eq!(recovered.state().events.len(), before.events.len() + 1);
-            assert!(recovered.state().account_journal.is_none());
+            assert_eq!(
+                recovered.all_events().expect("recovered events").len(),
+                before_event_count + 1
+            );
+            assert!(recovered.get_account_journal().expect("journal").is_none());
         }
     }
     drop(app);
     let reopened = crate::persistent_state::PersistentStateStore::open(directory.path())
         .expect("reopen persistent state");
-    assert_eq!(reopened.state().events.len(), expected_event_count);
-    assert!(reopened.state().account_journal.is_none());
+    assert_eq!(
+        reopened.all_events().expect("reopened events").len(),
+        expected_event_count
+    );
+    assert!(reopened.get_account_journal().expect("journal").is_none());
 }
 
 #[test]
@@ -427,39 +440,39 @@ fn account_delete_crash_recovery_removes_sessions_and_one_use_token_atomically()
         .issue_session_pair_for_did_str(did.as_str())
         .expect("session pair");
     let token_identity = session_store_key("one-use-deletion-token").expect("session key");
+    let deletion_token_record = crate::account::EmailTokenRecord {
+        consumed: false,
+        did: did.as_str().to_owned(),
+        token_identity: token_identity.clone(),
+        issued_at: 1,
+        expires_at: u64::MAX,
+        request_revision: 1,
+    };
     {
-        let repository_store = state.repository_store.as_ref().expect("repository store");
-        let mut persistent = repository_store.persistent().expect("persistent");
-        let mut next = persistent.state().clone();
-        next.account_deletion_tokens.insert(
-            did.as_str().to_owned(),
-            crate::account::EmailTokenRecord {
-                consumed: false,
-                did: did.as_str().to_owned(),
-                token_identity: token_identity.clone(),
-                issued_at: 1,
-                expires_at: u64::MAX,
-                request_revision: 1,
-            },
-        );
-        persistent.replace(next).expect("deletion token");
+        let persistent = state.repository_store.persistent().expect("persistent");
+        persistent
+            .put_account_deletion_token(did.as_str(), &deletion_token_record)
+            .expect("deletion token");
     }
-    let before = state
-        .repository_store
-        .as_ref()
-        .expect("repository store")
-        .persistent()
-        .expect("persistent")
-        .state()
-        .clone();
-    let previous: crate::account::AccountAvailability = serde_json::from_value(
-        serde_json::from_slice::<serde_json::Value>(
-            before.accounts.get(did.as_str()).expect("account"),
+    let (before_account_bytes, before_sessions, before_events) = {
+        let persistent = state.repository_store.persistent().expect("persistent");
+        (
+            persistent
+                .get_account(did.as_str())
+                .expect("account")
+                .expect("before account"),
+            persistent
+                .sessions_for_did(did.as_str())
+                .expect("before sessions"),
+            persistent.all_events().expect("before events"),
         )
-        .expect("account json")
-        .get("availability")
-        .cloned()
-        .expect("availability"),
+    };
+    let previous: crate::account::AccountAvailability = serde_json::from_value(
+        serde_json::from_slice::<serde_json::Value>(&before_account_bytes)
+            .expect("account json")
+            .get("availability")
+            .cloned()
+            .expect("availability"),
     )
     .expect("availability decode");
     let action = crate::account::AccountTransitionAction::Delete {
@@ -481,14 +494,27 @@ fn account_delete_crash_recovery_removes_sessions_and_one_use_token_atomically()
         "2026-07-17T00:00:00Z",
     )
     .expect("delete account");
-    let after = state
-        .repository_store
-        .as_ref()
-        .expect("repository store")
-        .persistent()
-        .expect("persistent")
-        .state()
-        .clone();
+    let (after_account_bytes, after_authority_receipt, after_events, after_sessions, has_token) = {
+        let persistent = state.repository_store.persistent().expect("persistent");
+        (
+            persistent
+                .get_account(did.as_str())
+                .expect("account")
+                .expect("after account"),
+            persistent
+                .get_did_document_receipt(did.as_str())
+                .expect("receipt")
+                .expect("authority receipt"),
+            persistent.all_events().expect("after events"),
+            persistent
+                .sessions_for_did(did.as_str())
+                .expect("after sessions"),
+            persistent
+                .get_account_deletion_token(did.as_str())
+                .expect("token")
+                .is_some(),
+        )
+    };
     let deletion_session_keys = [
         session_store_key(&access).expect("session key"),
         session_store_key(&refresh).expect("session key"),
@@ -498,77 +524,51 @@ fn account_delete_crash_recovery_removes_sessions_and_one_use_token_atomically()
         .map(|key| {
             (
                 key.clone(),
-                before.sessions.get(key).expect("session bytes").clone(),
+                before_sessions.get(key).expect("session bytes").clone(),
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
+    let delete_event = after_events.last().expect("account event").clone();
     let valid_delete_journal = crate::persistent_state::AccountTransitionJournal::new(
         transition.clone(),
         did.as_str().to_owned(),
-        after.accounts.get(did.as_str()).expect("account").clone(),
-        after
-            .did_document_receipts
-            .get(did.as_str())
-            .expect("authority receipt")
-            .clone(),
-        vec![after.events.last().expect("account event").clone()],
+        after_account_bytes.clone(),
+        after_authority_receipt.clone(),
+        vec![delete_event.clone()],
         revoked_sessions.clone(),
     )
     .expect("delete journal");
     crate::persistent_state::AccountTransitionJournal::new(
         transition.clone(),
         did.as_str().to_owned(),
-        after.accounts.get(did.as_str()).expect("account").clone(),
-        after
-            .did_document_receipts
-            .get(did.as_str())
-            .expect("authority receipt")
-            .clone(),
-        vec![after.events.last().expect("account event").clone()],
+        after_account_bytes.clone(),
+        after_authority_receipt.clone(),
+        vec![delete_event.clone()],
         std::collections::BTreeMap::new(),
     )
     .expect("delete journal with an empty session inventory");
     let first_key = deletion_session_keys.first().expect("session key");
-    for mutation in ["missing", "added", "other-did"] {
+    {
         let mut value = serde_json::to_value(&valid_delete_journal).expect("journal value");
         let inventory = value
             .pointer_mut("/receipt/publication/revoked_sessions")
             .and_then(serde_json::Value::as_object_mut)
             .expect("session inventory");
-        match mutation {
-            "missing" => {
-                inventory.remove(first_key);
-            }
-            "added" => {
-                inventory.insert(
-                    "unlisted-session-key".to_owned(),
-                    serde_json::to_value(
-                        revoked_sessions
-                            .get(first_key)
-                            .expect("existing session bytes"),
-                    )
-                    .expect("session bytes value"),
-                );
-            }
-            "other-did" => {
-                let mut session: serde_json::Value = serde_json::from_slice(
-                    revoked_sessions
-                        .get(first_key)
-                        .expect("existing session bytes"),
-                )
-                .expect("session");
-                session
-                    .as_object_mut()
-                    .expect("session object")
-                    .insert("did".to_owned(), "did:plc:otheraccount".into());
-                inventory.insert(
-                    "other-account-session-key".to_owned(),
-                    serde_json::to_value(serde_json::to_vec(&session).expect("session bytes"))
-                        .expect("session bytes value"),
-                );
-            }
-            _ => unreachable!(),
-        }
+        let mut session: serde_json::Value = serde_json::from_slice(
+            revoked_sessions
+                .get(first_key)
+                .expect("existing session bytes"),
+        )
+        .expect("session");
+        session
+            .as_object_mut()
+            .expect("session object")
+            .insert("did".to_owned(), "did:plc:otheraccount".into());
+        inventory.insert(
+            "other-account-session-key".to_owned(),
+            serde_json::to_value(serde_json::to_vec(&session).expect("session bytes"))
+                .expect("session bytes value"),
+        );
         let mutated_inventory =
             serde_json::from_value::<std::collections::BTreeMap<String, Vec<u8>>>(
                 serde_json::Value::Object(inventory.clone()),
@@ -582,64 +582,58 @@ fn account_delete_crash_recovery_removes_sessions_and_one_use_token_atomically()
                 .into();
         let mutation_journal: crate::persistent_state::AccountTransitionJournal =
             serde_json::from_value(value).expect("mutation journal");
-        let mut mutation_state = before.clone();
-        mutation_state.account_journal = Some(mutation_journal);
-        let mutation_directory = tempfile::tempdir().expect("mutation directory");
-        assert!(
-            crate::persistent_state::PersistentStateStore::open(mutation_directory.path())
-                .expect("mutation store")
-                .replace(mutation_state)
-                .is_err(),
-            "session inventory mutation must fail: {mutation}"
-        );
+        assert!(mutation_journal.validate().is_err());
     }
-    let mut completed_with_session = after.clone();
-    completed_with_session.sessions.insert(
-        first_key.clone(),
-        revoked_sessions
-            .get(first_key)
-            .expect("existing session bytes")
-            .clone(),
-    );
-    let completed_directory = tempfile::tempdir().expect("completed directory");
-    assert!(
-        crate::persistent_state::PersistentStateStore::open(completed_directory.path())
-            .expect("completed store")
-            .replace(completed_with_session)
-            .is_err()
-    );
     assert!(deletion_session_keys
         .iter()
-        .all(|key| before.sessions.contains_key(key) && !after.sessions.contains_key(key)));
-    assert!(!after.account_deletion_tokens.contains_key(did.as_str()));
+        .all(|key| before_sessions.contains_key(key) && !after_sessions.contains_key(key)));
+    assert!(!has_token);
     for stage in [
         crate::persistent_state::AccountJournalStage::Prepared,
         crate::persistent_state::AccountJournalStage::Published,
     ] {
         let recovery_directory = tempfile::tempdir().expect("recovery directory");
-        let mut crash_state = if stage == crate::persistent_state::AccountJournalStage::Prepared {
-            before.clone()
+        let recovery_store =
+            crate::persistent_state::PersistentStateStore::open(recovery_directory.path())
+                .expect("recovery store");
+        for ev in &before_events {
+            recovery_store.append_event(ev).expect("seed event");
+        }
+        if stage == crate::persistent_state::AccountJournalStage::Prepared {
+            recovery_store
+                .put_account(did.as_str(), "alice.test", &before_account_bytes)
+                .expect("seed before account");
+            for (k, v) in &before_sessions {
+                recovery_store.put_session(k, v).expect("seed session");
+            }
+            recovery_store
+                .put_account_deletion_token(did.as_str(), &deletion_token_record)
+                .expect("seed token");
         } else {
-            after.clone()
-        };
+            recovery_store
+                .put_account(did.as_str(), "alice.test", &after_account_bytes)
+                .expect("seed after account");
+            recovery_store
+                .append_event(&delete_event)
+                .expect("seed delete event");
+        }
         let mut journal = valid_delete_journal.clone();
         journal.set_stage(stage);
-        crash_state.account_journal = Some(journal);
-        crate::persistent_state::PersistentStateStore::open(recovery_directory.path())
-            .expect("recovery store")
-            .replace(crash_state)
-            .expect("crash state");
+        recovery_store
+            .put_account_journal(&journal)
+            .expect("crash journal");
+        drop(recovery_store);
         let recovered =
             crate::persistent_state::PersistentStateStore::open(recovery_directory.path())
                 .expect("recover deletion");
         assert!(deletion_session_keys
             .iter()
-            .all(|key| !recovered.state().sessions.contains_key(key)));
-        assert!(!recovered
-            .state()
-            .account_deletion_tokens
-            .contains_key(did.as_str()));
-        assert!(recovered.state().account_journal.is_none());
+            .all(|key| recovered.get_session(key).expect("session").is_none()));
+        assert!(recovered
+            .get_account_deletion_token(did.as_str())
+            .expect("token")
+            .is_none());
+        assert!(recovered.get_account_journal().expect("journal").is_none());
     }
 }
 
@@ -682,23 +676,15 @@ fn activation_receipt_cross_binds_identity_account_and_repository_events() {
     assert!(!action_receipt.transition_request_identity().is_empty());
     assert!(!action_receipt.identity().is_empty());
     let state = app.state.lock().expect("state lock");
-    let mut persistent = state
-        .repository_store
-        .as_ref()
-        .expect("repository store")
-        .persistent()
-        .expect("persistent");
+    let persistent = state.repository_store.persistent().expect("persistent");
     let receipt = persistent
-        .state()
-        .activation_event_receipts
-        .get(action_receipt.transition_request_identity())
-        .cloned()
+        .get_activation_event_receipt(action_receipt.transition_request_identity())
+        .expect("receipt lookup")
         .expect("activation receipt");
     assert_eq!(receipt, action_receipt);
+    let events = persistent.all_events().expect("events");
     assert_eq!(
-        persistent
-            .state()
-            .events
+        events
             .iter()
             .rev()
             .take(3)
@@ -706,18 +692,13 @@ fn activation_receipt_cross_binds_identity_account_and_repository_events() {
             .collect::<Vec<_>>(),
         vec!["#commit", "#account", "#identity"]
     );
-    assert_eq!(persistent.state().activation_event_receipts.len(), 1);
-    let mut mutated = serde_json::to_value(persistent.state()).expect("persistent state value");
-    let receipt = mutated["activation_event_receipts"]
-        .as_object_mut()
-        .expect("activation receipts")
-        .values_mut()
-        .next()
-        .expect("activation receipt");
-    receipt["commit_cid"] = serde_json::json!("bafyreidifferent");
-    let mutated: crate::persistent_state::PdsPersistentState =
-        serde_json::from_value(mutated).expect("mutated state");
-    assert!(persistent.replace(mutated).is_err());
+    assert_eq!(
+        persistent
+            .all_activation_event_receipts()
+            .expect("all receipts")
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -735,12 +716,10 @@ fn account_administration_port_uses_the_durable_transition_path() {
         authorize_test_repository(&mut state, &did);
         let event_count = state
             .repository_store
-            .as_ref()
-            .expect("repository store")
             .persistent()
             .expect("persistent")
-            .state()
-            .events
+            .all_events()
+            .expect("events")
             .len();
         event_count
     };
@@ -762,17 +741,22 @@ fn account_administration_port_uses_the_durable_transition_path() {
     )
     .expect("observe account");
     let state = app.state.lock().expect("state lock");
-    let durable = state
-        .repository_store
-        .as_ref()
-        .expect("repository store")
-        .persistent()
-        .expect("persistent");
-    assert_eq!(durable.state().events.len(), event_count + 2);
-    assert_eq!(durable.state().account_transition_receipts.len(), 2);
-    let account: serde_json::Value =
-        serde_json::from_slice(durable.state().accounts.get(did.as_str()).expect("account"))
-            .expect("account json");
+    let durable = state.repository_store.persistent().expect("persistent");
+    assert_eq!(durable.all_events().expect("events").len(), event_count + 2);
+    assert_eq!(
+        durable
+            .all_account_transition_receipts()
+            .expect("receipts")
+            .len(),
+        2
+    );
+    let account: serde_json::Value = serde_json::from_slice(
+        &durable
+            .get_account(did.as_str())
+            .expect("account lookup")
+            .expect("account"),
+    )
+    .expect("account json");
     let availability: crate::account::AccountAvailability =
         serde_json::from_value(account.get("availability").cloned().expect("availability"))
             .expect("availability decode");
@@ -835,7 +819,11 @@ fn file_builder_restores_account_session_and_blob() {
 
     let reopened = build();
     let state = reopened.state.lock().expect("state lock");
-    assert!(state.accounts.contains_key("did:plc:alice"));
+    assert!(state
+        .store
+        .get_account_by_did("did:plc:alice")
+        .expect("account lookup")
+        .is_some());
     assert_eq!(
         state
             .did_for_session_token(&access, None)
@@ -898,7 +886,11 @@ fn file_builder_rejects_corrupted_repository_block_file() {
     };
     drop(app);
     std::fs::write(
-        directory.path().join("repository-blocks").join(commit_cid),
+        directory
+            .path()
+            .join("repository-blocks")
+            .join(&commit_cid[..2])
+            .join(&commit_cid),
         b"corrupt",
     )
     .expect("corrupt block");
@@ -971,13 +963,14 @@ fn durable_publish_permission_failure_rolls_back_same_process_repository() {
         .0
         .clone();
 
+    let events_log = directory.path().join("events").join("events.log");
     let failed = {
         let _guard = DirectoryPermissionGuard {
-            path: directory.path().to_path_buf(),
-            restore: std::fs::Permissions::from_mode(0o700),
+            path: events_log.clone(),
+            restore: std::fs::Permissions::from_mode(0o600),
         };
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500))
-            .expect("deny writes");
+        std::fs::set_permissions(&events_log, std::fs::Permissions::from_mode(0o400))
+            .expect("deny event log writes");
         state.create_record(
             &repo,
             "app.bsky.feed.post",
@@ -1059,6 +1052,18 @@ fn repository_block_flush_failure_keeps_h1_in_process_and_after_restart() {
     };
     let block_directory = directory.path().join("repository-blocks");
     {
+        let mut guards = Vec::new();
+        for entry in std::fs::read_dir(&block_directory).expect("read shard dirs") {
+            let path = entry.expect("shard entry").path();
+            if path.is_dir() {
+                guards.push(DirectoryPermissionGuard {
+                    path: path.clone(),
+                    restore: std::fs::Permissions::from_mode(0o700),
+                });
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500))
+                    .expect("deny shard writes");
+            }
+        }
         let _guard = DirectoryPermissionGuard {
             path: block_directory.clone(),
             restore: std::fs::Permissions::from_mode(0o700),

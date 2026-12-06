@@ -1,10 +1,13 @@
+import gleam/list
 import gleam/option.{None, Some}
 import lib
 import neco_atproto/car.{type CarLimits, CarBlock, CarEnvelope, CarLimits}
 import neco_atproto/drisl.{Context, DagCbor, DataFloat, DataInt, DataMap, DataText, DecodeFailure}
+import neco_atproto/lexicon
 import neco_atproto/stream.{ErrorMessage, Ignored, Message, RawStreamFrame, Structural}
 import necoherence/exact_json as json
 import necoherence/semantic_generation_values as values
+import necoherence/semantic_types as types
 
 fn limits() -> CarLimits { CarLimits(1024, 10, 1024) }
 fn cid() -> BitArray { <<1, 85, 0, 1, 65>> }
@@ -107,7 +110,12 @@ pub fn frame_preserves_payload_and_decodes_known_variant_test() {
   let payload = <<162, 97, "x":utf8, 1, 100, "name":utf8, 104, "NewValue":utf8>>
   let assert Ok(raw) = lib.decode_frame(frame(payload))
   let assert True = raw.payload == payload
-  let assert Ok(Message("#info", json.JsonValueObj([#("x", json.JsonValueNum(1)), #("name", json.JsonValueStr("NewValue"))]))) = lib.decode_message(RawStreamFrame(1, Some("#info"), raw.payload))
+  let assert Ok(Message("#info", typed, None)) = lib.decode_message(RawStreamFrame(1, Some("#info"), raw.payload))
+  let assert lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchemaComAtprotoSyncSubscribeReposInfo(info) =
+    lexicon.value_comatprotosyncsubscribereposdefsmainmessageschema(typed)
+  let info_payload = lexicon.preserved_product_value(info)
+  let assert types.Present("NewValue") = info_payload.name
+  let assert Ok(json.JsonValueNum(1)) = list.key_find(info_payload.extras, "x")
 }
 
 pub fn frame_header_fields_take_precedence_over_payload_syntax_test() {
@@ -140,10 +148,23 @@ pub fn error_frames_decode_optional_message_and_reject_wrong_field_types_test() 
 }
 
 pub fn normalization_preserves_bytes_links_and_json_shape_test() {
+  let assert Ok(context) = lib.initialize_context()
   let blessed = <<1, 85, 18, 32, 0:size(256)>>
-  let assert Ok(Message("#info", value)) = lib.decode_message(RawStreamFrame(1, Some("#info"), <<163, 97, "b":utf8, 67, 255, 0, 128, 97, "l":utf8, 216, 42, 88, 37, 0, blessed:bits, 100, "name":utf8, 104, "NewValue":utf8>>))
-  let assert json.JsonValueObj([#("b", json.JsonValueObj([#("$bytes", json.JsonValueStr("/wCA"))])), #("l", json.JsonValueObj([#("$link", json.JsonValueStr(link))])), #("name", json.JsonValueStr("NewValue"))]) = value
+  let assert Ok(message) = lib.decode_message_with_context(context, RawStreamFrame(1, Some("#info"), <<164, 97, "b":utf8, 66, 255, 0, 97, "l":utf8, 216, 42, 88, 37, 0, blessed:bits, 99, "max":utf8, 27, 127, 255, 255, 255, 255, 255, 255, 255, 100, "name":utf8, 104, "NewValue":utf8>>))
+  let assert Message("#info", _, None) = message
+  let assert Ok(normalized) = lib.normalize_message(context, message)
+  let assert json.JsonValueObj(envelope) = normalized
+  let assert Ok(json.JsonValueObj(fields)) = list.key_find(envelope, "value")
+  let assert Ok(json.JsonValueObj([#("$bytes", json.JsonValueStr("/wA"))])) = list.key_find(fields, "b")
+  let assert Ok(json.JsonValueObj([#("$link", json.JsonValueStr(link))])) = list.key_find(fields, "l")
+  let assert Ok(json.JsonValueNum(9223372036854775807)) = list.key_find(fields, "max")
+  let assert Ok(json.JsonValueStr("NewValue")) = list.key_find(fields, "name")
+  let assert Error(Nil) = list.key_find(fields, "$type")
   let assert True = link == "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let assert Ok(min_message) = lib.decode_message_with_context(context, RawStreamFrame(1, Some("#info"), <<162, 99, "min":utf8, 59, 127, 255, 255, 255, 255, 255, 255, 255, 100, "name":utf8, 104, "NewValue":utf8>>))
+  let assert Ok(min_normalized) = lib.normalize_message(context, min_message)
+  let assert Ok(min_json) = drisl.json_string(min_normalized)
+  let assert True = min_json == "{\"kind\":\"message\",\"variant\":\"#info\",\"value\":{\"min\":-9223372036854775808,\"name\":\"NewValue\"}}"
 }
 
 pub fn failure_values_retain_operation_and_source_evidence_test() {

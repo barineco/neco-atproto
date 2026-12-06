@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 
 from neco_atproto import AtprotoClient, ClientError, goals, wire
+import neco_atproto.client as client_module
 
 
 class _MockServer:
@@ -44,7 +46,10 @@ class _MockServer:
                             },
                         )
                 elif self.path.startswith("/xrpc/app.bsky.actor.getProfile?"):
-                    self._send(200, {"did": "did:plc:alice", "handle": "alice.test", "displayName": "Alice"})
+                    if "actor=invalid-profile.test" in self.path:
+                        self._send(200, {"handle": "alice.test"})
+                    else:
+                        self._send(200, {"did": "did:plc:alice", "handle": "alice.test", "displayName": "Alice"})
                 elif self.path.startswith("/xrpc/app.bsky.feed.getTimeline"):
                     self._send(200, {"feed": []})
                 elif self.path == "/xrpc/com.atproto.repo.createRecord":
@@ -122,16 +127,21 @@ def test_thin_client_login_helpers_call_recipe_and_errors_over_loopback_http() -
         assert "access-tok" not in repr(DirectAuth.bearer("access-tok"))
 
         profile = authed.get_profile("alice.test")
-        assert profile["displayName"] == "Alice"
+        assert profile.did == "did:plc:alice"
+        assert profile.handle == "alice.test"
+        assert profile.displayName == "Alice"
 
         timeline = authed.get_timeline(limit=10)
-        assert timeline == {"feed": []}
+        assert timeline.feed == []
 
         post = authed.create_post("Hello AT Protocol!", created_at="2026-12-04T00:00:00Z")
-        assert post["uri"] == "at://did:plc:alice/app.bsky.feed.post/3k2post"
+        assert post.uri == "at://did:plc:alice/app.bsky.feed.post/3k2post"
+        assert post.cid == "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
         thread = authed.get_post_thread("at://did:plc:alice/app.bsky.feed.post/3k2post", depth=3)
-        assert thread["thread"]["notFound"] is True
+        assert thread.thread.branch == "app.bsky.feed.defs#notFoundPost"
+        assert thread.thread.value.notFound is True
+        assert thread.thread.value.uri == "at://did:plc:alice/app.bsky.feed.post/3k2post"
 
         resolved = client.call("com.atproto.identity.resolveHandle", params={"handle": "alice.test"})
         assert resolved == {"did": "did:plc:alice"}
@@ -157,5 +167,30 @@ def test_thin_client_login_helpers_call_recipe_and_errors_over_loopback_http() -
         assert "Hello AT Protocol!" in server.observed[3]["body"]
         assert server.observed[6]["authorization"] is None
         assert server.observed[7]["authorization"] == "Bearer access-tok"
+
+        with pytest.raises(ClientError) as invalid_shape:
+            authed.get_profile("invalid-profile.test")
+        assert invalid_shape.value.kind == "response_shape"
     finally:
         server.close()
+
+
+def test_typed_client_return_annotations_and_lexicon_pyi_symbols() -> None:
+    for method in (
+        AtprotoClient.get_profile,
+        AtprotoClient.get_timeline,
+        AtprotoClient.create_post,
+        AtprotoClient.get_post_thread,
+    ):
+        hints = get_type_hints(method)
+        assert "return" in hints
+
+    pyi_path = Path(client_module.__file__).with_name("lexicon.pyi")
+    pyi_text = pyi_path.read_text(encoding="utf-8")
+    for symbol in (
+        "T_app_bsky_actor_getProfile__defs_main_output_schema_eb8a4709049a",
+        "T_app_bsky_feed_getTimeline__defs_main_output_schema_734d4d16fb90",
+        "T_com_atproto_repo_createRecord__defs_main_output_schema_04278fc5fe00",
+        "T_app_bsky_feed_getPostThread__defs_main_output_schema_44b6e84470e9",
+    ):
+        assert symbol in pyi_text

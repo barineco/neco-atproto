@@ -351,16 +351,11 @@ struct DurableState {
 }
 
 fn read_durable_state(directory: &Path) -> DurableState {
-    let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(directory.join("pds-state.json")).expect("state"))
-            .expect("state JSON");
-    let last_cursor = state["events"]
-        .as_array()
-        .expect("events")
-        .iter()
-        .filter_map(|event| event["cursor"]["sequence"].as_u64())
-        .max()
-        .expect("at least one durable event");
+    use neco_atproto_pds::storage_ports::EventLogStore;
+    let log = neco_atproto_pds::event_log::FileEventLogStore::open(directory.join("events"))
+        .expect("event log");
+    let last_cursor = log.last_seq().expect("last seq");
+    assert!(last_cursor > 0, "at least one durable event");
     DurableState { last_cursor }
 }
 

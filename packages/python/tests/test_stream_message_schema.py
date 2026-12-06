@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from typing import get_type_hints
 
 import pytest
 
@@ -96,10 +97,17 @@ def test_selected_message_definition_restores_typed_fields_and_preserves_model(v
     if variant in ("#commit", "#sync"):
         assert value.blocks == payload["blocks"]
     if variant == "#commit":
+        assert value.repo == payload["repo"]
         assert value.commit == normalize_drisl(_CID)["$link"]
         assert value.since is None
         assert value.ops[0].cid is None
     assert normalize_message(decoded) == {"kind": "message", "variant": variant, "value": normalize_drisl(payload)}
+
+
+def test_decode_message_return_annotation_is_parameterized_and_resolvable() -> None:
+    assert "SubscribeReposMessage[SubscribeReposPayload]" in decode_message.__annotations__["return"]
+    hints = get_type_hints(decode_message)
+    assert "return" in hints
 
 
 @pytest.mark.parametrize("variant,field,replacement,path", [

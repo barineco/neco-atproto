@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-neco-atproto-datum = "0.2"
+neco-atproto-datum = "0.3"
 ```
 
 ## 使用例

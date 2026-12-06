@@ -93,7 +93,7 @@ fn json_preservation_union_unknown_absence_null_and_exact_integer() {
         serde_json::from_str::<serde_json::Value>(text).unwrap()
     );
     let typed = neco_atproto::lexicon::app_bsky_actor_getProfile__defs_main_parameters {
-        actor: Some(JsonValue::Str("alice.test".into())),
+        actor: "alice.test".into(),
         extras: vec![("future".into(), JsonValue::Null)],
     };
     let value = Client::new()

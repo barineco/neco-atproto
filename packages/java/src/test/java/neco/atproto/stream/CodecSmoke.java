@@ -10,6 +10,7 @@ import java.util.Objects;
 import java.util.HashSet;
 import java.util.Set;
 import neco.atproto.adapter.Adapter;
+import neco.atproto.lexicon.Lexicon;
 import neco.atproto.wire.Json;
 import neco.atproto.wire.Wire;
 import necoherence.semantic.SemanticValues;
@@ -72,8 +73,19 @@ public final class CodecSmoke {
         equal(Normalized.toJson(new DecodeResult.Success<>(frame)),
                 "{\"kind\":\"frame\",\"op\":1,\"t\":\"#commit\",\"payload\":\"a16373657101\"}");
         equal(Stream.decodeMessage(frame) instanceof Stream.SchemaViolation, true);
-        equal(Normalized.toJson(Stream.decodeMessage(new RawStreamFrame(1, "#info", hex("a1646e616d656454657374")))),
+        Stream.MessageResult infoResult = Stream.decodeMessage(new RawStreamFrame(1, "#info", hex("a1646e616d656454657374")));
+        equal(Normalized.toJson(infoResult),
                 "{\"kind\":\"message\",\"variant\":\"#info\",\"value\":{\"name\":\"Test\"}}");
+        Stream.Event infoEvent = (Stream.Event) success(infoResult);
+        String infoName = switch (infoEvent.typedValue()) {
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch3 info -> info.value().name();
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch0 account -> throw new AssertionError(account);
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch1 commit -> throw new AssertionError(commit);
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch2 identity -> throw new AssertionError(identity);
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch4 sync -> throw new AssertionError(sync);
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch5 other -> throw new AssertionError(other);
+        };
+        equal(infoName, "Test");
         Stream.SchemaViolation missingName = (Stream.SchemaViolation) Stream.decodeMessage(new RawStreamFrame(1, "#info", hex("a0")));
         equal(missingName.pointer(), "/name");
         equal(missingName.condition(), "MissingRequired");

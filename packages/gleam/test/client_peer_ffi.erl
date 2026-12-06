@@ -114,7 +114,12 @@ route(Path, _Body) ->
           binary:match(Path, <<"/xrpc/app.bsky.feed.getPostThread?">>),
           binary:match(Path, <<"/xrpc/com.atproto.identity.resolveHandle?">>)} of
         {{0, _}, _, _, _} ->
-            {<<"200 OK">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}">>};
+            case binary:match(Path, <<"actor=invalid-profile.test">>) of
+                nomatch ->
+                    {<<"200 OK">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}">>};
+                _ ->
+                    {<<"200 OK">>, <<"{\"handle\":\"alice.test\"}">>}
+            end;
         {_, {0, _}, _, _} ->
             {<<"200 OK">>, <<"{\"feed\":[]}">>};
         {_, _, {0, _}, _} ->

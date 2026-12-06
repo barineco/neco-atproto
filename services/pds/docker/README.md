@@ -13,9 +13,10 @@ cd services/pds/docker
 docker compose up -d
 ```
 
-Verify readiness with `describeServer`:
+Verify readiness with `_health` or `describeServer`:
 
 ```sh
+curl http://localhost:2583/xrpc/_health
 curl http://localhost:2583/xrpc/com.atproto.server.describeServer
 ```
 
@@ -41,13 +42,17 @@ curl http://localhost:2583/xrpc/com.atproto.server.describeServer
 | `PDS_DID_PLC_URL` | `https://plc.directory` | PLC directory URL used to resolve DID documents |
 | `PDS_AVAILABLE_USER_DOMAINS` | *(empty)* | Comma-separated domain suffixes allowed for handles |
 | `PDS_CONTACT_EMAIL` | *(unset)* | Contact email exposed in server description responses |
+| `PDS_ADMIN_PASSWORD` | *(unset)* | Password for Admin Basic auth (`admin:<password>`); when unset, all admin endpoints fail closed with 401 |
+| `PDS_INVITE_CODE_REQUIRED` | `false` | Require valid invite codes for account creation when set to true or 1 |
 
 ## Persistence
 
 The server stores the following under `PDS_DATA_DIR`. The bundled Compose file mounts the named volume at `/data/pds` so data persists across container restarts:
 
-- Durable state: `pds-state.json`
-- Blockstore: `repository-blocks/`
+- Metadata database (`redb`, schema v7): `pds-meta.redb`
+- Blockstore (sharded): `repository-blocks/`
+- Blob store (sharded): `blobs/`
+- Event log: `events/`
 - Repository keys: `repository-keys/`
 
 ## License

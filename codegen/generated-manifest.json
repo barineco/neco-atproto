@@ -7596,35 +7596,35 @@
       "kind": "lexicon",
       "language": "python",
       "path": "packages/python/src/neco_atproto/lexicon.py",
-      "sha256": "2714d306901aeef3eab7ab40eae4528262e7a86bab47821020775d51b73b02c4"
+      "sha256": "714089681e1d73aed0240dbb8856905f3b01cceb18f7c47a0297e3e922891a49"
     },
     {
-      "bytes": 692525,
+      "bytes": 1087735,
       "kind": "lexicon",
       "language": "rust",
       "path": "packages/rust/src/lexicon.rs",
-      "sha256": "55c87c0098a0da599a0d732896aeada5c500c25c898ba70cbdc0d99d07859e64"
+      "sha256": "967f5411aab0224fb262c8ce33a798a5ef670bfc418ea862da4d3fbb64182941"
     },
     {
       "bytes": 221516,
       "kind": "lexicon",
       "language": "typescript",
       "path": "packages/typescript/src/lexicon.js",
-      "sha256": "91af0da0aed148840bf364c4a47a473f8174e0845919f01d11303b5688cd449e"
+      "sha256": "dba12dc6d9d20ec3163c8092195d3cd56142c56a26802cb98b88746f7596968f"
     },
     {
       "bytes": 5176001,
       "kind": "lexicon",
       "language": "java",
       "path": "packages/java/src/main/java/neco/atproto/lexicon/Lexicon.java",
-      "sha256": "e4c46f29a8b097fc9cda953a1ba780961716e54dd70b109fd59a6602030c0659"
+      "sha256": "00dbf536d5be1732640d3889bcdc6e5a146bde8b939dd4453cd275bdfae2024a"
     },
     {
       "bytes": 2908334,
       "kind": "lexicon",
       "language": "gleam",
       "path": "packages/gleam/src/neco_atproto/lexicon.gleam",
-      "sha256": "e342dffef357a79c229cf5bd68f7d85921bf110e7086506edc9431a3c4bd613b"
+      "sha256": "a1adf89b9856f9b8ab8dc8073e513201ad70b51f50bb7f3323d303e567f47403"
     },
     {
       "bytes": 11690,
@@ -7666,14 +7666,14 @@
       "kind": "lexicon_stub",
       "language": "python",
       "path": "packages/python/src/neco_atproto/lexicon.pyi",
-      "sha256": "42ecbc6a18b8e4e3f674e8e75756e2f166d58c16253dcbbff665deeae67b630b"
+      "sha256": "dd8d89cbb545cb9948438ec244b8295f8ef6dc5c4ec82ffa1018eb440d113422"
     },
     {
       "bytes": 214033,
       "kind": "lexicon_stub",
       "language": "typescript",
       "path": "packages/typescript/src/lexicon.d.ts",
-      "sha256": "859ce778ebf787a8167b5b054ec550e5dae06cc29dd6b175e4ac3b82ae0a73fb"
+      "sha256": "6d279e433827cd07d5d0da0f2ef180a1aa30700068e3fe15ebdeea821b4164c4"
     },
     {
       "bytes": 150777,
@@ -7760,11 +7760,11 @@
       "sha256": "3237a5422458090555a0f9433ec77f06dadb3bb86887846d9abca3082dff706d"
     },
     {
-      "bytes": 196907,
+      "bytes": 196771,
       "kind": "goals",
       "language": "rust",
       "path": "packages/rust/src/goals_generated.rs",
-      "sha256": "fc82281a9c4765522b907058e21f380f60fbf86589772e4a86e3605fa3837e4e"
+      "sha256": "6afec8faa8da038e6cac1f086d71a798173b563ca9f7b9d9b388ebeccf91d835"
     },
     {
       "bytes": 119323,

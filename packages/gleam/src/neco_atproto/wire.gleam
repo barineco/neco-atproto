@@ -104,6 +104,10 @@ pub fn initialize() -> Result(Context, InitializationFailure) {
   Ok(Context(codec_context, library))
 }
 
+pub fn codec_context(context: Context) -> lexicon.Context {
+  context.codec_context
+}
+
 pub fn adapter_library(context: Context) -> adapter.Library {
   context.library
 }

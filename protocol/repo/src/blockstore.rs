@@ -171,16 +171,20 @@ impl FileBlockStore {
         Ok(Self { dir })
     }
 
-    fn block_path(&self, cid: &Cid) -> PathBuf {
-        self.dir.join(cid.as_str())
+    pub fn block_path(&self, cid: &Cid) -> PathBuf {
+        let key = cid.as_str();
+        let prefix = &key[..key.len().min(2)];
+        self.dir.join(prefix).join(key)
     }
 
     fn temp_path(&self, cid: &Cid) -> PathBuf {
         static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-        self.dir.join(format!(
+        let key = cid.as_str();
+        let prefix = &key[..key.len().min(2)];
+        self.dir.join(prefix).join(format!(
             ".{}.tmp.{}.{}",
-            cid.as_str(),
+            key,
             process::id(),
             NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ))
@@ -211,9 +215,21 @@ impl BlockStore for FileBlockStore {
             Err(cause) => return Err(cause),
         }
 
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|cause| io_error("create block shard directory", parent, cause))?;
+        }
         let temp_path = self.temp_path(&cid);
-        fs::write(&temp_path, data)
-            .map_err(|cause| io_error("write staged block file", &temp_path, cause))?;
+        let write_result = (|| -> Result<(), std::io::Error> {
+            use std::io::Write;
+            let mut file = fs::File::create(&temp_path)?;
+            file.write_all(&data)?;
+            file.sync_all()
+        })();
+        if let Err(cause) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(io_error("write staged block file", &temp_path, cause));
+        }
 
         match fs::rename(&temp_path, &path) {
             Ok(()) => Ok(()),

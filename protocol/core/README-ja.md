@@ -8,7 +8,7 @@ AT Protocol の基本識別子とプリミティブ値 ( DID・ハンドル・NS
 
 ```toml
 [dependencies]
-neco-atproto-core = "0.2"
+neco-atproto-core = "0.3"
 ```
 
 ## 使用例

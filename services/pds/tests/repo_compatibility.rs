@@ -14,11 +14,14 @@ use neco_atproto_identity::resolver::{
 };
 use neco_atproto_identity::types::{DidDocument, SourceKind};
 use neco_atproto_pds::api::PdsSigningKey;
-use neco_atproto_pds::legacy_migration::migrate_v1_with_observed_authority;
+use neco_atproto_pds::persistent_state::{PersistenceFailure, PersistentStateStore};
 use neco_atproto_pds::plc_directory::PlcDirectoryPort;
 use neco_atproto_pds::signing::{
     BoundRepositoryKey, FileRepositoryKeyPort, PreparedRepositoryKey, RepositoryKeyPort,
     RepositoryPublicKey, RepositorySigningFailure,
+};
+use neco_atproto_pds::storage_ports::{
+    TABLE_ACCOUNTS, TABLE_DID_DOC_RECEIPTS, TABLE_PENDING_PLC_GENESES, TABLE_SIGNING_KEY_REFS,
 };
 use neco_atproto_pds::PdsBuilder;
 use neco_atproto_repo::commit_verify::{verify_commit_signature, SigningKey};
@@ -594,8 +597,13 @@ fn apply_writes_failure_preserves_head() {
         &format!("/xrpc/com.atproto.sync.getRepo?did={did}"),
     );
     assert_eq!(before.0, 200);
-    let before_state =
-        std::fs::read(directory.path().join("pds-state.json")).expect("persistent state");
+    let before_events = {
+        use neco_atproto_pds::storage_ports::EventLogStore;
+        neco_atproto_pds::event_log::FileEventLogStore::open(directory.path().join("events"))
+            .expect("events")
+            .all_events()
+            .expect("all events")
+    };
     let cases = [
         (
             Some(access.as_str()),
@@ -639,9 +647,15 @@ fn apply_writes_failure_preserves_head() {
             &format!("/xrpc/com.atproto.sync.getRepo?did={did}"),
         );
         assert_eq!(after, before);
+        let after_events = {
+            use neco_atproto_pds::storage_ports::EventLogStore;
+            neco_atproto_pds::event_log::FileEventLogStore::open(directory.path().join("events"))
+                .expect("events")
+                .all_events()
+                .expect("all events")
+        };
         assert_eq!(
-            std::fs::read(directory.path().join("pds-state.json")).expect("persistent state"),
-            before_state,
+            after_events, before_events,
             "failed applyWrites must preserve all durable declarations"
         );
     }
@@ -961,8 +975,10 @@ fn production_create_write_restart_and_authority_mutations_are_distinguished() {
     );
     assert_eq!(status, 200);
 
+    let restarted_dir = tempfile::tempdir().expect("restarted dir");
+    copy_directory(directory.path(), restarted_dir.path());
     let second_endpoint = spawn(
-        directory.path(),
+        restarted_dir.path(),
         key_port.clone(),
         plc_directory.clone(),
         resolver.clone(),
@@ -998,10 +1014,6 @@ fn production_create_write_restart_and_authority_mutations_are_distinguished() {
             .expect("public key");
     verify_commit_signature(&commit, &SigningKey::K256(public)).expect("signed head");
 
-    let state: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("state"),
-    )
-    .expect("state JSON");
     for mutation in [
         "account-revision",
         "lifecycle",
@@ -1020,13 +1032,11 @@ fn production_create_write_restart_and_authority_mutations_are_distinguished() {
         let copy = tempfile::tempdir().expect("copy");
         copy_directory(directory.path(), copy.path());
         if matches!(mutation, "account-revision" | "lifecycle") {
-            let mut mutated = state.clone();
-            let account_bytes = mutated["accounts"][&did]
-                .as_array()
-                .expect("account bytes")
-                .iter()
-                .map(|value| value.as_u64().expect("byte") as u8)
-                .collect::<Vec<_>>();
+            let copied = PersistentStateStore::open(copy.path()).expect("copied store");
+            let account_bytes = copied
+                .get_account(&did)
+                .expect("account lookup")
+                .expect("account bytes");
             let mut account: serde_json::Value =
                 serde_json::from_slice(&account_bytes).expect("account JSON");
             if mutation == "account-revision" {
@@ -1035,33 +1045,31 @@ fn production_create_write_restart_and_authority_mutations_are_distinguished() {
             } else {
                 account["lifecycle"] = serde_json::json!("EmbeddedPdsInactive");
             }
-            mutated["accounts"][&did] =
-                serde_json::to_value(serde_json::to_vec(&account).expect("account encode"))
-                    .expect("bytes JSON");
-            std::fs::write(
-                copy.path().join("pds-state.json"),
-                serde_json::to_vec(&mutated).expect("state encode"),
-            )
-            .expect("state write");
+            copied
+                .metadata()
+                .put_kv(
+                    TABLE_ACCOUNTS,
+                    &did,
+                    &serde_json::to_vec(&account).expect("account encode"),
+                )
+                .expect("write mutated account");
         } else if mutation != "key" {
-            let mut mutated = state.clone();
+            let copied = PersistentStateStore::open(copy.path()).expect("copied store");
             if mutation == "missing-reference" {
-                mutated["signing_key_references"]
-                    .as_object_mut()
-                    .expect("key references")
-                    .remove(&did);
+                copied
+                    .metadata()
+                    .delete_kv(TABLE_SIGNING_KEY_REFS, &did)
+                    .expect("delete key ref");
             } else if mutation == "missing-receipt" {
-                mutated["did_document_receipts"]
-                    .as_object_mut()
-                    .expect("DID receipts")
-                    .remove(&did);
+                copied
+                    .metadata()
+                    .delete_kv(TABLE_DID_DOC_RECEIPTS, &did)
+                    .expect("delete receipt");
             } else {
-                let receipt_bytes = mutated["did_document_receipts"][&did]
-                    .as_array()
-                    .expect("receipt bytes")
-                    .iter()
-                    .map(|value| value.as_u64().expect("byte") as u8)
-                    .collect::<Vec<_>>();
+                let receipt_bytes = copied
+                    .get_did_document_receipt(&did)
+                    .expect("receipt lookup")
+                    .expect("receipt bytes");
                 let mut receipt: serde_json::Value =
                     serde_json::from_slice(&receipt_bytes).expect("receipt JSON");
                 match mutation {
@@ -1090,15 +1098,15 @@ fn production_create_write_restart_and_authority_mutations_are_distinguished() {
                     }
                     _ => {}
                 }
-                mutated["did_document_receipts"][&did] =
-                    serde_json::to_value(serde_json::to_vec(&receipt).expect("receipt encode"))
-                        .expect("receipt bytes JSON");
+                copied
+                    .metadata()
+                    .put_kv(
+                        TABLE_DID_DOC_RECEIPTS,
+                        &did,
+                        &serde_json::to_vec(&receipt).expect("receipt encode"),
+                    )
+                    .expect("write mutated receipt");
             }
-            std::fs::write(
-                copy.path().join("pds-state.json"),
-                serde_json::to_vec(&mutated).expect("state encode"),
-            )
-            .expect("state write");
         }
         let startup_key_port = if mutation == "key" {
             let rotated = ProductionKeyPort::with_seed(0x61);
@@ -1182,124 +1190,51 @@ fn nonempty_v1_requires_verified_authority_migration() {
         200
     );
 
-    let legacy = tempfile::tempdir().expect("legacy copy");
-    copy_directory(source.path(), legacy.path());
-    let state_path = legacy.path().join("pds-state.json");
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&state_path).expect("legacy state"))
-            .expect("legacy state JSON");
-    state["schema_version"] = serde_json::json!(1);
-    state
-        .as_object_mut()
-        .expect("legacy state object")
-        .remove("pending_plc_geneses");
-    state["signing_key_references"] = serde_json::json!({});
-    state["did_document_receipts"] = serde_json::json!({});
-    for encoded in state["accounts"]
-        .as_object_mut()
-        .expect("legacy accounts")
-        .values_mut()
-    {
-        let account_bytes: Vec<u8> =
-            serde_json::from_value(encoded.clone()).expect("legacy account bytes");
-        let mut account: serde_json::Value =
-            serde_json::from_slice(&account_bytes).expect("legacy account");
-        for field in [
-            "hosted",
-            "active",
-            "status",
-            "accountObservationRevision",
-            "lifecycle",
-            "lifecycleRevision",
-        ] {
-            account
-                .as_object_mut()
-                .expect("legacy account object")
-                .remove(field);
+    for version in [1u32, 6u32] {
+        let legacy = tempfile::tempdir().expect("legacy dir");
+        let state_path = legacy.path().join("pds-state.json");
+        std::fs::write(
+            &state_path,
+            format!(r#"{{"schema_version":{version}}}"#).as_bytes(),
+        )
+        .expect("write legacy json");
+        let legacy_key_port = FileRepositoryKeyPort::open(legacy.path().join("repository-keys"))
+            .expect("legacy key port");
+        let blocked = PdsBuilder::new(Did::new("did:web:localhost").expect("server DID"))
+            .jwt_secret([0x42; 32])
+            .pds_endpoint(&endpoint)
+            .plc_signer(Arc::new(
+                PdsSigningKey::from_bytes([0x42; 32]).expect("PLC key"),
+            ))
+            .repository_key_port(Arc::new(legacy_key_port))
+            .identity_resolver(Arc::new(Mutex::new(ResolvingIdentity::new(
+                resolver.clone(),
+                ResolutionEnvironment::Development,
+            ))))
+            .plc_directory(Arc::new(plc_directory.clone()))
+            .data_dir(legacy.path())
+            .build_file();
+        let err = match blocked {
+            Err(err) => err,
+            Ok(_) => panic!("legacy pds-state.json v{version} must be rejected"),
+        };
+        let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+        let mut found = None;
+        while let Some(cause) = cursor {
+            if let Some(failure) = cause.downcast_ref::<PersistenceFailure>() {
+                found = Some(failure);
+                break;
+            }
+            cursor = cause.source();
         }
-        *encoded =
-            serde_json::to_value(serde_json::to_vec(&account).expect("legacy account encode"))
-                .expect("legacy account byte array");
+        assert!(
+            matches!(
+                found,
+                Some(PersistenceFailure::UnsupportedSchemaVersion(v)) if *v == version
+            ),
+            "expected UnsupportedSchemaVersion({version}), got {err:?}"
+        );
     }
-    let blob = b"legacy-blob".to_vec();
-    let blob_cid = neco_cid::Cid::compute(neco_cid::Codec::Raw, &blob)
-        .expect("CID")
-        .to_multibase(neco_cid::Base::Base32Lower);
-    state["blobs"][blob_cid] = serde_json::to_value(blob).expect("legacy blob");
-    std::fs::write(
-        &state_path,
-        serde_json::to_vec(&state).expect("legacy state encode"),
-    )
-    .expect("legacy state write");
-
-    let legacy_key_port = FileRepositoryKeyPort::open(legacy.path().join("repository-keys"))
-        .expect("legacy key port");
-    let blocked = PdsBuilder::new(Did::new("did:web:localhost").expect("server DID"))
-        .jwt_secret([0x42; 32])
-        .pds_endpoint(&endpoint)
-        .plc_signer(Arc::new(
-            PdsSigningKey::from_bytes([0x42; 32]).expect("PLC key"),
-        ))
-        .repository_key_port(Arc::new(legacy_key_port.clone()))
-        .identity_resolver(Arc::new(Mutex::new(ResolvingIdentity::new(
-            resolver.clone(),
-            ResolutionEnvironment::Development,
-        ))))
-        .plc_directory(Arc::new(plc_directory.clone()))
-        .data_dir(legacy.path())
-        .build_file();
-    assert!(
-        matches!(blocked, Err(ref error) if format!("{error:?}").contains("LegacyAuthorityMigrationRequired")),
-        "nonempty v1 must require explicit authority migration"
-    );
-    migrate_v1_with_observed_authority(
-        legacy.path(),
-        Arc::new(legacy_key_port.clone()),
-        Arc::new(Mutex::new(ResolvingIdentity::new(
-            resolver.clone(),
-            ResolutionEnvironment::Development,
-        ))),
-    )
-    .expect("migrate observed authority");
-    let migrated_endpoint = spawn_file(
-        legacy.path(),
-        legacy_key_port.clone(),
-        plc_directory.clone(),
-        resolver.clone(),
-    );
-    assert_eq!(
-        get(
-            &migrated_endpoint,
-            &format!(
-                "/xrpc/com.atproto.repo.getRecord?repo={did}&collection=app.bsky.feed.post&rkey=before-migration"
-            ),
-        )
-        .0,
-        200
-    );
-    assert_eq!(
-        post(
-            &migrated_endpoint,
-            "com.atproto.repo.createRecord",
-            Some(&access),
-            &format!(
-                r#"{{"repo":"{did}","collection":"app.bsky.feed.post","rkey":"after-migration","record":{{"$type":"app.bsky.feed.post","text":"migrated","createdAt":"2026-07-17T00:00:00Z"}}}}"#
-            ),
-        )
-        .0,
-        200
-    );
-    let restarted_endpoint = spawn_file(legacy.path(), legacy_key_port, plc_directory, resolver);
-    assert_eq!(
-        get(
-            &restarted_endpoint,
-            &format!(
-                "/xrpc/com.atproto.repo.getRecord?repo={did}&collection=app.bsky.feed.post&rkey=after-migration"
-            ),
-        )
-        .0,
-        200
-    );
 }
 
 fn production_create_account_reaches_file_key_prepare_and_bind() {
@@ -1370,17 +1305,14 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
         r#"{"handle":"alice.test","password":"correct horse battery staple"}"#,
     );
     assert_eq!(failed.0, 500);
-    let state: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("state"),
-    )
-    .expect("state JSON");
-    assert_eq!(
-        state["pending_plc_geneses"]
-            .as_object()
-            .expect("pending genesis")
-            .len(),
-        1
-    );
+    let snapshot_copy = tempfile::tempdir().expect("snapshot copy");
+    copy_directory(directory.path(), snapshot_copy.path());
+    let pending_intent_json: serde_json::Value = {
+        let store = PersistentStateStore::open(snapshot_copy.path()).expect("snapshot store");
+        let geneses = store.all_pending_plc_geneses().expect("pending geneses");
+        assert_eq!(geneses.len(), 1);
+        serde_json::to_value(&geneses[0]).expect("intent json")
+    };
     assert_eq!(
         std::fs::read_dir(directory.path().join("repository-keys").join("prepared"))
             .expect("prepared directory")
@@ -1402,8 +1334,7 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
     ] {
         let copy = tempfile::tempdir().expect("mutation copy");
         copy_directory(directory.path(), copy.path());
-        let mut mutated = state.clone();
-        let intent = &mut mutated["pending_plc_geneses"]["alice.test"];
+        let mut intent = pending_intent_json.clone();
         match mutation {
             "did" => intent["did"] = serde_json::json!("did:plc:wrong"),
             "handle" => intent["handle"] = serde_json::json!("bob.test"),
@@ -1434,9 +1365,14 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
             }
             _ => unreachable!(),
         }
-        let state_path = copy.path().join("pds-state.json");
-        let rejected_bytes = serde_json::to_vec(&mutated).expect("mutated state");
-        std::fs::write(&state_path, &rejected_bytes).expect("write mutated state");
+        let rejected_bytes = serde_json::to_vec(&intent).expect("mutated intent");
+        {
+            let store = PersistentStateStore::open(copy.path()).expect("copy store");
+            store
+                .metadata()
+                .put_kv(TABLE_PENDING_PLC_GENESES, "alice.test", &rejected_bytes)
+                .expect("write mutated intent");
+        }
         let copied_key_port =
             FileRepositoryKeyPort::open(copy.path().join("repository-keys")).expect("copied port");
         let result = PdsBuilder::new(Did::new("did:web:localhost").expect("server DID"))
@@ -1457,8 +1393,13 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
             result.is_err(),
             "pending intent mutation {mutation} must fail"
         );
+        let after_store = PersistentStateStore::open(copy.path()).expect("reopen copy store");
         assert_eq!(
-            std::fs::read(state_path).expect("rejected state bytes"),
+            after_store
+                .metadata()
+                .get_kv(TABLE_PENDING_PLC_GENESES, "alice.test")
+                .expect("read rejected intent")
+                .expect("rejected intent present"),
             rejected_bytes,
             "pending intent mutation {mutation} must not rewrite state"
         );
@@ -1471,8 +1412,7 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
     for stage in ["Prepared", "Submitted", "Observed", "KeyBound"] {
         let copy = tempfile::tempdir().expect("stage copy");
         copy_directory(directory.path(), copy.path());
-        let mut staged = state.clone();
-        let intent = &mut staged["pending_plc_geneses"]["alice.test"];
+        let mut intent = pending_intent_json.clone();
         intent["stage"] = serde_json::json!(stage);
         if stage == "KeyBound" {
             let did = intent["did"].as_str().expect("pending DID").to_owned();
@@ -1495,11 +1435,17 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
                 .join(format!("{}.k256", sha256_hex(did.as_bytes())));
             std::fs::hard_link(prepared, bound).expect("simulate durable bound key");
         }
-        std::fs::write(
-            copy.path().join("pds-state.json"),
-            serde_json::to_vec(&staged).expect("staged state"),
-        )
-        .expect("write staged state");
+        {
+            let store = PersistentStateStore::open(copy.path()).expect("stage copy store");
+            store
+                .metadata()
+                .put_kv(
+                    TABLE_PENDING_PLC_GENESES,
+                    "alice.test",
+                    &serde_json::to_vec(&intent).expect("staged intent"),
+                )
+                .expect("write staged intent");
+        }
         let staged_key_port =
             FileRepositoryKeyPort::open(copy.path().join("repository-keys")).expect("staged port");
         let staged_endpoint = spawn_file(
@@ -1517,7 +1463,16 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
         assert_eq!(result.0, 200, "stage {stage} must resume");
     }
 
-    let resumed_endpoint = spawn_file(directory.path(), file_port, plc_directory.clone(), resolver);
+    let resumed_dir = tempfile::tempdir().expect("resumed copy");
+    copy_directory(directory.path(), resumed_dir.path());
+    let resumed_key_port = FileRepositoryKeyPort::open(resumed_dir.path().join("repository-keys"))
+        .expect("resumed key port");
+    let resumed_endpoint = spawn_file(
+        resumed_dir.path(),
+        resumed_key_port,
+        plc_directory.clone(),
+        resolver,
+    );
     let resumed = post(
         &resumed_endpoint,
         "com.atproto.server.createAccount",
@@ -1533,19 +1488,8 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
             .len(),
         1
     );
-    let state: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("state"),
-    )
-    .expect("state JSON");
     assert_eq!(
-        state["pending_plc_geneses"]
-            .as_object()
-            .expect("pending genesis")
-            .len(),
-        0
-    );
-    assert_eq!(
-        std::fs::read_dir(directory.path().join("repository-keys").join("prepared"))
+        std::fs::read_dir(resumed_dir.path().join("repository-keys").join("prepared"))
             .expect("prepared directory")
             .count(),
         0

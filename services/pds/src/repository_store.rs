@@ -1,14 +1,19 @@
-//! Durable repository transaction publication.
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::persistent_state::{
+    extract_account_handle, validate_head_local, verify_durable_repository_event,
     AccountJournalStage, AccountTransitionJournal, DurableEvent, JournalStage, PersistenceFailure,
-    PersistentStateStore, RepoHead, RepoTransactionJournal, StoredBlock,
+    PersistentStateStore, RepoHead, RepoTransactionJournal, RetentionScope, StoredBlock,
+    StoredNotification, JOURNAL_KEY_ACCOUNT, JOURNAL_KEY_REPO,
 };
 use crate::retention::RetentionOwner;
+use crate::storage_ports::{
+    MetadataBatchOp, TABLE_ACCOUNTS, TABLE_ACCOUNT_DELETION_TOKENS,
+    TABLE_ACCOUNT_TRANSITION_RECEIPTS, TABLE_ACTIVATION_EVENT_RECEIPTS, TABLE_DID_DOC_RECEIPTS,
+    TABLE_JOURNALS, TABLE_NOTIFICATIONS, TABLE_REPO_HEADS, TABLE_REPO_RETENTION, TABLE_SESSIONS,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrashPoint {
@@ -17,7 +22,7 @@ pub enum CrashPoint {
     AfterEventAppended,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PublishFailure {
     Persistence(PersistenceFailure),
     CrashInjected(CrashPoint),
@@ -51,6 +56,12 @@ impl From<PersistenceFailure> for PublishFailure {
     }
 }
 
+impl From<crate::storage_ports::StorageError> for PublishFailure {
+    fn from(value: crate::storage_ports::StorageError) -> Self {
+        Self::Persistence(PersistenceFailure::from(value))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RepositoryStore {
     state: Arc<Mutex<PersistentStateStore>>,
@@ -73,7 +84,11 @@ impl RepositoryStore {
 
     pub fn persistent(&self) -> Result<MutexGuard<'_, PersistentStateStore>, PersistenceFailure> {
         self.state.lock().map_err(|_| {
-            PersistenceFailure::Io("repository persistent state mutex poisoned".to_owned())
+            PersistenceFailure::io(
+                "lock persistent state",
+                "repository_store",
+                "repository persistent state mutex poisoned",
+            )
         })
     }
 
@@ -86,71 +101,205 @@ impl RepositoryStore {
         new_head: RepoHead,
         blocks: BTreeMap<String, StoredBlock>,
         blobs: BTreeMap<String, Vec<u8>>,
-        notifications: BTreeMap<String, Vec<crate::persistent_state::StoredNotification>>,
+        notifications: BTreeMap<String, Vec<StoredNotification>>,
         event: DurableEvent,
         crash_point: Option<CrashPoint>,
     ) -> Result<(), PublishFailure> {
-        let mut state = self.persistent()?;
-        let old_head = state.state().repo_heads.get(&did).cloned();
+        self.publish_with_scope(
+            identity,
+            did,
+            expected_head,
+            new_head,
+            blocks,
+            blobs,
+            notifications,
+            event,
+            crash_point,
+            RetentionScope::FullClosure,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_delta(
+        &mut self,
+        identity: String,
+        did: String,
+        expected_head: Option<String>,
+        new_head: RepoHead,
+        blocks: BTreeMap<String, StoredBlock>,
+        blobs: BTreeMap<String, Vec<u8>>,
+        notifications: BTreeMap<String, Vec<StoredNotification>>,
+        event: DurableEvent,
+        crash_point: Option<CrashPoint>,
+    ) -> Result<(), PublishFailure> {
+        self.publish_with_scope(
+            identity,
+            did,
+            expected_head,
+            new_head,
+            blocks,
+            blobs,
+            notifications,
+            event,
+            crash_point,
+            RetentionScope::DeltaBlocks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_with_scope(
+        &mut self,
+        identity: String,
+        did: String,
+        expected_head: Option<String>,
+        new_head: RepoHead,
+        blocks: BTreeMap<String, StoredBlock>,
+        blobs: BTreeMap<String, Vec<u8>>,
+        notifications: BTreeMap<String, Vec<StoredNotification>>,
+        event: DurableEvent,
+        crash_point: Option<CrashPoint>,
+        retention_scope: RetentionScope,
+    ) -> Result<(), PublishFailure> {
+        let state = self.persistent()?;
+        let old_head = state.get_repo_head(&did)?;
         if old_head.as_ref().map(|head| &head.commit_cid) != expected_head.as_ref() {
             return Err(PublishFailure::StaleHead);
         }
-        let journal = RepoTransactionJournal {
+        let mut block_cids = BTreeSet::new();
+        for (cid, block) in &blocks {
+            state.write_block(cid, block)?;
+            block_cids.insert(cid.clone());
+        }
+        let mut blob_cids = BTreeSet::new();
+        for (cid, bytes) in &blobs {
+            state.put_blob(cid, bytes, None)?;
+            blob_cids.insert(cid.clone());
+        }
+        let mut journal = RepoTransactionJournal {
             identity,
             did: did.clone(),
-            old_head,
+            old_head: old_head.clone(),
             new_head: new_head.clone(),
-            blocks: blocks.clone(),
-            blobs: blobs.clone(),
+            block_cids: block_cids.clone(),
+            blob_cids: blob_cids.clone(),
+            retention_scope,
             notifications: notifications.clone(),
             event: event.clone(),
             stage: JournalStage::Prepared,
         };
-        journal.validate()?;
+        journal.validate_with_stores(state.blocks(), state.blobs().as_ref())?;
+        validate_head_local(&did, &new_head, state.blocks())?;
+        verify_durable_repository_event(&event, state.blocks())?;
+
+        let previous_retention = state.get_repository_retention(&did)?;
         let owner = RetentionOwner::PreparedRepositoryTransaction(journal.identity.clone());
-        let mut prepared = state.state().clone();
-        prepared
-            .repository_retention
-            .entry(did.clone())
-            .or_default()
-            .retain(owner.clone(), blocks.keys().cloned(), blobs.keys().cloned());
-        prepared.journal = Some(journal);
-        state.replace(prepared)?;
+        let mut retention = previous_retention.clone().unwrap_or_default();
+        retention.retain(owner, block_cids.iter().cloned(), blob_cids.iter().cloned());
+
+        let prepared_ops = vec![
+            MetadataBatchOp::Put {
+                table: TABLE_REPO_RETENTION,
+                key: did.clone(),
+                value: encode_json(&retention, "encode retention", &did)?,
+            },
+            MetadataBatchOp::Put {
+                table: TABLE_JOURNALS,
+                key: JOURNAL_KEY_REPO.to_owned(),
+                value: encode_json(&journal, "encode repo journal", &journal.identity)?,
+            },
+        ];
+        state.metadata().apply_batch(&prepared_ops)?;
         fail_at(crash_point, CrashPoint::AfterPrepared)?;
 
-        let mut published = state.state().clone();
-        published.repo_blocks.extend(blocks);
-        published.blobs.extend(blobs);
-        for (recipient_did, values) in notifications {
-            published
-                .notifications
-                .entry(recipient_did)
-                .or_default()
-                .extend(values);
+        journal.stage = JournalStage::Published;
+        let mut previous_notifications = Vec::new();
+        let mut publish_ops = Vec::new();
+        for (recipient_did, values) in &notifications {
+            if values.is_empty() {
+                continue;
+            }
+            let existing = state.get_notifications(recipient_did)?;
+            previous_notifications.push((recipient_did.clone(), existing.clone()));
+            let mut updated = existing;
+            updated.extend(values.iter().cloned());
+            publish_ops.push(MetadataBatchOp::Put {
+                table: TABLE_NOTIFICATIONS,
+                key: recipient_did.clone(),
+                value: encode_json(&updated, "encode notifications", recipient_did)?,
+            });
         }
-        published.repo_heads.insert(did.clone(), new_head);
-        if let Some(journal) = &mut published.journal {
-            journal.stage = JournalStage::Published;
-        }
-        state.replace(published)?;
+        publish_ops.push(MetadataBatchOp::Put {
+            table: TABLE_REPO_HEADS,
+            key: did.clone(),
+            value: encode_json(&new_head, "encode repo head", &did)?,
+        });
+        publish_ops.push(MetadataBatchOp::Put {
+            table: TABLE_JOURNALS,
+            key: JOURNAL_KEY_REPO.to_owned(),
+            value: encode_json(&journal, "encode repo journal", &journal.identity)?,
+        });
+        state.metadata().apply_batch(&publish_ops)?;
         fail_at(crash_point, CrashPoint::AfterHeadPublished)?;
 
-        let mut appended = state.state().clone();
-        appended.events.push(event);
-        if let Some(journal) = &mut appended.journal {
-            journal.stage = JournalStage::EventAppended;
+        if let Err(err) = state.append_event(&event) {
+            let mut rollback_ops = Vec::new();
+            match &old_head {
+                Some(prev) => {
+                    rollback_ops.push(MetadataBatchOp::Put {
+                        table: TABLE_REPO_HEADS,
+                        key: did.clone(),
+                        value: encode_json(prev, "encode repo head", &did)?,
+                    });
+                }
+                None => {
+                    rollback_ops.push(MetadataBatchOp::Delete {
+                        table: TABLE_REPO_HEADS,
+                        key: did.clone(),
+                    });
+                }
+            }
+            match &previous_retention {
+                Some(prev) => {
+                    rollback_ops.push(MetadataBatchOp::Put {
+                        table: TABLE_REPO_RETENTION,
+                        key: did.clone(),
+                        value: encode_json(prev, "encode retention", &did)?,
+                    });
+                }
+                None => {
+                    rollback_ops.push(MetadataBatchOp::Delete {
+                        table: TABLE_REPO_RETENTION,
+                        key: did.clone(),
+                    });
+                }
+            }
+            for (recipient_did, prev) in &previous_notifications {
+                if prev.is_empty() {
+                    rollback_ops.push(MetadataBatchOp::Delete {
+                        table: TABLE_NOTIFICATIONS,
+                        key: recipient_did.clone(),
+                    });
+                } else {
+                    rollback_ops.push(MetadataBatchOp::Put {
+                        table: TABLE_NOTIFICATIONS,
+                        key: recipient_did.clone(),
+                        value: encode_json(prev, "encode notifications", recipient_did)?,
+                    });
+                }
+            }
+            rollback_ops.push(MetadataBatchOp::Delete {
+                table: TABLE_JOURNALS,
+                key: JOURNAL_KEY_REPO.to_owned(),
+            });
+            state.metadata().apply_batch(&rollback_ops)?;
+            return Err(err.into());
         }
-        let mut completed = appended.clone();
-        let completed_journal = completed.journal.clone().ok_or_else(|| {
-            PersistenceFailure::InconsistentJournal(
-                "repository completion journal is absent".to_owned(),
-            )
-        })?;
-        if !completed
-            .repository_retention
-            .entry(did.clone())
-            .or_default()
-            .complete_repository_transaction(&completed_journal)
+        journal.stage = JournalStage::EventAppended;
+        state.put_repo_journal(&journal)?;
+        fail_at(crash_point, CrashPoint::AfterEventAppended)?;
+
+        if !retention
+            .complete_repository_transaction(&journal)
             .map_err(PersistenceFailure::EventIdentity)?
         {
             return Err(PersistenceFailure::InconsistentJournal(
@@ -158,11 +307,18 @@ impl RepositoryStore {
             )
             .into());
         }
-        completed.journal = None;
-        state.replace(appended)?;
-        fail_at(crash_point, CrashPoint::AfterEventAppended)?;
-
-        let _ = state.replace(completed);
+        let completion_ops = vec![
+            MetadataBatchOp::Put {
+                table: TABLE_REPO_RETENTION,
+                key: did.clone(),
+                value: encode_json(&retention, "encode retention", &did)?,
+            },
+            MetadataBatchOp::Delete {
+                table: TABLE_JOURNALS,
+                key: JOURNAL_KEY_REPO.to_owned(),
+            },
+        ];
+        state.metadata().apply_batch(&completion_ops)?;
         Ok(())
     }
 
@@ -170,8 +326,8 @@ impl RepositoryStore {
         &mut self,
         mut journal: AccountTransitionJournal,
     ) -> Result<(), PublishFailure> {
-        let mut state = self.persistent()?;
-        if state.state().account_journal.is_some() {
+        let state = self.persistent()?;
+        if state.get_account_journal()?.is_some() {
             return Err(PersistenceFailure::InconsistentJournal(
                 "another account transition is prepared".to_owned(),
             )
@@ -179,51 +335,101 @@ impl RepositoryStore {
         }
         journal.set_stage(AccountJournalStage::Prepared);
         journal.validate()?;
-        let mut prepared = state.state().clone();
-        prepared.account_journal = Some(journal.clone());
-        state.replace(prepared)?;
+        state.put_account_journal(&journal)?;
 
-        let mut published = state.state().clone();
-        published
-            .accounts
-            .insert(journal.did().to_owned(), journal.account_bytes().to_vec());
-        published.did_document_receipts.insert(
-            journal.did().to_owned(),
-            journal.authority_receipt().to_vec(),
-        );
+        let handle = extract_account_handle(journal.account_bytes())?;
+        let old_handle = state
+            .get_account(journal.did())?
+            .and_then(|bytes| extract_account_handle(&bytes).ok());
+        journal.set_stage(AccountJournalStage::Published);
+        let mut ops = Vec::new();
+        if let Some(old_handle) = old_handle {
+            if old_handle != handle {
+                ops.push(MetadataBatchOp::DeleteHandleIndex {
+                    handle: old_handle,
+                    did: journal.did().to_owned(),
+                });
+            }
+        }
+        ops.extend([
+            MetadataBatchOp::Put {
+                table: TABLE_ACCOUNTS,
+                key: journal.did().to_owned(),
+                value: journal.account_bytes().to_vec(),
+            },
+            MetadataBatchOp::PutHandleIndex {
+                handle,
+                did: journal.did().to_owned(),
+            },
+            MetadataBatchOp::Put {
+                table: TABLE_DID_DOC_RECEIPTS,
+                key: journal.did().to_owned(),
+                value: journal.authority_receipt().to_vec(),
+            },
+            MetadataBatchOp::Put {
+                table: TABLE_ACCOUNT_TRANSITION_RECEIPTS,
+                key: journal.receipt().request_identity().to_owned(),
+                value: encode_json(
+                    journal.receipt(),
+                    "encode account transition receipt",
+                    journal.did(),
+                )?,
+            },
+            MetadataBatchOp::Put {
+                table: TABLE_JOURNALS,
+                key: JOURNAL_KEY_ACCOUNT.to_owned(),
+                value: encode_json(&journal, "encode account journal", journal.did())?,
+            },
+        ]);
+        for (session_key, _) in journal.revoked_sessions() {
+            ops.push(MetadataBatchOp::Delete {
+                table: TABLE_SESSIONS,
+                key: session_key.to_owned(),
+            });
+            ops.push(MetadataBatchOp::DeleteSessionIndex {
+                did: journal.did().to_owned(),
+                token_hash: session_key.to_owned(),
+            });
+        }
+        if journal.deletion_token_identity().is_some() {
+            ops.push(MetadataBatchOp::Delete {
+                table: TABLE_ACCOUNT_DELETION_TOKENS,
+                key: journal.did().to_owned(),
+            });
+        }
+        if let Some(receipt) = journal.activation_receipt() {
+            ops.push(MetadataBatchOp::Put {
+                table: TABLE_ACTIVATION_EVENT_RECEIPTS,
+                key: receipt.transition_request_identity().to_owned(),
+                value: encode_json(
+                    receipt,
+                    "encode activation event receipt",
+                    receipt.transition_request_identity(),
+                )?,
+            });
+        }
+        state.metadata().apply_batch(&ops)?;
+
         for event in journal.events() {
             let event_identity = event
                 .identity()
                 .map_err(PersistenceFailure::EventIdentity)?;
-            if crate::persistent_state::find_event(&published.events, &event_identity)?.is_none() {
-                published.events.push(event.clone());
+            if state.find_event(&event_identity)?.is_none() {
+                state.append_event(event)?;
             }
         }
-        published.account_transition_receipts.insert(
-            journal.receipt().request_identity().to_owned(),
-            journal.receipt().clone(),
-        );
-        for (session_key, _) in journal.revoked_sessions() {
-            published.sessions.remove(session_key);
-        }
-        if journal.deletion_token_identity().is_some() {
-            published.account_deletion_tokens.remove(journal.did());
-        }
-        if let Some(receipt) = journal.activation_receipt() {
-            published.activation_event_receipts.insert(
-                receipt.transition_request_identity().to_owned(),
-                receipt.clone(),
-            );
-        }
-        journal.set_stage(AccountJournalStage::Published);
-        published.account_journal = Some(journal);
-        state.replace(published)?;
-
-        let mut completed = state.state().clone();
-        completed.account_journal = None;
-        state.replace(completed)?;
+        state.delete_account_journal()?;
         Ok(())
     }
+}
+
+fn encode_json<T: serde::Serialize>(
+    value: &T,
+    op: &'static str,
+    subject: &str,
+) -> Result<Vec<u8>, PersistenceFailure> {
+    serde_json::to_vec(value)
+        .map_err(|err| PersistenceFailure::decode_with_source(op, subject, err))
 }
 
 fn fail_at(requested: Option<CrashPoint>, current: CrashPoint) -> Result<(), PublishFailure> {

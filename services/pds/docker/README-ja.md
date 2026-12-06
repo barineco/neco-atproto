@@ -13,9 +13,10 @@ cd services/pds/docker
 docker compose up -d
 ```
 
-起動後は `describeServer` エンドポイントで応答を確認できます。
+起動後は `_health` または `describeServer` エンドポイントで応答を確認できます。
 
 ```sh
+curl http://localhost:2583/xrpc/_health
 curl http://localhost:2583/xrpc/com.atproto.server.describeServer
 ```
 
@@ -41,13 +42,17 @@ curl http://localhost:2583/xrpc/com.atproto.server.describeServer
 | `PDS_DID_PLC_URL` | `https://plc.directory` | DID 文書の解決に使うディレクトリ URL |
 | `PDS_AVAILABLE_USER_DOMAINS` | 空 | ハンドルに許可するドメイン接尾辞 ( カンマ区切り ) |
 | `PDS_CONTACT_EMAIL` | 未設定 | サーバー情報応答の連絡先へ表示するメールアドレス |
+| `PDS_ADMIN_PASSWORD` | 未設定 | 管理 API 用 Basic 認証 ( `admin:<password>` ) のパスワード。未設定時は全管理 API を 401 で拒否 |
+| `PDS_INVITE_CODE_REQUIRED` | `false` | 真または 1 を指定するとアカウント作成で有効な招待コードを必須化 |
 
 ## データの永続化
 
 データディレクトリ `PDS_DATA_DIR` 配下には次の領域が保存されます。同梱の Compose 設定は名前付きボリューム `pds-data` をコンテナ内の `/data/pds` へマウントしているため、再起動後もデータを保持できます。
 
-- 永続状態ファイル: `pds-state.json`
-- ブロックストア: `repository-blocks/`
+- メタデータストア ( `redb`・スキーマ版 7 ): `pds-meta.redb`
+- ブロックストア ( シャード配置 ): `repository-blocks/`
+- ブロブストア ( シャード配置 ): `blobs/`
+- 永続イベントログ: `events/`
 - リポジトリ署名鍵: `repository-keys/`
 
 ## ライセンス

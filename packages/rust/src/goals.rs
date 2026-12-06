@@ -138,8 +138,8 @@ impl SessionValue {
             Self::Refreshed(output) => (&output.did, &output.handle),
         };
         GoalValueView::Session {
-            did: text(did, "did").ok(),
-            handle: text(handle, "handle").ok(),
+            did: Some(did.clone()),
+            handle: Some(handle.clone()),
         }
     }
 }
@@ -986,12 +986,12 @@ impl GoalRun<'_, '_> {
         &mut self,
         recipe: RecipeId,
         site: &'static str,
-        did: &Option<JsonValue>,
-        access: &Option<JsonValue>,
-        refresh: &Option<JsonValue>,
+        did: &str,
+        access: &str,
+        refresh: &str,
         refreshing: bool,
     ) -> Result<(), GoalProviderFailure> {
-        let did = neco_atproto_core::Did::new(text(did, "did")?).map_err(|_| {
+        let did = neco_atproto_core::Did::new(did).map_err(|_| {
             GoalProviderFailure::Binding(GoalBindingFailure::CredentialField("did"))
         })?;
         let resource = self
@@ -1004,16 +1004,9 @@ impl GoalRun<'_, '_> {
             .origin()
             .as_url()
             .clone();
-        let session = StoredSession::bearer(
-            did,
-            resource,
-            text(access, "accessJwt")?,
-            refresh
-                .as_ref()
-                .map(|_| text(refresh, "refreshJwt"))
-                .transpose()?,
-        )
-        .map_err(GoalProviderFailure::Credential)?;
+        let session =
+            StoredSession::bearer(did, resource, access.to_owned(), Some(refresh.to_owned()))
+                .map_err(GoalProviderFailure::Credential)?;
         *self.effects.session = Some(session);
         self.completed_effects.push(if refreshing {
             GoalEffect::SessionRefreshed { site }
@@ -1026,26 +1019,29 @@ impl GoalRun<'_, '_> {
         &self,
         parameters: &lexicon::com_atproto_server_getServiceAuth__defs_main_parameters,
     ) -> Result<ServiceBinding, GoalProviderFailure> {
-        let audience = crate::ServiceAudience::new(&text(&parameters.aud, "aud")?)
-            .map_err(GoalProviderFailure::Policy)?;
-        let lxm = neco_atproto_core::Nsid::new(text(&parameters.lxm, "lxm")?)
+        let audience =
+            crate::ServiceAudience::new(&parameters.aud).map_err(GoalProviderFailure::Policy)?;
+        let lxm_str = parameters
+            .lxm
+            .as_deref()
+            .ok_or(GoalProviderFailure::Binding(
+                GoalBindingFailure::CredentialField("lxm"),
+            ))?;
+        let lxm = neco_atproto_core::Nsid::new(lxm_str)
             .map_err(|_| GoalProviderFailure::Policy(PolicyFailure::MethodBinding))?;
         let exp = parameters
             .exp
-            .clone()
+            .as_ref()
             .ok_or(GoalProviderFailure::Policy(PolicyFailure::Expiry))?;
         let cx = lexicon::initialize(self.generation)
             .map_err(|_| GoalProviderFailure::Policy(PolicyFailure::Expiry))?;
         cx.validate_value(
             "com.atproto.server.getServiceAuth@/defs/main/parameters/properties/exp",
-            &exp,
+            &JsonValue::Num(exp.clone()),
         )
         .map_err(|_| GoalProviderFailure::Policy(PolicyFailure::Expiry))?;
-        let expires_at = match &exp {
-            JsonValue::Num(value) => u64::try_from(value)
-                .map_err(|_| GoalProviderFailure::Policy(PolicyFailure::Expiry))?,
-            _ => return Err(GoalProviderFailure::Policy(PolicyFailure::Expiry)),
-        };
+        let expires_at =
+            u64::try_from(exp).map_err(|_| GoalProviderFailure::Policy(PolicyFailure::Expiry))?;
         let (purpose, recipient) = match &self.effects.video {
             Some(VideoContract::Lexicon { purpose, recipient }) => (*purpose, recipient.clone()),
             Some(VideoContract::BlueskyVideoUpload { .. }) => self
@@ -1079,7 +1075,7 @@ impl GoalRun<'_, '_> {
         &mut self,
         site: &'static str,
         binding: ServiceBinding,
-        token: &Option<JsonValue>,
+        token: &str,
     ) -> Result<(), GoalProviderFailure> {
         let issuer = self
             .effects
@@ -1095,7 +1091,7 @@ impl GoalRun<'_, '_> {
             binding.expires_at,
             binding.purpose,
             binding.recipient,
-            text(token, "token")?,
+            token.to_owned(),
         )
         .map_err(GoalProviderFailure::Policy)?;
         *self.effects.service = Some(credential);
@@ -1153,14 +1149,6 @@ fn selection_failure(recipe: RecipeId, cause: GoalSelectionFailure) -> GoalFailu
         cause: GoalFailureCause::Selection(cause),
         receipts: Vec::new(),
         effects: Vec::new(),
-    }
-}
-fn text(value: &Option<JsonValue>, field: &'static str) -> Result<String, GoalProviderFailure> {
-    match value {
-        Some(JsonValue::Str(value)) => Ok(value.clone()),
-        _ => Err(GoalProviderFailure::Binding(
-            GoalBindingFailure::CredentialField(field),
-        )),
     }
 }
 pub(crate) fn native<T: WireValue>(

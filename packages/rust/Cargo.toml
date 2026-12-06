@@ -1,6 +1,6 @@
 [package]
 name = "neco-atproto"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -19,13 +19,13 @@ path = "src/lib.rs"
 neco-json = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-neco-atproto-core = { path = "../../protocol/core", version = "0.2.0" }
-neco-atproto-xrpc = { version = "0.2.0", path = "../../protocol/xrpc" }
+neco-atproto-core = { path = "../../protocol/core", version = "0.3.0" }
+neco-atproto-xrpc = { version = "0.3.0", path = "../../protocol/xrpc" }
 necoherence = { version = "0.4.0" }
 flate2 = "1"
-neco-atproto-sync = { path = "../../protocol/sync", version = "0.2.0", features = ["websocket"] }
+neco-atproto-sync = { path = "../../protocol/sync", version = "0.3.0", features = ["websocket"] }
 url = "2"
-neco-atproto-identity = { path = "../../protocol/identity", version = "0.2.0" }
+neco-atproto-identity = { path = "../../protocol/identity", version = "0.3.0" }
 neco-base64 = "0.1"
 neco-sha2 = "0.2"
 ring = "0.17.14"
@@ -35,6 +35,8 @@ hickory-resolver = "0.25"
 tokio = { version = "1", features = ["rt", "time", "net", "macros"] }
 
 [dev-dependencies]
-neco-atproto-repo = { path = "../../protocol/repo", version = "0.2.0" }
+neco-atproto-repo = { path = "../../protocol/repo", version = "0.3.0" }
+neco-p256 = "0.2"
+neco-secp = { version = "0.2", default-features = false }
 parking_lot = "0.12"
 neco-cid = "0.3.0"

@@ -14,8 +14,8 @@ use std::{
 
 use crate::command_table::Command;
 use neco_atproto::{
-    lexicon, permission::ExactJson, sdk, xrpc_http_configuration, Client, ExecutionContext,
-    RouteRole, RouteSelection, SdkFailure,
+    lexicon, sdk, xrpc_http_configuration, Client, ExecutionContext, RouteRole, RouteSelection,
+    SdkFailure,
 };
 use neco_atproto_cli_interaction::{
     interruptible, lifecycle, read_hidden_secret, run_repl, split_shell_words, stdin_is_terminal,
@@ -558,9 +558,9 @@ fn create_account_with_password(
         lexicon::com_atproto_server_createAccount__defs_main_input_schema {
             did: None,
             email: None,
-            handle: Some(ExactJson::Str(invocation.handle)),
+            handle: invocation.handle,
             inviteCode: None,
-            password: Some(ExactJson::Str(password)),
+            password: Some(password),
             plcOp: None,
             recoveryKey: None,
             verificationCode: None,
@@ -570,13 +570,7 @@ fn create_account_with_password(
     )
     .map_err(sdk_failure)?
     .output;
-    let Some(ExactJson::Str(ref did)) = account.did else {
-        return Err("account output did is missing".into());
-    };
-    let Some(ExactJson::Str(ref handle)) = account.handle else {
-        return Err("account output handle is missing".into());
-    };
-    serde_json::to_string(&serde_json::json!({"did": did, "handle": handle}))
+    serde_json::to_string(&serde_json::json!({"did": account.did, "handle": account.handle}))
         .map_err(|_| "account output cannot be rendered".into())
 }
 

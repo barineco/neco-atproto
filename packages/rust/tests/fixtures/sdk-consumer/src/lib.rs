@@ -5,7 +5,7 @@ use neco_atproto::{
     ExecutionContext, ExecutionEvidence, RouteRole, RouteSelection,
 };
 use neco_atproto_xrpc::HttpHostAdapter;
-use necoherence::{exact_json::JsonValue, network_effect::HostConfiguration};
+use necoherence::network_effect::HostConfiguration;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -58,15 +58,12 @@ fn consumer_executes_native_query_through_public_client() {
         &client,
         &mut context,
         com_atproto_identity_resolveHandle__defs_main_parameters {
-            handle: Some(JsonValue::Str("alice.test".into())),
+            handle: "alice.test".into(),
             extras: vec![],
         },
     )
     .unwrap();
-    assert_eq!(
-        response.output.did,
-        Some(JsonValue::Str("did:plc:alice".into()))
-    );
+    assert_eq!(response.output.did, "did:plc:alice");
     let ExecutionEvidence::Network(execution) = response.execution else {
         panic!("network evidence must remain available")
     };

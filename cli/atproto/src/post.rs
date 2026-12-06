@@ -1,7 +1,6 @@
 use crate::{
     config, environment,
     failure::{CliFailure, SessionFailure},
-    login::field,
     session_context::with_session_context,
     session_store::FileSessionStore,
 };
@@ -55,9 +54,9 @@ fn execute_with_confirm(
                 &Client::new()?,
                 context,
                 lexicon::com_atproto_repo_createRecord__defs_main_input_schema {
-                    collection: Some(JsonValue::Str("app.bsky.feed.post".into())),
-                    record: Some(record(text, SystemTime::now())),
-                    repo: Some(JsonValue::Str(did.to_owned())),
+                    collection: "app.bsky.feed.post".into(),
+                    record: record(text, SystemTime::now()),
+                    repo: did.to_owned(),
                     rkey: None,
                     swapCommit: None,
                     validate: None,
@@ -65,9 +64,10 @@ fn execute_with_confirm(
                 },
             )?
             .output;
-            let uri = field(response.uri, "uri")?;
-            let cid = field(response.cid, "cid")?;
-            Ok(format!("posted uri={uri} cid={cid}\n"))
+            Ok(format!(
+                "posted uri={} cid={}\n",
+                response.uri, response.cid
+            ))
         },
     )
 }

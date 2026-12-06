@@ -344,6 +344,47 @@ pub fn verify_repository_event<S: BlockStore>(
     Ok((receipt, witness))
 }
 
+pub fn verify_repository_event_local<S: BlockStore>(
+    store: &S,
+    event: &PdsEventIdentity,
+    signed_commit_cid: &Cid,
+    expected_prev: Option<&Cid>,
+    event_car_bytes: &[u8],
+) -> Result<(DurableEventReceipt, PdsEventWitness), PdsEventFailure> {
+    let commit_bytes = verified_dag_block(store, signed_commit_cid)?;
+    let commit = CommitData::decode(&commit_bytes).map_err(|_| PdsEventFailure::IncompleteProof)?;
+    if commit.prev() != expected_prev
+        || commit.rev().as_str() != event.provenance().subject_revision()
+    {
+        return Err(PdsEventFailure::SourceChanged);
+    }
+    let root_bytes = verified_dag_block(store, commit.data())?;
+    neco_atproto_repo::mst::MstNodeDecoder::decode_node(&DagCborMstDecoder, &root_bytes)
+        .map_err(|_| PdsEventFailure::IncompleteProof)?;
+    let expected_car = neco_atproto_repo::build_diff_car(store, expected_prev, signed_commit_cid)
+        .map_err(|_| PdsEventFailure::IncompleteProof)?;
+    if expected_car != event_car_bytes {
+        return Err(PdsEventFailure::IncompleteProof);
+    }
+    let payload_cid =
+        neco_atproto_repo::cid_bridge::compute_cid(neco_cid::Codec::Raw, event_car_bytes)
+            .map_err(PdsEventFailure::CidCompute)?
+            .to_multibase(neco_cid::Base::Base32Lower);
+    if payload_cid != event.provenance().payload_cid() {
+        return Err(PdsEventFailure::IncompleteProof);
+    }
+    let verifier = PdsVerifierCapability::repository_closure_v1();
+    let receipt = DurableEventReceipt::repository_verified(
+        event,
+        signed_commit_cid.as_str().to_owned(),
+        commit.rev().as_str().to_owned(),
+        payload_cid,
+        &verifier,
+    )?;
+    let witness = PdsEventWitness::from_verified_receipt(event, &receipt, &verifier)?;
+    Ok((receipt, witness))
+}
+
 fn verified_dag_block(store: &dyn BlockStore, cid: &Cid) -> Result<Vec<u8>, PdsEventFailure> {
     let bytes = store
         .read_block(cid)

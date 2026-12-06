@@ -227,6 +227,20 @@ impl RepositoryAuthorityPort for PersistentRepositoryAuthorityPort {
         did: &Did,
         capability_identity: &str,
     ) -> Result<bool, RepositorySigningFailure> {
+        let metadata = self
+            .store
+            .metadata_store()
+            .map_err(|error| RepositorySigningFailure::ExternalPortFailure(error.to_string()))?;
+        if let Some(active) = crate::oauth::service::is_oauth_capability_active(
+            metadata.as_ref(),
+            did.as_str(),
+            capability_identity,
+            crate::api::pds_current_timestamp(),
+        )
+        .map_err(|error| RepositorySigningFailure::ExternalPortFailure(error.to_string()))?
+        {
+            return Ok(active);
+        }
         let Some(bytes) = self
             .store
             .get_session(capability_identity)

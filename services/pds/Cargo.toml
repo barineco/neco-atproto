@@ -1,6 +1,6 @@
 [package]
 name = "neco-atproto-pds"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -15,13 +15,12 @@ test-fixtures = []
 
 [dependencies]
 necoherence = { version = "0.4.0" }
-neco-atproto-core = { path = "../../protocol/core", version = "0.2.0" }
-neco-atproto-identity = { path = "../../protocol/identity", version = "0.2.0" }
-neco-atproto-repo = { path = "../../protocol/repo", version = "0.2.0" }
-neco-atproto-server-core = { path = "../core", version = "0.2.0", features = ["host-adapter"] }
-neco-atproto-sync = { path = "../../protocol/sync", version = "0.2.0" }
-neco-atproto-xrpc = { path = "../../protocol/xrpc", version = "0.2.0" }
-neco-atproto-datum = { path = "../../protocol/datum", version = "0.2.0" }
+neco-atproto-core = { path = "../../protocol/core", version = "0.3.0" }
+neco-atproto-identity = { path = "../../protocol/identity", version = "0.3.0" }
+neco-atproto-repo = { path = "../../protocol/repo", version = "0.3.0" }
+neco-atproto-server-core = { path = "../core", version = "0.3.0", features = ["host-adapter"] }
+neco-atproto-sync = { path = "../../protocol/sync", version = "0.3.0" }
+neco-atproto-xrpc = { path = "../../protocol/xrpc", version = "0.3.0" }
 neco-argon2 = { version = "0.1" }
 neco-base64 = { version = "0.1" }
 neco-secp = { version = "0.2", default-features = false, features = ["getrandom"] }
@@ -31,6 +30,7 @@ neco-cid = { version = "0.3.0" }
 neco-cbor = { version = "0.2.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+redb = "2"
 unicode-segmentation = "1"
 futures-channel = "0.3"
 futures-util = "0.3"
@@ -41,11 +41,11 @@ name = "repo_compatibility"
 harness = false
 
 [dev-dependencies]
-neco-atproto = { path = "../../packages/rust", version = "0.2.0" }
+neco-atproto = { path = "../../packages/rust", version = "0.3.0" }
 tower = "0.5"
 http-body-util = "0.1"
 tempfile = "3"
 neco-base64 = { version = "0.1" }
 neco-secp = { version = "0.2", default-features = false, features = ["nip44"] }
 neco-car = "0.2.0"
-neco-atproto-sync = { path = "../../protocol/sync", version = "0.2.0", features = ["websocket"] }
+neco-atproto-sync = { path = "../../protocol/sync", version = "0.3.0", features = ["websocket"] }

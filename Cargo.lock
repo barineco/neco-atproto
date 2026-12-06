@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "hickory-resolver",
@@ -926,6 +926,8 @@ dependencies = [
  "neco-base64 0.1.0",
  "neco-cid",
  "neco-json 0.2.0",
+ "neco-p256",
+ "neco-secp",
  "neco-sha2",
  "necoherence",
  "parking_lot",
@@ -940,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-adapter"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "necoherence",
  "num-bigint",
@@ -951,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-atproto",
  "neco-atproto-cli-interaction",
@@ -966,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-cli-interaction"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ctrlc",
  "libc",
@@ -974,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-cid",
  "neco-json 0.2.0",
@@ -984,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-datum"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-repo",
@@ -998,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-docker-pds"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-identity",
@@ -1013,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-generator"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-atproto-adapter",
  "neco-quotient-certificate",
@@ -1029,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-identity"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-xrpc",
@@ -1046,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-pds"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1054,7 +1056,6 @@ dependencies = [
  "neco-argon2",
  "neco-atproto",
  "neco-atproto-core",
- "neco-atproto-datum",
  "neco-atproto-identity",
  "neco-atproto-repo",
  "neco-atproto-server-core",
@@ -1068,6 +1069,7 @@ dependencies = [
  "neco-secp",
  "neco-sha2",
  "necoherence",
+ "redb",
  "serde",
  "serde_json",
  "tempfile",
@@ -1078,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-pds-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "neco-atproto",
@@ -1093,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1115,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-repo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-atproto-core",
  "neco-car",
@@ -1129,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-atproto-pds",
  "neco-atproto-relay",
@@ -1139,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-server-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-repo",
@@ -1159,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-sync"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1179,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-xrpc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mime",
  "neco-atproto-core",
@@ -1391,9 +1393,9 @@ dependencies = [
 
 [[package]]
 name = "necoherence-generator"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f854877ebe2a28ed1c997b9633ff44c7c909f195b15585b2c348a780fe3395da"
+checksum = "1b48df8608bd0cb3fe339cd74af0c89bac94a34dfc0ef6c7988b084e0d34d195"
 dependencies = [
  "neco-quotient-certificate",
  "necoherence",
@@ -1739,6 +1741,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "redb"
+version = "2.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

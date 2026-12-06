@@ -407,7 +407,7 @@ fn service_and_video_binding_generic_wrapper_and_explicit_provider_rejection() {
     )
     .unwrap();
     let output = sdk::sdk::upload_video(&client, &mut context, "video/mp4", b"video").unwrap();
-    assert!(output.output.jobStatus.is_some());
+    assert_eq!(output.output.jobStatus.jobId, "j");
     let request = String::from_utf8(rx.recv().unwrap()).unwrap();
     assert!(request.starts_with("POST /xrpc/app.bsky.video.uploadVideo HTTP"));
     assert!(request
@@ -713,7 +713,7 @@ fn service_and_video_binding_provider_bare_native_output_no_fallback() {
         b"video",
     )
     .unwrap();
-    assert!(response.output.jobId.is_some());
+    assert_eq!(response.output.jobId, "job");
     assert!(response
         .output
         .extras
@@ -1042,7 +1042,7 @@ fn service_and_video_binding_coordinates_and_other_video_lexicons() {
     )
     .unwrap();
     let response = sdk::sdk::get_upload_limits(&client, &mut context).unwrap();
-    assert_eq!(response.output.canUpload, Some(JsonValue::Bool(true)));
+    assert!(response.output.canUpload);
     drop(context);
     let mut context = ExecutionContext::anonymous(
         RouteSelection::new("https://video.bsky.app", RouteRole::Video).unwrap(),
@@ -1050,14 +1050,17 @@ fn service_and_video_binding_coordinates_and_other_video_lexicons() {
     )
     .unwrap();
     let parameters = sdk::lexicon::app_bsky_video_getJobStatus__defs_main_parameters {
-        jobId: Some(JsonValue::Str("job".into())),
+        jobId: "job".into(),
         extras: vec![],
     };
-    assert!(sdk::sdk::get_job_status(&client, &mut context, parameters)
-        .unwrap()
-        .output
-        .jobStatus
-        .is_some());
+    assert_eq!(
+        sdk::sdk::get_job_status(&client, &mut context, parameters)
+            .unwrap()
+            .output
+            .jobStatus
+            .jobId,
+        "job"
+    );
     assert!(requests.lock()[1].path.ends_with("getJobStatus?jobId=job"));
 }
 

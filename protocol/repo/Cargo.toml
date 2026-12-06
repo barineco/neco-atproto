@@ -1,6 +1,6 @@
 [package]
 name = "neco-atproto-repo"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -12,7 +12,7 @@ keywords = ["atproto", "repo", "record", "cid"]
 categories = ["encoding", "data-structures"]
 
 [dependencies]
-neco-atproto-core = { path = "../core", version = "0.2.0" }
+neco-atproto-core = { path = "../core", version = "0.3.0" }
 neco-cbor = { version = "0.2.2" }
 neco-car = { version = "0.2.0" }
 neco-cid = { version = "0.3.0" }

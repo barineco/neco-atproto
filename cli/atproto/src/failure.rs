@@ -56,9 +56,6 @@ pub enum ConfigFailure {
 
 #[derive(Debug)]
 pub enum SessionFailure {
-    MissingField {
-        field: &'static str,
-    },
     NotLoggedIn {
         command: &'static str,
         path: PathBuf,
@@ -79,10 +76,6 @@ pub enum SessionFailure {
 impl fmt::Display for SessionFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingField { field } => write!(
-                formatter,
-                "session response is missing string field {field}"
-            ),
             Self::NotLoggedIn { command, path } => write!(
                 formatter,
                 "not logged in: {command} requires an active account\nsession file: {}\nlog in with: neco-atproto-cli login HANDLE or neco-atproto-cli login app-password IDENTIFIER",

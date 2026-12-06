@@ -1,6 +1,7 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import neco_atproto/drisl.{
   type DataValue, type DecodeFailure, Context, Cursor, DataArray, DataFloat,
   DataInt, DataLink, DataMap, DataText, Drisl,
@@ -16,7 +17,11 @@ pub type RawStreamFrame {
 }
 
 pub type StreamMessage {
-  Message(variant: String, value: json.JsonValue)
+  Message(
+    variant: String,
+    value: lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchema,
+    original_type: Option(String),
+  )
   ErrorMessage(error: String, message: Option(String))
   Ignored(op: Int, t: Option(String))
 }
@@ -115,27 +120,27 @@ pub fn decode_message_with_context(
             message_payload(frame.payload),
             Structural,
           ))
-          let value = drisl.data_json(payload)
-          case value {
+          case drisl.data_json(payload) {
             json.JsonValueObj(members) -> {
+              let original_type = case list.key_find(members, "$type") {
+                Ok(json.JsonValueStr(text)) -> Some(text)
+                _ -> None
+              }
               let tagged =
                 json.JsonValueObj([
                   #("$type", json.JsonValueStr(tag)),
                   ..list.filter(members, fn(pair) { pair.0 != "$type" })
                 ])
-              use _ <- result.try(
+              use typed <- result.try(
                 result.map_error(
-                  wire.decode_message_value(operation, tagged),
-                  fn(cause) {
-                    case cause {
-                      wire.ValueFailure(_, _, failure) ->
-                        schema_failure(failure)
-                      _ -> DeclarationFailure(cause)
-                    }
-                  },
+                  lexicon.from_value_comatprotosyncsubscribereposdefsmainmessageschema(
+                    wire.codec_context(codec_context),
+                    tagged,
+                  ),
+                  schema_failure,
                 ),
               )
-              Ok(Message(variant, value))
+              Ok(Message(variant, typed, original_type))
             }
             _ ->
               Error(
@@ -240,26 +245,86 @@ pub fn normalize_frame(value: RawStreamFrame) -> json.JsonValue {
   ])
 }
 
-pub fn normalize_message(value: StreamMessage) -> json.JsonValue {
+fn restore_original_type(
+  value: json.JsonValue,
+  original_type: Option(String),
+) -> json.JsonValue {
   case value {
-    Message(variant, value) ->
+    json.JsonValueObj(members) -> {
+      let filtered = list.filter(members, fn(pair) { pair.0 != "$type" })
+      case original_type {
+        Some(tag) ->
+          json.JsonValueObj([#("$type", json.JsonValueStr(tag)), ..filtered])
+        None -> json.JsonValueObj(filtered)
+      }
+    }
+    _ -> value
+  }
+}
+
+fn trim_trailing_equals(text: String) -> String {
+  case string.ends_with(text, "=") {
+    True -> trim_trailing_equals(string.drop_end(text, 1))
+    False -> text
+  }
+}
+
+fn strip_bytes_padding(value: json.JsonValue) -> json.JsonValue {
+  case value {
+    json.JsonValueObj([#("$bytes", json.JsonValueStr(encoded))]) ->
       json.JsonValueObj([
-        #("kind", json.JsonValueStr("message")),
-        #("variant", json.JsonValueStr(variant)),
-        #("value", value),
+        #("$bytes", json.JsonValueStr(trim_trailing_equals(encoded))),
       ])
+    json.JsonValueObj(members) ->
+      json.JsonValueObj(
+        list.map(members, fn(pair) { #(pair.0, strip_bytes_padding(pair.1)) }),
+      )
+    json.JsonValueArr(items) ->
+      json.JsonValueArr(list.map(items, strip_bytes_padding))
+    _ -> value
+  }
+}
+
+pub fn normalize_message(
+  codec_context: wire.Context,
+  value: StreamMessage,
+) -> Result(json.JsonValue, lexicon.ValueFailure) {
+  case value {
+    Message(variant, typed, original_type) -> {
+      use wire_value <- result.try(
+        lexicon.to_value_comatprotosyncsubscribereposdefsmainmessageschema(
+          wire.codec_context(codec_context),
+          typed,
+        ),
+      )
+      let restored =
+        wire_value
+        |> restore_original_type(original_type)
+        |> strip_bytes_padding
+      Ok(
+        json.JsonValueObj([
+          #("kind", json.JsonValueStr("message")),
+          #("variant", json.JsonValueStr(variant)),
+          #("value", restored),
+        ]),
+      )
+    }
     ErrorMessage(error, message) ->
-      json.JsonValueObj([
-        #("kind", json.JsonValueStr("error")),
-        #("error", json.JsonValueStr(error)),
-        #("message", drisl.optional_string(message)),
-      ])
+      Ok(
+        json.JsonValueObj([
+          #("kind", json.JsonValueStr("error")),
+          #("error", json.JsonValueStr(error)),
+          #("message", drisl.optional_string(message)),
+        ]),
+      )
     Ignored(op, t) ->
-      json.JsonValueObj([
-        #("kind", json.JsonValueStr("ignored")),
-        #("op", json.JsonValueNum(op)),
-        #("t", drisl.optional_string(t)),
-      ])
+      Ok(
+        json.JsonValueObj([
+          #("kind", json.JsonValueStr("ignored")),
+          #("op", json.JsonValueNum(op)),
+          #("t", drisl.optional_string(t)),
+        ]),
+      )
   }
 }
 
@@ -298,10 +363,11 @@ pub fn normalize_message_failure(value: MessageFailure) -> json.JsonValue {
 }
 
 pub fn normalize_message_result(
+  codec_context: wire.Context,
   value: Result(StreamMessage, MessageFailure),
-) -> json.JsonValue {
+) -> Result(json.JsonValue, lexicon.ValueFailure) {
   case value {
-    Ok(message) -> normalize_message(message)
-    Error(failure) -> normalize_message_failure(failure)
+    Ok(message) -> normalize_message(codec_context, message)
+    Error(failure) -> Ok(normalize_message_failure(failure))
   }
 }

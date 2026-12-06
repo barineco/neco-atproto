@@ -84,8 +84,8 @@ fn bearer() -> neco_atproto::credentials::StoredSession {
 fn login_input() -> GoalInput {
     GoalInput::ComAtprotoServerCreateSessionDefsMainInputSchema(
         lexicon::com_atproto_server_createSession__defs_main_input_schema {
-            identifier: Some(JsonValue::Str("actor.test".into())),
-            password: Some(JsonValue::Str("password-secret".into())),
+            identifier: "actor.test".into(),
+            password: "password-secret".into(),
             allowTakendown: None,
             authFactorToken: None,
             extras: Vec::new(),
@@ -150,12 +150,12 @@ fn selection_invalid_other_candidate_is_absolute_and_secret_safe() {
         "acquire.input",
         GoalInput::ComAtprotoServerCreateSessionDefsMainInputSchema(
             lexicon::com_atproto_server_createSession__defs_main_input_schema {
-                identifier: Some(JsonValue::Str("actor.test".into())),
-                password: None,
+                identifier: "actor.test".into(),
+                password: "password-secret".into(),
                 allowTakendown: None,
                 authFactorToken: None,
                 extras: vec![(
-                    "secret".into(),
+                    "password".into(),
                     JsonValue::Str("never-display-secret".into()),
                 )],
             },
@@ -485,14 +485,14 @@ fn presence_whole_native_null_type_and_unknown_union_fail_before_dispatch() {
         )
         .unwrap(),
     );
-    for actor in [None, Some(JsonValue::Null), Some(JsonValue::Bool(true))] {
+    for actor in ["", "not a handle", "did:invalid"] {
         let mut inputs = GoalInputs::new();
         inputs.insert(
             recipe,
             "operation.params",
             GoalInput::AppBskyActorGetProfileDefsMainParameters(
                 lexicon::app_bsky_actor_getProfile__defs_main_parameters {
-                    actor,
+                    actor: actor.into(),
                     extras: Vec::new(),
                 },
             ),
@@ -533,10 +533,8 @@ fn exact_values_binary_source_receipt_preserves_non_utf8_and_mime() {
         "operation.params",
         GoalInput::ComAtprotoSyncGetBlobDefsMainParameters(
             lexicon::com_atproto_sync_getBlob__defs_main_parameters {
-                did: Some(JsonValue::Str("did:plc:actor".into())),
-                cid: Some(JsonValue::Str(
-                    "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".into(),
-                )),
+                did: "did:plc:actor".into(),
+                cid: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".into(),
                 extras: Vec::new(),
             },
         ),
@@ -687,9 +685,9 @@ fn video_run(
             "service-auth.params",
             GoalInput::ComAtprotoServerGetServiceAuthDefsMainParameters(
                 lexicon::com_atproto_server_getServiceAuth__defs_main_parameters {
-                    aud: Some(JsonValue::Str("did:example:explicit-audience".into())),
-                    lxm: Some(JsonValue::Str("app.bsky.video.uploadVideo".into())),
-                    exp: expires_at.map(|value| JsonValue::Num(value.into())),
+                    aud: "did:example:explicit-audience".into(),
+                    lxm: Some("app.bsky.video.uploadVideo".into()),
+                    exp: expires_at.map(Into::into),
                     extras: vec![("future".into(), json("9007199254740993"))],
                 },
             ),

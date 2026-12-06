@@ -4,6 +4,7 @@ import gleam/option.{None, Some}
 import gleam/order.{Gt, Lt}
 import gleam/string
 import lib
+import neco_atproto/lexicon
 import neco_atproto/stream.{Ignored, Message, RawStreamFrame, SchemaFailure}
 import neco_atproto/wire
 import necoherence/exact_json as json
@@ -108,11 +109,17 @@ pub fn message_schema_checks_nested_array_and_nullable_required_fields_test() {
       #("cid", <<246>>),
     ])
   let valid = object([#("ops", <<129, valid_op:bits>>), ..base])
-  let assert Ok(Message("#commit", _)) =
+  let assert Ok(Message("#commit", typed, None)) =
     lib.decode_message_with_context(
       context,
       RawStreamFrame(1, Some("#commit"), valid),
     )
+  let assert lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchemaComAtprotoSyncSubscribeReposCommit(
+    commit,
+  ) = lexicon.value_comatprotosyncsubscribereposdefsmainmessageschema(typed)
+  let commit_payload = lexicon.preserved_product_value(commit)
+  let assert types.Present("did:plc:abc") = commit_payload.repo
+  let assert types.Present(1) = commit_payload.seq
   let invalid_op =
     object([
       #("action", text("delete")),
@@ -140,13 +147,39 @@ pub fn message_schema_checks_nested_array_and_nullable_required_fields_test() {
 pub fn schema_preserves_unknown_fields_and_open_known_values_test() {
   let assert Ok(context) = lib.initialize_context()
   let payload = object([#("name", text("FutureInfo")), #("new/field~", <<1>>)])
-  let assert Ok(Message("#info", json.JsonValueObj(fields))) =
+  let assert Ok(message) =
     lib.decode_message_with_context(
       context,
       RawStreamFrame(1, Some("#info"), payload),
     )
+  let assert Message("#info", typed, None) = message
+  let assert lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchemaComAtprotoSyncSubscribeReposInfo(
+    info,
+  ) = lexicon.value_comatprotosyncsubscribereposdefsmainmessageschema(typed)
+  let info_payload = lexicon.preserved_product_value(info)
+  let assert types.Present("FutureInfo") = info_payload.name
+  let assert Ok(json.JsonValueNum(1)) =
+    list.key_find(info_payload.extras, "new/field~")
+  let assert Ok(json.JsonValueObj(envelope)) =
+    lib.normalize_message(context, message)
+  let assert Ok(json.JsonValueObj(fields)) = list.key_find(envelope, "value")
   let assert Ok(json.JsonValueStr("FutureInfo")) = list.key_find(fields, "name")
   let assert Ok(json.JsonValueNum(1)) = list.key_find(fields, "new/field~")
+  let assert Error(Nil) = list.key_find(fields, "$type")
+  let tagged_payload =
+    object([#("$type", text("custom.original#tag")), #("name", text("FutureInfo"))])
+  let assert Ok(tagged_message) =
+    lib.decode_message_with_context(
+      context,
+      RawStreamFrame(1, Some("#info"), tagged_payload),
+    )
+  let assert Message("#info", _, Some("custom.original#tag")) = tagged_message
+  let assert Ok(json.JsonValueObj(tagged_envelope)) =
+    lib.normalize_message(context, tagged_message)
+  let assert Ok(json.JsonValueObj(tagged_fields)) =
+    list.key_find(tagged_envelope, "value")
+  let assert Ok(json.JsonValueStr("custom.original#tag")) =
+    list.key_find(tagged_fields, "$type")
   let assert Error(SchemaFailure("/active", "schema_violation", _)) =
     lib.decode_message_with_context(
       context,
@@ -199,12 +232,43 @@ pub fn all_subscription_variants_follow_generated_message_tags_test() {
   list.each(variants, fn(example) {
     let assert True =
       list.contains(tags, "com.atproto.sync.subscribeRepos" <> example.0)
-    let assert Ok(Message(variant, _)) =
+    let assert Ok(Message(variant, typed, None)) =
       lib.decode_message_with_context(
         context,
         RawStreamFrame(1, Some(example.0), example.1),
       )
     let assert True = variant == example.0
+    let assert True = case
+      example.0,
+      lexicon.value_comatprotosyncsubscribereposdefsmainmessageschema(typed)
+    {
+      "#identity",
+        lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchemaComAtprotoSyncSubscribeReposIdentity(
+          _,
+        )
+      -> True
+      "#account",
+        lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchemaComAtprotoSyncSubscribeReposAccount(
+          _,
+        )
+      -> True
+      "#sync",
+        lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchemaComAtprotoSyncSubscribeReposSync(
+          _,
+        )
+      -> True
+      "#info",
+        lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchemaComAtprotoSyncSubscribeReposInfo(
+          _,
+        )
+      -> True
+      "#commit",
+        lexicon.ComAtprotoSyncSubscribeReposDefsMainMessageSchemaComAtprotoSyncSubscribeReposCommit(
+          _,
+        )
+      -> True
+      _, _ -> False
+    }
   })
   let assert Ok(Ignored(1, Some("#future"))) =
     lib.decode_message_with_context(

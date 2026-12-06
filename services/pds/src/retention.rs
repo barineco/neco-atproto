@@ -68,19 +68,27 @@ impl RepositoryRetention {
         }
         let transaction = RetentionOwner::PreparedRepositoryTransaction(journal.identity.clone());
         if !self.owners.contains(&transaction)
-            || journal.blocks.keys().any(|cid| !self.retained_block(cid))
-            || journal.blobs.keys().any(|cid| !self.retained_blob(cid))
+            || journal
+                .block_cids
+                .iter()
+                .any(|cid| !self.retained_block(cid))
+            || journal.blob_cids.iter().any(|cid| !self.retained_blob(cid))
         {
             return Ok(false);
         }
         let event_identity = journal.event.identity()?;
         self.remove_owner(&transaction);
         let published = RetentionOwner::PublishedRepository(journal.did.clone());
-        self.remove_owner(&published);
+        match journal.retention_scope {
+            crate::persistent_state::RetentionScope::FullClosure => {
+                self.remove_owner(&published);
+            }
+            crate::persistent_state::RetentionScope::DeltaBlocks => {}
+        }
         self.retain(
             published,
-            journal.blocks.keys().cloned(),
-            journal.blobs.keys().cloned(),
+            journal.block_cids.iter().cloned(),
+            journal.blob_cids.iter().cloned(),
         );
         self.completion_receipts
             .insert((event_identity, journal.event.cursor()));

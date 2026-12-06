@@ -31,9 +31,9 @@ pub use event_bus::{
 };
 pub use event_identity::{
     verify_account_event, verify_identity_event, verify_repository_event,
-    DurableAccountEventReceipt, DurableEventProof, DurableEventReceipt,
-    DurableIdentityEventReceipt, PdsDeliveryWitness, PdsEventCursor, PdsEventIdentity,
-    PdsEventNamespace, PdsEventProvenance, PdsEventWitness, PdsSourceGeneration,
+    verify_repository_event_local, DurableAccountEventReceipt, DurableEventProof,
+    DurableEventReceipt, DurableIdentityEventReceipt, PdsDeliveryWitness, PdsEventCursor,
+    PdsEventIdentity, PdsEventNamespace, PdsEventProvenance, PdsEventWitness, PdsSourceGeneration,
     PdsSubscriptionWitness,
 };
 pub use failure::PdsEventFailure;

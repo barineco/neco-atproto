@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use neco_atproto_core::Did;
 use neco_atproto_server_core::context::PdsContextError;
 use neco_atproto_server_core::context::ServerFailure;
@@ -8,9 +6,8 @@ use necoherence::exact_json::JsonValue;
 
 use crate::repository_store::RepositoryStore;
 
-pub(crate) enum PreferenceStore {
-    Memory(HashMap<String, Vec<JsonValue>>),
-    File(RepositoryStore),
+pub(crate) struct PreferenceStore {
+    repository: RepositoryStore,
 }
 
 fn internal(message: &'static str) -> PdsContextError {
@@ -25,38 +22,35 @@ fn in_namespace(value: &JsonValue) -> bool {
 }
 
 impl PreferenceStore {
-    pub(crate) fn new(repository: Option<RepositoryStore>) -> Self {
-        match repository {
-            Some(repository) => Self::File(repository),
-            None => Self::Memory(HashMap::new()),
-        }
+    pub(crate) fn new(repository: RepositoryStore) -> Self {
+        Self { repository }
     }
 
     fn load(&self, did: &Did) -> Result<Vec<JsonValue>, PdsContextError> {
-        match self {
-            Self::Memory(accounts) => Ok(accounts.get(did.as_str()).cloned().unwrap_or_default()),
-            Self::File(repository) => {
-                let persistent = repository.persistent().map_err(|cause| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("preferences state lock failed").with_source(cause),
-                    )
-                })?;
-                let Some(bytes) = persistent.state().account_preferences.get(did.as_str()) else {
-                    return Ok(Vec::new());
-                };
-                let value: JsonValue =
-                    crate::contracts::parse_exact_json_bytes(bytes).map_err(|cause| {
-                        PdsContextError::Internal(
-                            ServerFailure::new("preferences decoding failed").with_source(cause),
-                        )
-                    })?;
-                value
-                    .get("preferences")
-                    .and_then(JsonValue::as_array)
-                    .map(<[JsonValue]>::to_vec)
-                    .ok_or_else(|| internal("stored preferences must be an array"))
-            }
-        }
+        let persistent = self.repository.persistent().map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("preferences state lock failed").with_source(cause),
+            )
+        })?;
+        let Some(bytes) = persistent.get_preferences(did.as_str()).map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("preferences loading failed").with_source(cause),
+            )
+        })?
+        else {
+            return Ok(Vec::new());
+        };
+        let value: JsonValue =
+            crate::contracts::parse_exact_json_bytes(&bytes).map_err(|cause| {
+                PdsContextError::Internal(
+                    ServerFailure::new("preferences decoding failed").with_source(cause),
+                )
+            })?;
+        value
+            .get("preferences")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::to_vec)
+            .ok_or_else(|| internal("stored preferences must be an array"))
     }
 
     pub(crate) fn put(&mut self, did: &Did, preferences: JsonValue) -> Result<(), PdsContextError> {
@@ -86,37 +80,27 @@ impl PreferenceStore {
                 })
                 .cloned(),
         );
-        match self {
-            Self::Memory(accounts) => {
-                accounts.insert(did.as_str().to_owned(), next);
-                Ok(())
-            }
-            Self::File(repository) => {
-                let bytes = serde_json::to_vec(&JsonValue::Obj(vec![(
-                    "preferences".into(),
-                    JsonValue::Arr(next),
-                )]))
-                .map_err(|cause| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("preferences encoding failed").with_source(cause),
-                    )
-                })?;
-                let mut persistent = repository.persistent().map_err(|cause| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("preferences state lock failed").with_source(cause),
-                    )
-                })?;
-                let mut state = persistent.state().clone();
-                state
-                    .account_preferences
-                    .insert(did.as_str().to_owned(), bytes);
-                persistent.replace(state).map_err(|cause| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("preferences persistence failed").with_source(cause),
-                    )
-                })
-            }
-        }
+        let bytes = serde_json::to_vec(&JsonValue::Obj(vec![(
+            "preferences".into(),
+            JsonValue::Arr(next),
+        )]))
+        .map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("preferences encoding failed").with_source(cause),
+            )
+        })?;
+        let persistent = self.repository.persistent().map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("preferences state lock failed").with_source(cause),
+            )
+        })?;
+        persistent
+            .put_preferences(did.as_str(), &bytes)
+            .map_err(|cause| {
+                PdsContextError::Internal(
+                    ServerFailure::new("preferences persistence failed").with_source(cause),
+                )
+            })
     }
 
     pub(crate) fn get(&self, did: &Did) -> Result<JsonValue, PdsContextError> {

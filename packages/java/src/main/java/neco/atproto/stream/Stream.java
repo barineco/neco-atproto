@@ -6,6 +6,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import neco.atproto.adapter.Adapter;
+import neco.atproto.lexicon.Lexicon;
 import neco.atproto.wire.ValuePath;
 import necoherence.semantic.SemanticValues;
 import necoherence.semantic.SemanticValues.ValueRejection;
@@ -15,7 +16,11 @@ public final class Stream {
     private static final BigInteger ERROR_OP = BigInteger.valueOf(-1);
 
     public sealed interface Message permits Event, Error, Ignored {}
-    public record Event(String variant, Drisl.ObjectValue value, String typeId, Object typedValue) implements Message {}
+    public record Event(
+            String variant,
+            Drisl.ObjectValue value,
+            String typeId,
+            Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchema typedValue) implements Message {}
     public record Error(String error, String message) implements Message {}
     public record Ignored(BigInteger op, String t) implements Message {}
     public sealed interface MessageResult permits MessageSuccess, StructuralFailure, SchemaViolation, CodecUnavailable {}
@@ -89,7 +94,9 @@ public final class Stream {
             LinkedHashMap<String, Drisl.Value> tagged = new LinkedHashMap<>(payload.value());
             tagged.put("$type", new Drisl.StringValue(Binary.STREAM_OPERATION + frame.t()));
             try {
-                Object typed = messageCodec.decode(Normalized.dataModelJson(new Drisl.ObjectValue(tagged)));
+                Object decodedMessage = messageCodec.decode(Normalized.dataModelJson(new Drisl.ObjectValue(tagged)));
+                if (!(decodedMessage instanceof Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchema typed))
+                    return new StructuralFailure(failure("message", "invalid_payload", null));
                 return new MessageSuccess(new Event(frame.t(), payload, typeId, typed));
             } catch (ValueRejection rejected) {
                 return new SchemaViolation(ValuePath.components(rejected.path()), SemanticValues.valueConditionTag(rejected.condition()), rejected);

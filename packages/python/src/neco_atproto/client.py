@@ -2,12 +2,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import json
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, TypeAlias
 
 from necoherence import network_effect as ne
+from necoherence.signature_values import ValueFailure
 
 from . import adapter, goals, network_binding, wire
+
+if TYPE_CHECKING:
+    from . import lexicon
+
+    GetProfileOutput: TypeAlias = lexicon.T_app_bsky_actor_getProfile__defs_main_output_schema_eb8a4709049a
+    GetTimelineOutput: TypeAlias = lexicon.T_app_bsky_feed_getTimeline__defs_main_output_schema_734d4d16fb90
+    CreatePostOutput: TypeAlias = lexicon.T_com_atproto_repo_createRecord__defs_main_output_schema_04278fc5fe00
+    GetPostThreadOutput: TypeAlias = lexicon.T_app_bsky_feed_getPostThread__defs_main_output_schema_44b6e84470e9
+else:
+    GetProfileOutput: TypeAlias = Any
+    GetTimelineOutput: TypeAlias = Any
+    CreatePostOutput: TypeAlias = Any
+    GetPostThreadOutput: TypeAlias = Any
+
+_GET_PROFILE_OUTPUT_TYPE = "app.bsky.actor.getProfile@/defs/main/output/schema"
+_GET_TIMELINE_OUTPUT_TYPE = "app.bsky.feed.getTimeline@/defs/main/output/schema"
+_CREATE_POST_OUTPUT_TYPE = "com.atproto.repo.createRecord@/defs/main/output/schema"
+_GET_POST_THREAD_OUTPUT_TYPE = "app.bsky.feed.getPostThread@/defs/main/output/schema"
 
 DEFAULT_BODY_LIMIT = 16 * 1024 * 1024
 _DEFAULT_PROVENANCE = "neco-atproto-python-client@1"
@@ -223,23 +241,51 @@ class AtprotoClient:
         )
         return self.with_session(session), session
 
-    def get_profile(self, actor: str) -> Any:
-        return self.call("app.bsky.actor.getProfile", params={"actor": actor})
+    def _call_typed(
+        self,
+        operation_id: str,
+        type_id: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        body: Any = wire.UNIT,
+        content_type: str | None = None,
+    ) -> Any:
+        raw = self.call(operation_id, params=params, body=body, content_type=content_type)
+        try:
+            return adapter.LEXICON_RUNTIME.decode_exact(type_id, raw)
+        except (ValueFailure, TypeError, ValueError) as error:
+            raise ClientError(
+                "response_shape",
+                f"invalid typed response for {operation_id}: {error}",
+                error,
+            ) from error
 
-    def get_timeline(self, *, limit: int | None = None, cursor: str | None = None) -> Any:
+    def get_profile(self, actor: str) -> GetProfileOutput:
+        return self._call_typed(
+            "app.bsky.actor.getProfile",
+            _GET_PROFILE_OUTPUT_TYPE,
+            params={"actor": actor},
+        )
+
+    def get_timeline(self, *, limit: int | None = None, cursor: str | None = None) -> GetTimelineOutput:
         params: dict[str, Any] = {}
         if limit is not None:
             params["limit"] = limit
         if cursor is not None:
             params["cursor"] = cursor
-        return self.call("app.bsky.feed.getTimeline", params=params)
+        return self._call_typed(
+            "app.bsky.feed.getTimeline",
+            _GET_TIMELINE_OUTPUT_TYPE,
+            params=params,
+        )
 
-    def create_post(self, text: str, *, created_at: str | None = None) -> Any:
+    def create_post(self, text: str, *, created_at: str | None = None) -> CreatePostOutput:
         if self._session is None:
             raise ClientError("missing_session", "authenticated session required for create_post")
         timestamp = created_at if created_at is not None else _utc_rfc3339_now()
-        return self.call(
+        return self._call_typed(
             "com.atproto.repo.createRecord",
+            _CREATE_POST_OUTPUT_TYPE,
             body={
                 "repo": self._session.did,
                 "collection": "app.bsky.feed.post",
@@ -251,11 +297,15 @@ class AtprotoClient:
             },
         )
 
-    def get_post_thread(self, uri: str, *, depth: int | None = None) -> Any:
+    def get_post_thread(self, uri: str, *, depth: int | None = None) -> GetPostThreadOutput:
         params: dict[str, Any] = {"uri": uri}
         if depth is not None:
             params["depth"] = depth
-        return self.call("app.bsky.feed.getPostThread", params=params)
+        return self._call_typed(
+            "app.bsky.feed.getPostThread",
+            _GET_POST_THREAD_OUTPUT_TYPE,
+            params=params,
+        )
 
 
 __all__ = [

@@ -345,7 +345,12 @@ impl IdentityTransport for FixtureResolver {
     }
 }
 
-fn spawn(directory: &Path) -> String {
+fn spawn(
+    directory: &Path,
+) -> (
+    String,
+    neco_atproto_pds::persistent_state::PersistentStateStore,
+) {
     spawn_with_delivery(directory, FixturePlcDirectory::default(), None)
 }
 
@@ -353,7 +358,10 @@ fn spawn_with_delivery(
     directory: &Path,
     plc_directory: FixturePlcDirectory,
     delivery: Option<Arc<dyn neco_atproto_pds::EmailTokenDeliveryPort>>,
-) -> String {
+) -> (
+    String,
+    neco_atproto_pds::persistent_state::PersistentStateStore,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let endpoint = format!(
         "http://127.0.0.1:{}",
@@ -379,8 +387,9 @@ fn spawn_with_delivery(
         builder = builder.email_token_delivery(delivery);
     }
     let app = builder.build_file().expect("production PDS");
+    let durable = app.persistent_state().expect("durable state");
     thread::spawn(move || app.serve_listener(listener).expect("serve"));
-    endpoint
+    (endpoint, durable)
 }
 
 fn request(
@@ -457,16 +466,16 @@ fn json_field(bytes: &[u8], name: &str) -> String {
         .to_owned()
 }
 
-fn persisted_receipts(directory: &Path) -> Vec<serde_json::Value> {
-    let state: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(directory.join("pds-state.json")).expect("state file"),
-    )
-    .expect("state JSON");
-    state["hosting_action_receipts"]
-        .as_object()
-        .expect("hosting_action_receipts map")
-        .iter()
-        .map(|(identity, receipt)| {
+fn persisted_receipts(
+    durable: &neco_atproto_pds::persistent_state::PersistentStateStore,
+) -> Vec<serde_json::Value> {
+    durable
+        .metadata()
+        .list_kv(neco_atproto_pds::storage_ports::TABLE_HOSTING_ACTION_RECEIPTS)
+        .expect("hosting receipts")
+        .into_iter()
+        .map(|(identity, bytes)| {
+            let receipt: serde_json::Value = serde_json::from_slice(&bytes).expect("receipt JSON");
             assert_eq!(
                 receipt
                     .get("action_identity")
@@ -474,7 +483,7 @@ fn persisted_receipts(directory: &Path) -> Vec<serde_json::Value> {
                 Some(identity.as_str()),
                 "receipt map key is its action Identity"
             );
-            receipt.clone()
+            receipt
         })
         .collect()
 }
@@ -546,7 +555,7 @@ fn reuse_and_structure_detections(receipt: &serde_json::Value) -> (usize, usize)
 #[test]
 fn hosting_actions_bind_receipts_through_routes_and_reject_reuse() {
     let directory = tempfile::tempdir().expect("data directory");
-    let endpoint = spawn(directory.path());
+    let (endpoint, durable) = spawn(directory.path());
 
     let (status, account) = post_json(
         &endpoint,
@@ -655,7 +664,7 @@ fn hosting_actions_bind_receipts_through_routes_and_reject_reuse() {
         "",
     );
 
-    let receipts = persisted_receipts(directory.path());
+    let receipts = persisted_receipts(&durable);
     let bound: BTreeSet<String> = receipts
         .iter()
         .map(|receipt| receipt["nsid"].as_str().expect("nsid").to_owned())
@@ -777,7 +786,8 @@ fn plc_email_token_signing_submission_and_identity_event_follow_current_state() 
     let data = tempfile::tempdir().unwrap();
     let directory = FixturePlcDirectory::default();
     let delivery = Arc::new(CapturingEmailTokens::default());
-    let endpoint = spawn_with_delivery(data.path(), directory.clone(), Some(delivery.clone()));
+    let (endpoint, _durable) =
+        spawn_with_delivery(data.path(), directory.clone(), Some(delivery.clone()));
     let created = post_json(
         &endpoint,
         "com.atproto.server.createAccount",
@@ -938,11 +948,16 @@ fn plc_email_token_signing_submission_and_identity_event_follow_current_state() 
     let document = resolver.resolve_did(&did).unwrap();
     let document: serde_json::Value = serde_json::from_slice(document.raw()).unwrap();
     assert_eq!(document["alsoKnownAs"][1], "https://example.test/new-alias");
-    let persisted: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(data.path().join("pds-state.json")).unwrap())
-            .unwrap();
-    let event = persisted["events"].as_array().unwrap().last().unwrap();
-    assert_eq!(event["kind"], "#identity");
+    let log =
+        neco_atproto_pds::event_log::FileEventLogStore::open(data.path().join("events")).unwrap();
+    let events: Vec<neco_atproto_pds::persistent_state::DurableEvent> =
+        neco_atproto_pds::storage_ports::EventLogStore::all_events(&log)
+            .unwrap()
+            .into_iter()
+            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+            .collect();
+    let event = events.last().unwrap();
+    assert_eq!(event.kind(), "#identity");
     let stale = post_json(
         &endpoint,
         "com.atproto.identity.submitPlcOperation",
@@ -986,7 +1001,8 @@ fn identity_delivery_failures_expose_conditions_and_keep_causes_private() {
         fail_delivery: true,
         ..Default::default()
     });
-    let endpoint = spawn_with_delivery(data.path(), FixturePlcDirectory::default(), Some(delivery));
+    let (endpoint, _durable) =
+        spawn_with_delivery(data.path(), FixturePlcDirectory::default(), Some(delivery));
     let created = post_json(
         &endpoint,
         "com.atproto.server.createAccount",
@@ -1115,8 +1131,26 @@ fn recovery_app(
         .build_file()
 }
 
-fn recovery_state(data: &Path) -> neco_atproto_pds::persistent_state::PdsPersistentState {
-    serde_json::from_slice(&std::fs::read(data.join("pds-state.json")).unwrap()).unwrap()
+struct RecoverySnapshot {
+    pending_plc_updates:
+        std::collections::BTreeMap<String, neco_atproto_pds::persistent_state::PendingPlcUpdate>,
+    did_document_receipts: std::collections::BTreeMap<String, Vec<u8>>,
+    events: Vec<neco_atproto_pds::persistent_state::DurableEvent>,
+}
+
+fn recovery_snapshot(
+    store: &neco_atproto_pds::persistent_state::PersistentStateStore,
+) -> RecoverySnapshot {
+    RecoverySnapshot {
+        pending_plc_updates: store.all_pending_plc_updates().unwrap(),
+        did_document_receipts: store.all_did_document_receipts().unwrap(),
+        events: store.all_events().unwrap(),
+    }
+}
+
+fn recovery_state(data: &Path) -> RecoverySnapshot {
+    let store = neco_atproto_pds::persistent_state::PersistentStateStore::open(data).unwrap();
+    recovery_snapshot(&store)
 }
 
 fn run_plc_crash_child(data: &Path, point: &str) {
@@ -1185,7 +1219,6 @@ fn interrupted_plc_updates_reconcile_directory_before_startup_authority_checks()
         let data = tempfile::tempdir().unwrap();
         run_plc_crash_child(data.path(), point);
         let before = recovery_state(data.path());
-        before.validate().unwrap();
         assert_eq!(before.pending_plc_updates.len(), 1);
         let pending = before.pending_plc_updates.values().next().unwrap();
         let did = Did::new(&pending.did).unwrap();
@@ -1201,8 +1234,7 @@ fn interrupted_plc_updates_reconcile_directory_before_startup_authority_checks()
         );
         let endpoint = std::fs::read_to_string(data.path().join("endpoint")).unwrap();
         let app = recovery_app(data.path(), &endpoint, &directory).unwrap();
-        let after = recovery_state(data.path());
-        after.validate().unwrap();
+        let after = recovery_snapshot(&app.persistent_state().unwrap());
         assert!(after.pending_plc_updates.is_empty());
         let authority: serde_json::Value =
             serde_json::from_slice(&after.did_document_receipts[did.as_str()]).unwrap();
@@ -1226,8 +1258,11 @@ fn interrupted_plc_updates_reconcile_directory_before_startup_authority_checks()
             assert_eq!(after.did_document_receipts, before.did_document_receipts);
         }
         drop(app);
-        let _reopened = recovery_app(data.path(), &endpoint, &directory).unwrap();
-        assert_eq!(recovery_state(data.path()).events, after.events);
+        let reopened = recovery_app(data.path(), &endpoint, &directory).unwrap();
+        assert_eq!(
+            recovery_snapshot(&reopened.persistent_state().unwrap()).events,
+            after.events
+        );
     }
 }
 

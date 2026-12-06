@@ -159,10 +159,22 @@ describe('strict DRISL encoding and frame fields', () => {
 
 describe('stream dispatch and AT data model', () => {
   test('converts bytes and blessed CID links to AT JSON', () => {
-    const payload = join(Uint8Array.of(0xa3), cbor('blob'), cbor(Uint8Array.of(0xfb, 0xff, 0x00)), cbor('link'), link(cid), cbor('name'), cbor('FutureInfo'));
-    expect(normalizeMessage(decodeMessage(frame(1, '#info', payload)))).toEqual({ kind: 'message', variant: '#info', value: {
-      blob: { $bytes: '+/8A' }, link: { $link: 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }, name: 'FutureInfo',
+    const payload = join(Uint8Array.of(0xa4), cbor('blob'), cbor(Uint8Array.of(0xfb, 0xff, 0x00)), cbor('link'), link(cid), cbor('name'), cbor('FutureInfo'), cbor('short'), cbor(Uint8Array.of(0xff, 0x00)));
+    const decoded = decodeMessage(frame(1, '#info', payload));
+    expect(decoded.kind).toBe('message');
+    if (decoded.kind === 'message') {
+      expect(decoded.value.branch).toBe('com.atproto.sync.subscribeRepos#info');
+      if (decoded.value.branch === 'com.atproto.sync.subscribeRepos#info') {
+        expect(decoded.value.value.name).toBe('FutureInfo');
+      }
+    }
+    expect(normalizeMessage(decoded)).toEqual({ kind: 'message', variant: '#info', value: {
+      blob: { $bytes: '+/8A' }, link: { $link: 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }, name: 'FutureInfo', short: { $bytes: '/wA' },
     } });
+  });
+  test('restores original $type when present and omits when absent', () => {
+    const tagged = decodeMessage(frame(1, '#info', cbor({ $type: 'custom.original#tag', name: 'FutureInfo' })));
+    expect(normalizeMessage(tagged)).toEqual({ kind: 'message', variant: '#info', value: { $type: 'custom.original#tag', name: 'FutureInfo' } });
   });
   test('preserves signed64 integers without floating-point rounding', () => {
     const payload = cbor({ name: 'FutureInfo', low: -(1n << 63n), high: (1n << 63n) - 1n });

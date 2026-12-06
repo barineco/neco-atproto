@@ -8,10 +8,10 @@ Shared XRPC server abstraction layer for AT Protocol (Rust 1.88+): routing trait
 
 ```toml
 [dependencies]
-neco-atproto-server-core = "0.2"
+neco-atproto-server-core = "0.3"
 
 # Enable embedded HTTP and WebSocket host
-neco-atproto-server-core = { version = "0.2", features = ["host-adapter"] }
+neco-atproto-server-core = { version = "0.3", features = ["host-adapter"] }
 ```
 
 ## Usage

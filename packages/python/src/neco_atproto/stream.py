@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Generic, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
 
 from . import adapter
 from necoherence.signature_values import ABSENT, ValueFailure, decode_wire_json
 
 from .drisl import CidLink, DecodeFailure, DrislValue, decode_drisl, decode_prefix, failure, normalize_drisl, normalize_failure
+
+if TYPE_CHECKING:
+    from . import lexicon
+
+    SubscribeReposPayload: TypeAlias = lexicon.T_com_atproto_sync_subscribeRepos__defs_main_message_schema_156df23fb41a
+else:
+    SubscribeReposPayload: TypeAlias = Any
 
 
 _OPERATION = "com.atproto.sync.subscribeRepos"
@@ -116,7 +123,7 @@ def _data_model(value: DrislValue) -> DecodeFailure | None:
     return None
 
 
-def decode_message(frame: RawStreamFrame) -> SubscribeReposMessage | ErrorFrame | IgnoredFrame | MessageFailure:
+def decode_message(frame: RawStreamFrame) -> SubscribeReposMessage[SubscribeReposPayload] | ErrorFrame | IgnoredFrame | MessageFailure:
     payload = decode_drisl(frame.payload, operation=_OPERATION, phase="message")
     if isinstance(payload, DecodeFailure):
         return MessageStructuralFailure(payload)

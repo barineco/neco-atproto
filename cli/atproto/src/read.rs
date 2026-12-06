@@ -3,7 +3,6 @@ use crate::{
     session_store::FileSessionStore,
 };
 use neco_atproto::{lexicon, sdk, Client, RouteRole};
-use necoherence::exact_json::JsonValue;
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -53,9 +52,7 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
                             &client,
                             context,
                             lexicon::app_bsky_actor_getProfile__defs_main_parameters {
-                                actor: Some(JsonValue::Str(
-                                    actor.clone().unwrap_or_else(|| did.to_owned()),
-                                )),
+                                actor: actor.clone().unwrap_or_else(|| did.to_owned()),
                                 extras: vec![],
                             },
                         )?
@@ -67,8 +64,8 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
                             context,
                             lexicon::app_bsky_feed_getTimeline__defs_main_parameters {
                                 algorithm: None,
-                                cursor: cursor.clone().map(JsonValue::Str),
-                                limit: limit.map(|value| JsonValue::Num(value.into())),
+                                cursor: cursor.clone(),
+                                limit: limit.map(Into::into),
                                 extras: vec![],
                             },
                         )?
@@ -79,8 +76,8 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
                             &client,
                             context,
                             lexicon::app_bsky_feed_getPostThread__defs_main_parameters {
-                                uri: Some(JsonValue::Str(uri.clone())),
-                                depth: depth.map(|value| JsonValue::Num(value.into())),
+                                uri: uri.clone(),
+                                depth: depth.map(Into::into),
                                 parentHeight: None,
                                 extras: vec![],
                             },
@@ -91,8 +88,8 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
                         &client,
                         context,
                         lexicon::app_bsky_notification_listNotifications__defs_main_parameters {
-                            cursor: cursor.clone().map(JsonValue::Str),
-                            limit: limit.map(|value| JsonValue::Num(value.into())),
+                            cursor: cursor.clone(),
+                            limit: limit.map(Into::into),
                             priority: None,
                             reasons: None,
                             seenAt: None,

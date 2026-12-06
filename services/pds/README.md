@@ -2,15 +2,15 @@
 
 [日本語](README-ja.md) | [Project overview](../../README.md)
 
-AT Protocol Personal Data Server (PDS) in Rust (Rust 1.88+) with Argon2id/JWT authentication, signed repositories, blobs, schema v6 durable storage, crash-recoverable journals, PLC directory integration, and WebSocket firehose replay.
+AT Protocol Personal Data Server (PDS) in Rust (Rust 1.88+) with Argon2id/JWT authentication, signed repositories, external sharded blobs, schema v7 4-domain durable storage, crash-recoverable journals, PLC directory integration, and WebSocket firehose replay.
 
-See [docs/pds.md](../../docs/pds.md) (Japanese) for the full endpoint table, storage schema v6 layout, firehose cursor rules, repository import limits, and PLC update flows.
+See [docs/pds.md](../../docs/pds.md) (Japanese) for the full endpoint table, storage schema v7 4-domain layout, firehose cursor rules, repository import limits, and PLC update flows.
 
 ## Installation
 
 ```toml
 [dependencies]
-neco-atproto-pds = "0.2"
+neco-atproto-pds = "0.3"
 ```
 
 ## Usage
@@ -32,6 +32,16 @@ running.stop_handle().request_stop()?;
 running.join()?;
 ```
 
+### Local OAuth interactive demo
+
+Run the bundled loopback demo to start a local PDS with a pre-created account and a browser-driven OAuth client:
+
+```sh
+cargo run -p neco-atproto-pds --example local_oauth_demo
+```
+
+Open the printed URL in a browser to sign in, approve consent, exchange DPoP-bound tokens, and create a repository record.
+
 ### Production construction
 
 For production deployments, configure `PdsBuilder::new` with these dependencies and call `build_file()`:
@@ -46,12 +56,14 @@ See [Docker PDS](docker/README.md) for a ready-to-run container binary.
 
 | Item | Role |
 |---|---|
-| `PdsBuilder`, `PdsApp` | Builds and serves HTTP XRPC routes, well-known DID lookup, and firehose |
+| `PdsBuilder`, `PdsApp` | Builds and serves HTTP XRPC routes, admin and health endpoints, OAuth authorization server endpoints, well-known DID lookup, and firehose |
+| `admin` | Fail-closed Basic-authenticated admin API, `/xrpc/_health`, atomic invite code lifecycle, account status administration, and server stats |
+| `oauth` | OAuth authorization server metadata, DPoP proof and nonce validation, loopback client checks, and token lifecycle |
 | `LocalPdsRuntime`, `StopHandle` | Local development PDS lifecycle and graceful shutdown |
 | `signing::FileRepositoryKeyPort` | Per-account repository signing key storage port |
 | `plc_directory::TransportPlcDirectoryPort` | PLC directory submission and audit-log transport port |
 | `EmailTokenDeliveryPort` | 15-minute one-use token delivery for account deletion and PLC signatures |
-| `persistent_state::PdsPersistentState` | Schema v6 atomic file storage, crash-recovery journals, and retention |
+| `persistent_state::PersistentStateStore` | Schema v7 4-domain durable storage, crash-recovery journals, and retention |
 | `hosting::HostingActionReceipt` | Account lifecycle administration and receipted hosting actions |
 | `inactive_import`, `firehose` | Staged CAR repository import (up to 32 MiB) and cursor replay |
 

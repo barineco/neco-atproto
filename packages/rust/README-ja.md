@@ -8,7 +8,7 @@ AT Protocol 向けのライブラリ専用 Rust SDK です。薄い HTTP クラ�
 
 ```toml
 [dependencies]
-neco-atproto = "0.2"
+neco-atproto = "0.3"
 ```
 
 ## クイックスタート
@@ -58,7 +58,6 @@ use neco_atproto::{
     xrpc_http_configuration, Client, ExecutionContext, RouteRole, RouteSelection,
 };
 use neco_atproto_xrpc::HttpHostAdapter;
-use necoherence::exact_json::JsonValue;
 
 let client = Client::new()?;
 let endpoint = "https://public.api.bsky.app";
@@ -66,7 +65,7 @@ let route = RouteSelection::new(endpoint, RouteRole::PublicAppView)?;
 let mut executor = HttpHostAdapter::new(endpoint, "example", xrpc_http_configuration());
 let mut ctx = ExecutionContext::anonymous(route, &mut executor)?;
 let params = app_bsky_actor_getProfile__defs_main_parameters {
-    actor: Some(JsonValue::Str("bsky.app".to_owned())),
+    actor: "bsky.app".to_owned(),
     extras: vec![],
 };
 let response = get_profile(&client, &mut ctx, params)?;

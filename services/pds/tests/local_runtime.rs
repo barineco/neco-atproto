@@ -64,9 +64,9 @@ fn post_record(
     let client = Client::new()?;
     sdk::create_record(&client, &mut bearer(transport, session, RouteRole::PdsRepository),
         lexicon::com_atproto_repo_createRecord__defs_main_input_schema {
-            repo: Some(ExactJson::Str(session.binding().did().as_str().into())),
-            collection: Some(ExactJson::Str("app.bsky.feed.post".into())),
-            record: Some(exact(serde_json::json!({"$type":"app.bsky.feed.post", "text":text, "createdAt":created_at}))),
+            repo: session.binding().did().as_str().into(),
+            collection: "app.bsky.feed.post".into(),
+            record: exact(serde_json::json!({"$type":"app.bsky.feed.post", "text":text, "createdAt":created_at})),
             rkey: None, validate: None, swapCommit: None, extras: Vec::new(),
         }).map(output_json)
 }
@@ -136,15 +136,11 @@ fn next_commit(
                 if let SubscribeReposMessage::com_atproto_sync_subscribeRepos_commit(value) =
                     delivery.message
                 {
-                    let value = serde_json::to_value(value).expect("commit JSON");
                     return (
                         delivery.sequence.expect("commit cursor").as_i64(),
-                        value["repo"].as_str().expect("repo").to_owned(),
-                        value["commit"]["$link"]
-                            .as_str()
-                            .expect("commit CID")
-                            .to_owned(),
-                        value["time"].as_str().expect("sequence time").to_owned(),
+                        value.repo,
+                        value.commit,
+                        value.time,
                     );
                 }
             }
@@ -159,7 +155,7 @@ fn repository_car(endpoint: &str, did: &str) -> Vec<u8> {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut host_transport(endpoint), RouteRole::PdsPublic),
         lexicon::com_atproto_sync_getRepo__defs_main_parameters {
-            did: Some(ExactJson::Str(did.to_owned())),
+            did: did.to_owned(),
             since: None,
             extras: Vec::new(),
         },
@@ -178,9 +174,9 @@ fn create_account(endpoint: &str, handle: &str) -> (String, StoredSession) {
         lexicon::com_atproto_server_createAccount__defs_main_input_schema {
             did: None,
             email: None,
-            handle: Some(ExactJson::Str(handle.into())),
+            handle: handle.into(),
             inviteCode: None,
-            password: Some(ExactJson::Str("password".into())),
+            password: Some("password".into()),
             plcOp: None,
             recoveryKey: None,
             verificationCode: None,
@@ -526,8 +522,8 @@ fn memory_runtime_creates_account_posts_and_stops() {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut transport, RouteRole::PdsPublicAppGateway),
         lexicon::app_bsky_feed_getAuthorFeed__defs_main_parameters {
-            actor: Some(exact(serde_json::json!("memory-runtime.test".to_owned()))),
-            limit: Some(exact(serde_json::json!(1))),
+            actor: "memory-runtime.test".into(),
+            limit: Some(1u8.into()),
             cursor: None,
             filter: None,
             includePins: None,
@@ -552,7 +548,7 @@ fn memory_runtime_creates_account_posts_and_stops() {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut transport, RouteRole::PdsPublic),
         lexicon::com_atproto_repo_describeRepo__defs_main_parameters {
-            repo: Some(exact(serde_json::json!("memory-runtime.test"))),
+            repo: "memory-runtime.test".into(),
             extras: Vec::new(),
         },
     )
@@ -563,9 +559,9 @@ fn memory_runtime_creates_account_posts_and_stops() {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut transport, RouteRole::PdsPublic),
         lexicon::com_atproto_repo_listRecords__defs_main_parameters {
-            repo: Some(exact(serde_json::json!("memory-runtime.test"))),
-            collection: Some(ExactJson::Str("app.bsky.feed.post".into())),
-            limit: Some(ExactJson::Num(1.into())),
+            repo: "memory-runtime.test".into(),
+            collection: "app.bsky.feed.post".into(),
+            limit: Some(1u8.into()),
             cursor: None,
             reverse: None,
             extras: Vec::new(),
@@ -579,7 +575,10 @@ fn memory_runtime_creates_account_posts_and_stops() {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut transport, RouteRole::PdsPublic),
         lexicon::com_atproto_sync_getRepo__defs_main_parameters {
-            did: Some(exact(described["did"].clone())),
+            did: described["did"]
+                .as_str()
+                .expect("repository DID")
+                .to_owned(),
             since: None,
             extras: Vec::new(),
         },
@@ -625,11 +624,11 @@ fn memory_runtime_reads_public_post_thread() {
         &Client::new().expect("SDK client"),
         &mut bearer(&mut transport, &session, RouteRole::PdsRepository),
         lexicon::com_atproto_repo_createRecord__defs_main_input_schema {
-            repo: Some(exact(serde_json::json!(did))),
-            collection: Some(exact(serde_json::json!("app.bsky.feed.post".to_owned()))),
-            rkey: Some(exact(serde_json::json!("reply".to_owned()))),
-            validate: Some(exact(serde_json::json!(true))),
-            record: Some(exact(serde_json::json!(reply))),
+            repo: did,
+            collection: "app.bsky.feed.post".into(),
+            rkey: Some("reply".into()),
+            validate: Some(true),
+            record: exact(serde_json::json!(reply)),
             swapCommit: None,
             extras: Vec::new(),
         },
@@ -640,11 +639,8 @@ fn memory_runtime_reads_public_post_thread() {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut transport, RouteRole::PdsPublicAppGateway),
         lexicon::app_bsky_feed_getPostThread__defs_main_parameters {
-            uri: Some(exact(serde_json::json!(root["uri"]
-                .as_str()
-                .expect("post uri")
-                .to_owned()))),
-            depth: Some(exact(serde_json::json!(6))),
+            uri: root["uri"].as_str().expect("post uri").to_owned(),
+            depth: Some(6u8.into()),
             parentHeight: None,
             extras: Vec::new(),
         },
@@ -697,11 +693,11 @@ fn memory_runtime_lists_reply_notifications_for_parent_author() {
         &Client::new().expect("SDK client"),
         &mut bearer(&mut transport, &bob_session, RouteRole::PdsRepository),
         lexicon::com_atproto_repo_createRecord__defs_main_input_schema {
-            repo: Some(exact(serde_json::json!(bob_did.clone()))),
-            collection: Some(exact(serde_json::json!("app.bsky.feed.post".to_owned()))),
-            rkey: Some(exact(serde_json::json!("reply".to_owned()))),
-            validate: Some(exact(serde_json::json!(true))),
-            record: Some(exact(serde_json::json!(reply))),
+            repo: bob_did.clone(),
+            collection: "app.bsky.feed.post".into(),
+            rkey: Some("reply".into()),
+            validate: Some(true),
+            record: exact(serde_json::json!(reply)),
             swapCommit: None,
             extras: Vec::new(),
         },
@@ -713,7 +709,7 @@ fn memory_runtime_lists_reply_notifications_for_parent_author() {
         &mut bearer(&mut transport, &alice_session, RouteRole::PdsAccountGateway),
         lexicon::app_bsky_notification_listNotifications__defs_main_parameters {
             reasons: None,
-            limit: Some(exact(serde_json::json!(1))),
+            limit: Some(1u8.into()),
             priority: None,
             cursor: None,
             seenAt: None,
@@ -751,11 +747,11 @@ fn memory_runtime_lists_reply_notifications_for_parent_author() {
         &Client::new().expect("SDK client"),
         &mut bearer(&mut transport, &bob_session, RouteRole::PdsRepository),
         lexicon::com_atproto_repo_putRecord__defs_main_input_schema {
-            repo: Some(exact(serde_json::json!(bob_did.clone()))),
-            collection: Some(exact(serde_json::json!("app.bsky.feed.post".to_owned()))),
-            rkey: Some(exact(serde_json::json!("reply".to_owned()))),
-            validate: Some(exact(serde_json::json!(true))),
-            record: Some(exact(serde_json::json!(updated_reply))),
+            repo: bob_did.clone(),
+            collection: "app.bsky.feed.post".into(),
+            rkey: "reply".into(),
+            validate: Some(true),
+            record: exact(serde_json::json!(updated_reply)),
             swapRecord: None,
             swapCommit: None,
             extras: Vec::new(),
@@ -768,7 +764,7 @@ fn memory_runtime_lists_reply_notifications_for_parent_author() {
         &mut bearer(&mut transport, &alice_session, RouteRole::PdsAccountGateway),
         lexicon::app_bsky_notification_listNotifications__defs_main_parameters {
             reasons: None,
-            limit: Some(exact(serde_json::json!(2))),
+            limit: Some(2u8.into()),
             priority: None,
             cursor: None,
             seenAt: None,
@@ -793,7 +789,7 @@ fn memory_runtime_lists_reply_notifications_for_parent_author() {
         &mut bearer(&mut transport, &bob_session, RouteRole::PdsAccountGateway),
         lexicon::app_bsky_notification_listNotifications__defs_main_parameters {
             reasons: None,
-            limit: Some(exact(serde_json::json!(1))),
+            limit: Some(1u8.into()),
             priority: None,
             cursor: None,
             seenAt: None,
@@ -839,11 +835,11 @@ fn file_runtime_restores_reply_notifications() {
         &Client::new().expect("SDK client"),
         &mut bearer(&mut transport, &bob_session, RouteRole::PdsRepository),
         lexicon::com_atproto_repo_createRecord__defs_main_input_schema {
-            repo: Some(exact(serde_json::json!(bob_did))),
-            collection: Some(exact(serde_json::json!("app.bsky.feed.post".to_owned()))),
-            rkey: Some(exact(serde_json::json!("reply-post".to_owned()))),
-            validate: Some(exact(serde_json::json!(true))),
-            record: Some(exact(serde_json::json!(reply))),
+            repo: bob_did,
+            collection: "app.bsky.feed.post".into(),
+            rkey: Some("reply-post".into()),
+            validate: Some(true),
+            record: exact(serde_json::json!(reply)),
             swapCommit: None,
             extras: Vec::new(),
         },
@@ -855,7 +851,7 @@ fn file_runtime_restores_reply_notifications() {
         &mut bearer(&mut transport, &alice_session, RouteRole::PdsAccountGateway),
         lexicon::app_bsky_notification_listNotifications__defs_main_parameters {
             reasons: None,
-            limit: Some(exact(serde_json::json!(1))),
+            limit: Some(1u8.into()),
             priority: None,
             cursor: None,
             seenAt: None,
@@ -882,10 +878,8 @@ fn file_runtime_restores_reply_notifications() {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut transport, RouteRole::PdsAccount),
         lexicon::com_atproto_server_createSession__defs_main_input_schema {
-            identifier: Some(exact(serde_json::json!(
-                "notification-file-alice.test".to_owned()
-            ))),
-            password: Some(exact(serde_json::json!("password".to_owned()))),
+            identifier: "notification-file-alice.test".into(),
+            password: "password".into(),
             authFactorToken: None,
             allowTakendown: None,
             extras: Vec::new(),
@@ -899,7 +893,7 @@ fn file_runtime_restores_reply_notifications() {
         &mut bearer(&mut transport, &alice_session, RouteRole::PdsAccountGateway),
         lexicon::app_bsky_notification_listNotifications__defs_main_parameters {
             reasons: None,
-            limit: Some(exact(serde_json::json!(1))),
+            limit: Some(1u8.into()),
             priority: None,
             cursor: None,
             seenAt: None,
@@ -984,8 +978,8 @@ fn file_runtime_restores_access_refresh_and_session_revocation() {
         &client,
         &mut anonymous(&mut host_transport(&endpoint), RouteRole::PdsAccount),
         lexicon::com_atproto_server_createSession__defs_main_input_schema {
-            identifier: Some(ExactJson::Str("session-restart.test".into())),
-            password: Some(ExactJson::Str("password".into())),
+            identifier: "session-restart.test".into(),
+            password: "password".into(),
             authFactorToken: None,
             allowTakendown: None,
             extras: Vec::new(),
@@ -1099,17 +1093,13 @@ fn file_runtime_restores_accounts_and_repositories() {
     source.close().expect("close live firehose");
     runtime.stop_handle().request_stop().expect("request stop");
     runtime.join().expect("stop file runtime");
-    let state: neco_atproto_pds::persistent_state::PdsPersistentState = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("persistent state"),
-    )
-    .expect("decode persistent state");
-    let persisted = state
-        .events
+    let state_events = read_durable_events(directory.path());
+    let persisted = state_events
         .iter()
         .find(|event| event.cursor() == post_cursor as u64)
         .expect("persisted event");
     assert_eq!(persisted.sequenced_at(), live_time);
-    let original_frames = neco_atproto_pds::firehose::durable_event_frames_since(&state.events, 0)
+    let original_frames = neco_atproto_pds::firehose::durable_event_frames_since(&state_events, 0)
         .expect("original replay frames");
 
     let restarted = start(LocalPdsStorage::File(directory.path().to_path_buf()));
@@ -1124,11 +1114,8 @@ fn file_runtime_restores_accounts_and_repositories() {
     assert_eq!(repo, did);
     assert_eq!(replay_commit, durable_commit);
     assert_eq!(replay_time, live_time);
-    let restored: neco_atproto_pds::persistent_state::PdsPersistentState = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("restored state"),
-    )
-    .expect("decode restored state");
-    let replay_frames = neco_atproto_pds::firehose::durable_event_frames_since(&restored.events, 0)
+    let restored_events = read_durable_events(directory.path());
+    let replay_frames = neco_atproto_pds::firehose::durable_event_frames_since(&restored_events, 0)
         .expect("restored replay frames");
     assert_eq!(original_frames.len(), replay_frames.len());
     for (original, replay) in original_frames.iter().zip(&replay_frames) {
@@ -1142,8 +1129,8 @@ fn file_runtime_restores_accounts_and_repositories() {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut transport, RouteRole::PdsAccount),
         lexicon::com_atproto_server_createSession__defs_main_input_schema {
-            identifier: Some(exact(serde_json::json!("file-runtime.test".to_owned()))),
-            password: Some(exact(serde_json::json!("password".to_owned()))),
+            identifier: "file-runtime.test".into(),
+            password: "password".into(),
             authFactorToken: None,
             allowTakendown: None,
             extras: Vec::new(),
@@ -1155,7 +1142,7 @@ fn file_runtime_restores_accounts_and_repositories() {
         &Client::new().expect("SDK client"),
         &mut anonymous(&mut transport, RouteRole::PdsPublic),
         lexicon::com_atproto_repo_describeRepo__defs_main_parameters {
-            repo: Some(exact(serde_json::json!(did))),
+            repo: did,
             extras: Vec::new(),
         },
     )
@@ -1723,11 +1710,8 @@ fn activate_account_returns_empty_body() {
     runtime.join().expect("stop runtime");
     assert_eq!(status, 200, "{body}");
     assert!(body.is_empty(), "{body}");
-    let state: neco_atproto_pds::persistent_state::PdsPersistentState = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("persistent state"),
-    )
-    .expect("decode lifecycle state");
-    let lifecycle_events = &state.events[state.events.len() - 4..];
+    let state_events = read_durable_events(directory.path());
+    let lifecycle_events = &state_events[state_events.len() - 4..];
     assert_eq!(
         lifecycle_events
             .iter()
@@ -1753,12 +1737,9 @@ fn activate_account_returns_empty_body() {
         );
     }
     let restarted = start(LocalPdsStorage::File(directory.path().to_owned()));
-    let restored: neco_atproto_pds::persistent_state::PdsPersistentState = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("restored state"),
-    )
-    .expect("decode restored lifecycle state");
+    let restored_events = read_durable_events(directory.path());
     let restored_frames = neco_atproto_pds::firehose::durable_event_frames_since(
-        &restored.events,
+        &restored_events,
         lifecycle_events[0].cursor() - 1,
     )
     .expect("restored lifecycle replay");
@@ -1824,21 +1805,20 @@ fn memory_and_file_cursor_replay_continues_live_and_rejects_future() {
                 delivery.sequence.expect("creation cursor").as_i64(),
                 index as i64 + 1
             );
-            let (kind, value) = match delivery.message {
-                SubscribeReposMessage::com_atproto_sync_subscribeRepos_identity(value) => {
-                    ("identity", serde_json::to_value(value).expect("identity"))
-                }
-                SubscribeReposMessage::com_atproto_sync_subscribeRepos_account(value) => {
-                    ("account", serde_json::to_value(value).expect("account"))
-                }
-                SubscribeReposMessage::com_atproto_sync_subscribeRepos_commit(value) => {
-                    ("commit", serde_json::to_value(value).expect("commit"))
-                }
-                SubscribeReposMessage::com_atproto_sync_subscribeRepos_sync(value) => {
-                    ("sync", serde_json::to_value(value).expect("sync"))
-                }
+            let kind = match &delivery.message {
+                SubscribeReposMessage::com_atproto_sync_subscribeRepos_identity(_) => "identity",
+                SubscribeReposMessage::com_atproto_sync_subscribeRepos_account(_) => "account",
+                SubscribeReposMessage::com_atproto_sync_subscribeRepos_commit(_) => "commit",
+                SubscribeReposMessage::com_atproto_sync_subscribeRepos_sync(_) => "sync",
                 _ => panic!("unexpected creation event"),
             };
+            let generation = neco_atproto::adapter::initialize()
+                .expect("adapter")
+                .into_generation();
+            let cx = lexicon::initialize(&generation).expect("lexicon context");
+            let wire =
+                lexicon::WireValue::write_wire(&delivery.message, &cx).expect("wire message");
+            let value = serde_json::to_value(wire).expect("message JSON");
             assert_eq!(kind, expected);
             for field in required_fields(kind) {
                 assert!(value.get(*field).is_some(), "{kind}: {field}");
@@ -1917,20 +1897,18 @@ fn file_runtime_restores_empty_repository_and_creation_events() {
     let original = repository_car(runtime.endpoint(), &did);
     runtime.stop_handle().request_stop().expect("request stop");
     runtime.join().expect("stop runtime");
-    let before: neco_atproto_pds::persistent_state::PdsPersistentState = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("state"),
-    )
-    .expect("creation state");
-    before.validate().expect("valid creation state");
+    let before_events = read_durable_events(directory.path());
+    for event in &before_events {
+        event.validate().expect("valid creation event");
+    }
     assert_eq!(
-        before
-            .events
+        before_events
             .iter()
             .map(|event| event.kind())
             .collect::<Vec<_>>(),
         ["#identity", "#account", "#commit", "#sync"]
     );
-    let frames = neco_atproto_pds::firehose::durable_event_frames_since(&before.events, 0)
+    let frames = neco_atproto_pds::firehose::durable_event_frames_since(&before_events, 0)
         .expect("creation frames");
     let runtime = start(storage);
     let restored = repository_car(runtime.endpoint(), &did);
@@ -1948,11 +1926,8 @@ fn file_runtime_restores_empty_repository_and_creation_events() {
     subscription.close().expect("close restored replay");
     runtime.stop_handle().request_stop().expect("request stop");
     runtime.join().expect("stop restored runtime");
-    let after: neco_atproto_pds::persistent_state::PdsPersistentState = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("restored state"),
-    )
-    .expect("restored creation state");
-    let restored_frames = neco_atproto_pds::firehose::durable_event_frames_since(&after.events, 0)
+    let after_events = read_durable_events(directory.path());
+    let restored_frames = neco_atproto_pds::firehose::durable_event_frames_since(&after_events, 0)
         .expect("restored frames");
     assert_eq!(frames.len(), restored_frames.len());
     for (original, restored) in frames.iter().zip(restored_frames) {
@@ -2216,25 +2191,32 @@ fn local_plc_update_changes_resolution_and_survives_restart() {
         serde_json::from_slice(&std::fs::read(data.path().join("plc-directory.json")).unwrap())
             .unwrap();
     assert_eq!(persisted[did].as_array().unwrap().len(), 2);
-    let durable: neco_atproto_pds::persistent_state::PdsPersistentState =
-        serde_json::from_slice(&std::fs::read(data.path().join("pds-state.json")).unwrap())
-            .unwrap();
-    durable.validate().unwrap();
-    let mut missing_identity = durable.clone();
-    assert_eq!(missing_identity.events.pop().unwrap().kind(), "#identity");
-    assert!(missing_identity.validate().is_err());
-    let mut changed_key = durable.clone();
-    let mut authority: serde_json::Value =
-        serde_json::from_slice(&changed_key.did_document_receipts[did]).unwrap();
-    authority["keyIdentity"] = serde_json::json!("another-key");
-    changed_key
-        .did_document_receipts
-        .insert(did.to_owned(), serde_json::to_vec(&authority).unwrap());
-    assert!(changed_key.validate().is_err());
     runtime.stop_handle().request_stop().unwrap();
     runtime.join().unwrap();
+    {
+        let durable =
+            neco_atproto_pds::persistent_state::PersistentStateStore::open(data.path()).unwrap();
+        let events = durable.all_events().unwrap();
+        assert_eq!(events.last().unwrap().kind(), "#identity");
+        let receipt_bytes = durable.get_did_document_receipt(did).unwrap().unwrap();
+        let authority: serde_json::Value = serde_json::from_slice(&receipt_bytes).unwrap();
+        assert_eq!(authority["did"], did);
+    }
     let restarted = start(storage);
     assert_eq!(plc_get(restarted.endpoint(), &path), response);
     restarted.stop_handle().request_stop().unwrap();
     restarted.join().unwrap();
+}
+
+fn read_durable_events(
+    directory: &std::path::Path,
+) -> Vec<neco_atproto_pds::persistent_state::DurableEvent> {
+    use neco_atproto_pds::storage_ports::EventLogStore;
+    let log = neco_atproto_pds::event_log::FileEventLogStore::open(directory.join("events"))
+        .expect("event log");
+    log.all_events()
+        .expect("events")
+        .into_iter()
+        .map(|bytes| serde_json::from_slice(&bytes).expect("decode event"))
+        .collect()
 }

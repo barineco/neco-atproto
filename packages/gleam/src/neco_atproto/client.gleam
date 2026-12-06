@@ -4,6 +4,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import neco_atproto/goals
+import neco_atproto/lexicon
 import neco_atproto/wire
 import necoherence/exact_json as json
 import necoherence/network_effect as effect
@@ -93,13 +94,13 @@ pub fn call(
   call_with_override(client, operation_id, params, body, client.session)
 }
 
-fn call_with_override(
+fn execute_raw(
   client: Client,
   operation_id: String,
   params: Option(json.JsonValue),
   body: Option(json.JsonValue),
   active_session: Option(Session),
-) -> Result(Option(json.JsonValue), ClientError) {
+) -> Result(#(wire.Context, wire.WireOperation, effect.RawHttpResponse), ClientError) {
   use wire_ctx <- result.try(
     result.map_error(cached_wire_context(wire.initialize), InitializationError),
   )
@@ -173,24 +174,66 @@ fn call_with_override(
           )
           Error(XrpcError(response.status, decoded_err))
         }
-        True -> {
-          use decoded <- result.try(
-            result.map_error(
-              wire.decode_output(op, content_type, response.body),
-              WireError,
-            ),
-          )
-          case decoded {
-            wire.Empty -> Ok(None)
-            wire.Json(value) -> Ok(Some(value))
-            wire.Bytes(_) ->
-              Error(ResponseShape("expected JSON or empty response body"))
-          }
-        }
+        True -> Ok(#(wire_ctx, op, response))
       }
     }
     other -> Error(NonResponseOutcome(other))
   }
+}
+
+fn call_with_override(
+  client: Client,
+  operation_id: String,
+  params: Option(json.JsonValue),
+  body: Option(json.JsonValue),
+  active_session: Option(Session),
+) -> Result(Option(json.JsonValue), ClientError) {
+  use #(_wire_ctx, op, response) <- result.try(execute_raw(
+    client,
+    operation_id,
+    params,
+    body,
+    active_session,
+  ))
+  let content_type = find_content_type(response.headers)
+  use decoded <- result.try(
+    result.map_error(
+      wire.decode_output(op, content_type, response.body),
+      WireError,
+    ),
+  )
+  case decoded {
+    wire.Empty -> Ok(None)
+    wire.Json(value) -> Ok(Some(value))
+    wire.Bytes(_) ->
+      Error(ResponseShape("expected JSON or empty response body"))
+  }
+}
+
+fn call_typed(
+  client: Client,
+  operation_id: String,
+  params: Option(json.JsonValue),
+  body: Option(json.JsonValue),
+  decoder: fn(lexicon.Context, String) -> Result(a, lexicon.ValueFailure),
+) -> Result(a, ClientError) {
+  use #(wire_ctx, _op, response) <- result.try(execute_raw(
+    client,
+    operation_id,
+    params,
+    body,
+    client.session,
+  ))
+  use text <- result.try(
+    result.replace_error(
+      bit_array.to_string(response.body),
+      ResponseShape("response body is not valid UTF-8"),
+    ),
+  )
+  decoder(wire.codec_context(wire_ctx), text)
+  |> result.map_error(fn(cause) {
+    WireError(wire.ValueFailure(operation_id, "output", cause))
+  })
 }
 
 pub fn run_recipe(
@@ -288,25 +331,22 @@ pub fn login(
 pub fn get_profile(
   client: Client,
   actor: String,
-) -> Result(json.JsonValue, ClientError) {
+) -> Result(lexicon.AppBskyActorGetProfileDefsMainOutputSchema, ClientError) {
   let params = json.JsonValueObj([#("actor", json.JsonValueStr(actor))])
-  use response <- result.try(call(
+  call_typed(
     client,
     "app.bsky.actor.getProfile",
     Some(params),
     None,
-  ))
-  case response {
-    Some(value) -> Ok(value)
-    None -> Error(ResponseShape("missing getProfile payload"))
-  }
+    lexicon.decode_appbskyactorgetprofiledefsmainoutputschema,
+  )
 }
 
 pub fn get_timeline(
   client: Client,
   limit: Option(Int),
   cursor: Option(String),
-) -> Result(json.JsonValue, ClientError) {
+) -> Result(lexicon.AppBskyFeedGetTimelineDefsMainOutputSchema, ClientError) {
   let fields = []
   let fields = case limit {
     Some(n) -> list.append(fields, [#("limit", json.JsonValueNum(n))])
@@ -316,23 +356,20 @@ pub fn get_timeline(
     Some(c) -> list.append(fields, [#("cursor", json.JsonValueStr(c))])
     None -> fields
   }
-  use response <- result.try(call(
+  call_typed(
     client,
     "app.bsky.feed.getTimeline",
     Some(json.JsonValueObj(fields)),
     None,
-  ))
-  case response {
-    Some(value) -> Ok(value)
-    None -> Error(ResponseShape("missing getTimeline payload"))
-  }
+    lexicon.decode_appbskyfeedgettimelinedefsmainoutputschema,
+  )
 }
 
 pub fn create_post(
   client: Client,
   text: String,
   created_at: Option(String),
-) -> Result(json.JsonValue, ClientError) {
+) -> Result(lexicon.ComAtprotoRepoCreateRecordDefsMainOutputSchema, ClientError) {
   case client.session {
     None -> Error(MissingSession("com.atproto.repo.createRecord"))
     Some(active) -> {
@@ -352,16 +389,13 @@ pub fn create_post(
           #("collection", json.JsonValueStr("app.bsky.feed.post")),
           #("record", record),
         ])
-      use response <- result.try(call(
+      call_typed(
         client,
         "com.atproto.repo.createRecord",
         None,
         Some(body),
-      ))
-      case response {
-        Some(value) -> Ok(value)
-        None -> Error(ResponseShape("missing createRecord payload"))
-      }
+        lexicon.decode_comatprotorepocreaterecorddefsmainoutputschema,
+      )
     }
   }
 }
@@ -370,22 +404,19 @@ pub fn get_post_thread(
   client: Client,
   uri: String,
   depth: Option(Int),
-) -> Result(json.JsonValue, ClientError) {
+) -> Result(lexicon.AppBskyFeedGetPostThreadDefsMainOutputSchema, ClientError) {
   let fields = [#("uri", json.JsonValueStr(uri))]
   let fields = case depth {
     Some(d) -> list.append(fields, [#("depth", json.JsonValueNum(d))])
     None -> fields
   }
-  use response <- result.try(call(
+  call_typed(
     client,
     "app.bsky.feed.getPostThread",
     Some(json.JsonValueObj(fields)),
     None,
-  ))
-  case response {
-    Some(value) -> Ok(value)
-    None -> Error(ResponseShape("missing getPostThread payload"))
-  }
+    lexicon.decode_appbskyfeedgetpostthreaddefsmainoutputschema,
+  )
 }
 
 fn auth_headers_for(

@@ -484,9 +484,9 @@ impl Client {
     ) -> Result<ServiceCredential, SdkFailure> {
         let audience = audience.into();
         let parameters = crate::lexicon::com_atproto_server_getServiceAuth__defs_main_parameters {
-            aud: Some(JsonValue::Str(audience.as_str().into())),
-            lxm: Some(JsonValue::Str(lxm.as_str().into())),
-            exp: Some(JsonValue::Num(expires_at.into())),
+            aud: audience.as_str().into(),
+            lxm: Some(lxm.as_str().into()),
+            exp: Some(expires_at.into()),
             extras: Vec::new(),
         };
         let response = crate::sdk::get_service_auth(self, execution, parameters)?;
@@ -498,15 +498,7 @@ impl Client {
             )
             .observed(response.execution));
         };
-        let Some(JsonValue::Str(ref token)) = response.output.token else {
-            return Err(policy_failure(
-                "com.atproto.server.getServiceAuth",
-                ExecutionPhase::Response,
-                PolicyFailure::Token,
-            )
-            .observed(response.execution));
-        };
-        let token = token.clone();
+        let token = response.output.token;
         ServiceCredential::from_acquisition(
             &issuer, audience, lxm, expires_at, purpose, recipient, token,
         )

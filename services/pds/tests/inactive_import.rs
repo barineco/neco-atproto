@@ -262,7 +262,13 @@ impl IdentityTransport for DirectoryObservationResolver {
     }
 }
 
-fn spawn(directory: &Path) -> (String, DirectorySubmissionPort) {
+fn spawn(
+    directory: &Path,
+) -> (
+    String,
+    DirectorySubmissionPort,
+    neco_atproto_pds::persistent_state::PersistentStateStore,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let endpoint = format!(
         "http://127.0.0.1:{}",
@@ -287,8 +293,9 @@ fn spawn(directory: &Path) -> (String, DirectorySubmissionPort) {
         .data_dir(directory)
         .build_file()
         .expect("production PDS");
+    let durable = app.persistent_state().expect("durable state");
     thread::spawn(move || app.serve_listener(listener).expect("serve"));
-    (endpoint, plc_directory)
+    (endpoint, plc_directory, durable)
 }
 
 fn request(
@@ -553,14 +560,12 @@ fn create_inactive_account(endpoint: &str, handle: &str) -> (String, String) {
 #[test]
 fn inactive_import_validates_candidate_signature_did_revision_and_blob_inventory() {
     let directory = tempfile::tempdir().expect("data directory");
-    let (endpoint, _plc) = spawn(directory.path());
+    let (endpoint, _plc, durable) = spawn(directory.path());
     let (did_string, access) = create_inactive_account(&endpoint, "importer.test");
     let did = Did::new(&did_string).expect("account DID");
-    let state_before_import: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("state"),
-    )
-    .expect("state JSON");
-    let repo_head_before_import = state_before_import["repo_heads"].get(&did_string).cloned();
+    let repo_head_before_import = durable
+        .get_repo_head(&did_string)
+        .expect("repo head before import");
 
     let blob = b"blob";
     let blob_cid = compute_blob_cid(blob);
@@ -579,18 +584,17 @@ fn inactive_import_validates_candidate_signature_did_revision_and_blob_inventory
         String::from_utf8_lossy(&body)
     );
 
-    let state: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("state"),
-    )
-    .expect("state JSON");
     assert!(
-        state["inactive_import_candidates"]
-            .get(&did_string)
+        durable
+            .get_inactive_import_candidate(&did_string)
+            .expect("candidate lookup")
             .is_some(),
         "importRepo must persist an inactive candidate"
     );
     assert_eq!(
-        state["repo_heads"].get(&did_string).cloned(),
+        durable
+            .get_repo_head(&did_string)
+            .expect("repo head after import"),
         repo_head_before_import,
         "importRepo must not change the published repository head"
     );

@@ -18,9 +18,7 @@ use neco_atproto_core::{Cid, Did, Handle};
 use neco_atproto_identity::plc::{PlcOperationBuilder, PlcSigner, VerifiedPlcState};
 use neco_atproto_identity::resolver::IdentityResolver;
 use neco_atproto_identity::types::DidDocument;
-use neco_atproto_repo::blockstore::{
-    BlockStore, BlockStoreError, FileBlockStore, MemoryBlockStore,
-};
+use neco_atproto_repo::blockstore::{BlockStore, BlockStoreError};
 use neco_atproto_repo::commit_manager::CommitManager;
 use neco_atproto_repo::CommitData;
 use neco_atproto_server_core::context::{
@@ -144,22 +142,14 @@ fn prepared_key_from_intent(
         })
 }
 
-#[derive(Clone)]
-pub(crate) struct Session {
-    pub(crate) did: String,
-}
-
 pub(crate) struct RepoEntry {
     pub(crate) state: PdsState<RepoBlockStore>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum RepoBlockStore {
-    Memory(MemoryBlockStore),
-    File {
-        base: FileBlockStore,
-        pending: PendingRepositoryBlocks,
-    },
+pub(crate) struct RepoBlockStore {
+    base: crate::persistent_state::SharedBlockStore,
+    pending: PendingRepositoryBlocks,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,52 +178,62 @@ impl BlockStore for PendingRepositoryBlocks {
 
 impl BlockStore for RepoBlockStore {
     fn read_block(&self, cid: &Cid) -> Result<Option<Vec<u8>>, BlockStoreError> {
-        match self {
-            Self::Memory(store) => store.read_block(cid),
-            Self::File { base, pending } => pending.read_block(cid).and_then(|value| match value {
-                Some(bytes) => Ok(Some(bytes)),
-                None => base.read_block(cid),
-            }),
-        }
+        self.pending.read_block(cid).and_then(|value| match value {
+            Some(bytes) => Ok(Some(bytes)),
+            None => self.base.read_block(cid),
+        })
     }
 
     fn write_block(&mut self, cid: Cid, data: Vec<u8>) -> Result<(), BlockStoreError> {
-        match self {
-            Self::Memory(store) => store.write_block(cid, data),
-            Self::File { pending, .. } => pending.write_block(cid, data),
-        }
+        self.pending.write_block(cid, data)
     }
 }
 
 impl RepoBlockStore {
-    pub(crate) fn flush_pending(&mut self) -> Result<(), BlockStoreError> {
-        match self {
-            Self::Memory(_) => Ok(()),
-            Self::File { base, pending } => {
-                let writes = pending
-                    .iter()
-                    .map(|(cid, bytes)| {
-                        Cid::new(cid).map(|cid| (cid, bytes.to_vec())).map_err(|_| {
-                            BlockStoreError::Io("pending block CID is invalid".to_owned())
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (cid, bytes) in writes {
-                    base.write_block(cid, bytes)?;
-                }
-                *pending = PendingRepositoryBlocks::default();
-                Ok(())
-            }
+    pub(crate) fn new(base: crate::persistent_state::SharedBlockStore) -> Self {
+        Self {
+            base,
+            pending: PendingRepositoryBlocks::default(),
         }
+    }
+
+    pub(crate) fn pending_blocks(&self) -> BTreeMap<String, crate::persistent_state::StoredBlock> {
+        self.pending
+            .iter()
+            .map(|(cid, bytes)| {
+                (
+                    cid.to_owned(),
+                    crate::persistent_state::StoredBlock {
+                        codec: crate::persistent_state::StoredBlockCodec::DagCbor,
+                        bytes: bytes.to_vec(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn flush_pending(&mut self) -> Result<(), BlockStoreError> {
+        let writes = self
+            .pending
+            .iter()
+            .map(|(cid, bytes)| {
+                Cid::new(cid)
+                    .map(|cid| (cid, bytes.to_vec()))
+                    .map_err(|_| BlockStoreError::Io("pending block CID is invalid".to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (cid, bytes) in writes {
+            self.base.write_block(cid, bytes)?;
+        }
+        self.pending = PendingRepositoryBlocks::default();
+        Ok(())
     }
 
     #[cfg(test)]
     pub(crate) fn corrupt_pending_block(&mut self, cid: &Cid) {
-        if let Self::File { pending, .. } = self {
-            pending
-                .blocks
-                .insert(cid.as_str().to_owned(), b"invalid closure block".to_vec());
-        }
+        self.pending
+            .blocks
+            .insert(cid.as_str().to_owned(), b"invalid closure block".to_vec());
     }
 }
 
@@ -279,18 +279,12 @@ pub struct PdsCore {
     pub(crate) pds_endpoint: String,
     pub(crate) available_user_domains: Vec<String>,
     pub(crate) contact_email: Option<String>,
-    pub(crate) accounts: HashMap<String, Account>, // did → Account
-    pub(crate) handle_index: HashMap<String, String>, // handle → did
-    pub(crate) sessions: HashMap<String, Session>, // token → Session
     pub(crate) preferences: crate::preferences::PreferenceStore,
-    pub(crate) blobs: HashMap<String, Vec<u8>>, // cid → bytes
-    pub(crate) repos: HashMap<String, RepoEntry>, // did → RepoEntry
-    pub(crate) notifications: BTreeMap<String, Vec<crate::persistent_state::StoredNotification>>,
+    pub(crate) repos: HashMap<String, RepoEntry>,
     pub(crate) pending_account_keys: HashMap<String, PendingAccountRepositoryKey>,
     pub(crate) plc_tokens: crate::plc_tokens::PlcTokenStore,
-    pub(crate) memory_hosting_receipts: HashMap<String, crate::hosting::HostingActionReceipt>,
     pub(crate) store: PdsStoreAdapter,
-    pub(crate) repository_store: Option<crate::repository_store::RepositoryStore>,
+    pub(crate) repository_store: crate::repository_store::RepositoryStore,
     #[cfg(test)]
     pub(crate) repository_failure_injection: Option<RepositoryFailureInjection>,
     pub(crate) token_issuer: PdsTokenIssuer,
@@ -300,6 +294,7 @@ pub struct PdsCore {
     pub(crate) repository_signing: crate::signing::RepositorySigningService,
     pub(crate) email_token_delivery: Option<Arc<dyn crate::account::EmailTokenDeliveryPort>>,
     pub(crate) event_bus: Option<Arc<PdsEventBus>>,
+    pub(crate) admin_config: crate::admin::AdminConfig,
     pub(crate) extensions: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
 
@@ -362,6 +357,132 @@ impl PdsCore {
         Ok(())
     }
 
+    pub(crate) fn decode_account_bytes(bytes: &[u8]) -> Result<Account, PdsContextError> {
+        let value = crate::contracts::parse_exact_json_bytes(bytes).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("account decoding failed").with_source(error),
+            )
+        })?;
+        let did = value
+            .get("did")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                PdsContextError::Internal(ServerFailure::new("persistent account DID is absent"))
+            })
+            .and_then(|value| {
+                Did::new(value).map_err(|cause| {
+                    PdsContextError::Internal(
+                        ServerFailure::new("persistent account DID is invalid").with_source(cause),
+                    )
+                })
+            })?;
+        let handle = value
+            .get("handle")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                PdsContextError::Internal(ServerFailure::new("persistent account handle is absent"))
+            })
+            .and_then(|value| {
+                Handle::new(value).map_err(|cause| {
+                    PdsContextError::Internal(
+                        ServerFailure::new("persistent account handle is invalid")
+                            .with_source(cause),
+                    )
+                })
+            })?;
+        let password_hash = value
+            .get("passwordHash")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                PdsContextError::Internal(ServerFailure::new(
+                    "persistent account password hash is absent",
+                ))
+            })?
+            .to_owned();
+        let credentials_revoked = value
+            .get("credentialsRevoked")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let email = value
+            .get("email")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned);
+        Ok(Account {
+            did,
+            handle,
+            email,
+            password_hash,
+            credentials_revoked,
+        })
+    }
+
+    pub(crate) fn metadata_store(
+        &self,
+    ) -> Result<
+        Arc<dyn crate::storage_ports::PdsMetadataStore>,
+        crate::persistent_state::PersistenceFailure,
+    > {
+        self.store.metadata_store()
+    }
+
+    pub(crate) fn authenticate_account_credentials(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<Account, PdsError> {
+        let account = if identifier.starts_with("did:") {
+            let did = Did::new(identifier.to_owned()).map_err(|_| PdsError::InvalidCredentials)?;
+            self.load_account(did.as_str()).map_err(|err| {
+                PdsError::Internal(ServerFailure::new("account lookup failed").with_source(err))
+            })?
+        } else {
+            let handle = Handle::new(identifier).map_err(|_| PdsError::InvalidCredentials)?;
+            self.load_account_by_handle(handle.as_str())
+                .map_err(|err| {
+                    PdsError::Internal(ServerFailure::new("handle lookup failed").with_source(err))
+                })?
+        };
+        let account = account.ok_or(PdsError::InvalidCredentials)?;
+        if account.credentials_revoked
+            || !crate::api::pds_password_verify(&account.password_hash, password.as_bytes())
+        {
+            return Err(PdsError::InvalidCredentials);
+        }
+        Ok(account)
+    }
+
+    pub(crate) fn load_account(&self, did: &str) -> Result<Option<Account>, PdsContextError> {
+        let Some(bytes) = self.store.get_account_by_did(did).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("account loading failed").with_source(error),
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        Self::decode_account_bytes(&bytes).map(Some)
+    }
+
+    pub(crate) fn load_account_by_handle(
+        &self,
+        handle: &str,
+    ) -> Result<Option<Account>, PdsContextError> {
+        let Some(did) = self
+            .store
+            .resolve_handle(handle)
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("handle lookup failed").with_source(error),
+                )
+            })?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+        self.load_account(&did)
+    }
+
     pub(crate) fn authorize_repository_write(
         &mut self,
         bearer_did: &Did,
@@ -372,32 +493,37 @@ impl PdsCore {
             .repository_signing
             .authorize_public_write(bearer_did, repository_did, actor_capability_identity)
             .map_err(|_| PdsContextError::Forbidden)?;
-        if let Some(repository_store) = &self.repository_store {
-            let mut persistent = repository_store.persistent().map_err(|error| {
-                PdsContextError::Internal(
-                    ServerFailure::new("repository state lock failed").with_source(error),
-                )
-            })?;
-            let mut next = persistent.state().clone();
-            next.signing_key_references.insert(
-                repository_did.as_str().to_owned(),
-                receipt.key_identity.clone(),
-            );
-            let bytes = receipt.encode().map_err(|error| {
-                PdsContextError::Internal(
-                    ServerFailure::new("repository authority receipt encoding failed")
-                        .with_source(error),
-                )
-            })?;
-            next.did_document_receipts
-                .insert(repository_did.as_str().to_owned(), bytes);
-            persistent.replace(next).map_err(|error| {
+        let persistent = self.repository_store.persistent().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository state lock failed").with_source(error),
+            )
+        })?;
+        let bytes = receipt.encode().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository authority receipt encoding failed")
+                    .with_source(error),
+            )
+        })?;
+        persistent
+            .metadata()
+            .apply_batch(&[
+                crate::storage_ports::MetadataBatchOp::Put {
+                    table: crate::storage_ports::TABLE_SIGNING_KEY_REFS,
+                    key: repository_did.as_str().to_owned(),
+                    value: receipt.key_identity.as_bytes().to_vec(),
+                },
+                crate::storage_ports::MetadataBatchOp::Put {
+                    table: crate::storage_ports::TABLE_DID_DOC_RECEIPTS,
+                    key: repository_did.as_str().to_owned(),
+                    value: bytes,
+                },
+            ])
+            .map_err(|error| {
                 PdsContextError::Internal(
                     ServerFailure::new("repository authority persistence failed")
                         .with_source(error),
                 )
             })?;
-        }
         Ok(())
     }
 
@@ -414,6 +540,24 @@ impl PdsCore {
                 ServerFailure::new("pending PLC genesis loading failed").with_source(error),
             )
         })? {
+            let account_exists = store
+                .get_account_by_did(&intent.did)
+                .map_err(|error| {
+                    PdsError::Internal(
+                        ServerFailure::new("pending PLC account check failed").with_source(error),
+                    )
+                })?
+                .is_some();
+            crate::persistent_state::validate_pending_plc_genesis(
+                &intent.handle,
+                &intent,
+                account_exists,
+            )
+            .map_err(|error| {
+                PdsError::Internal(
+                    ServerFailure::new("pending PLC genesis validation failed").with_source(error),
+                )
+            })?;
             let prepared = prepared_key_from_intent(&intent).map_err(|error| {
                 PdsError::Internal(
                     ServerFailure::new("pending repository key restoration failed")
@@ -450,59 +594,12 @@ impl PdsCore {
                     })?;
             }
         }
-        let mut accounts = HashMap::new();
-        let mut handle_index = HashMap::new();
         for bytes in store.all_accounts().map_err(|error| {
             PdsError::Internal(ServerFailure::new("account loading failed").with_source(error))
         })? {
-            let value = crate::contracts::parse_exact_json_bytes(&bytes).map_err(|error| {
+            let _account = Self::decode_account_bytes(&bytes).map_err(|error| {
                 PdsError::Internal(ServerFailure::new("account decoding failed").with_source(error))
             })?;
-            let did = value
-                .get("did")
-                .and_then(JsonValue::as_str)
-                .ok_or_else(|| {
-                    PdsError::Internal(ServerFailure::new("persistent account DID is absent"))
-                })
-                .and_then(|value| {
-                    Did::new(value).map_err(|cause| {
-                        PdsError::Internal(
-                            ServerFailure::new("persistent account DID is invalid")
-                                .with_source(cause),
-                        )
-                    })
-                })?;
-            let handle = value
-                .get("handle")
-                .and_then(JsonValue::as_str)
-                .ok_or_else(|| {
-                    PdsError::Internal(ServerFailure::new("persistent account handle is absent"))
-                })
-                .and_then(|value| {
-                    Handle::new(value).map_err(|cause| {
-                        PdsError::Internal(
-                            ServerFailure::new("persistent account handle is invalid")
-                                .with_source(cause),
-                        )
-                    })
-                })?;
-            let password_hash = value
-                .get("passwordHash")
-                .and_then(JsonValue::as_str)
-                .ok_or_else(|| {
-                    PdsError::Internal(ServerFailure::new(
-                        "persistent account password hash is absent",
-                    ))
-                })?
-                .to_owned();
-            let credentials_revoked = value
-                .get("credentialsRevoked")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-            let email = value
-                .get("email")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned);
             let _authority = crate::signing::PersistentRepositoryAuthorityPort::decode_account(
                 &bytes,
             )
@@ -511,81 +608,28 @@ impl PdsCore {
                     ServerFailure::new("account authority decoding failed").with_source(error),
                 )
             })?;
-            handle_index.insert(handle.as_str().to_owned(), did.as_str().to_owned());
-            accounts.insert(
-                did.as_str().to_owned(),
-                Account {
-                    did,
-                    handle,
-                    email,
-                    password_hash,
-                    credentials_revoked,
-                },
-            );
         }
         let repository_store = store.repository_store();
-        let notifications = repository_store
-            .as_ref()
-            .map(|repository_store| {
-                repository_store
-                    .persistent()
-                    .map(|persistent| persistent.state().notifications.clone())
-            })
-            .transpose()
-            .map_err(|error| {
-                PdsError::Internal(
-                    ServerFailure::new("notification state loading failed").with_source(error),
-                )
-            })?
-            .unwrap_or_default();
         let mut repos = HashMap::new();
-        if let (Some(repository_store), Some(block_directory)) =
-            (&repository_store, store.repository_blocks_directory())
         {
             let persistent = repository_store.persistent().map_err(|error| {
                 PdsError::Internal(
                     ServerFailure::new("repository state lock failed").with_source(error),
                 )
             })?;
-            let mut file_store = FileBlockStore::new(block_directory).map_err(|error| {
+            let shared_blocks = persistent.blocks().clone();
+            let repo_heads = persistent.all_repo_heads().map_err(|error| {
                 PdsError::Internal(
-                    ServerFailure::new("block store opening failed").with_source(error),
+                    ServerFailure::new("repository heads loading failed").with_source(error),
                 )
             })?;
-            for (cid, block) in &persistent.state().repo_blocks {
-                let cid = Cid::new(cid).map_err(|cause| {
-                    PdsError::Internal(
-                        ServerFailure::new("persistent block CID is invalid").with_source(cause),
-                    )
-                })?;
-                if let Some(existing) = file_store.read_block(&cid).map_err(|error| {
-                    PdsError::Internal(
-                        ServerFailure::new("repository block reading failed").with_source(error),
-                    )
-                })? {
-                    if existing != block.bytes {
-                        return Err(PdsError::Internal(ServerFailure::new(
-                            "repository block file differs from persistent state",
-                        )));
-                    }
-                    continue;
-                }
-                file_store
-                    .write_block(cid, block.bytes.clone())
-                    .map_err(|error| {
-                        PdsError::Internal(
-                            ServerFailure::new("repository block writing failed")
-                                .with_source(error),
-                        )
-                    })?;
-            }
-            for (did, head) in &persistent.state().repo_heads {
+            for (did, head) in repo_heads {
                 let cid = Cid::new(&head.commit_cid).map_err(|cause| {
                     PdsError::Internal(
                         ServerFailure::new("persistent head CID is invalid").with_source(cause),
                     )
                 })?;
-                let bytes = file_store
+                let bytes = shared_blocks
                     .read_block(&cid)
                     .map_err(|error| {
                         PdsError::Internal(
@@ -601,11 +645,8 @@ impl PdsCore {
                     )
                 })?;
                 let manager = CommitManager::new(
-                    RepoBlockStore::File {
-                        base: file_store.clone(),
-                        pending: PendingRepositoryBlocks::default(),
-                    },
-                    did,
+                    RepoBlockStore::new(shared_blocks.clone()),
+                    &did,
                     Some((cid, commit)),
                 );
                 repos.insert(
@@ -632,15 +673,9 @@ impl PdsCore {
             pds_endpoint,
             available_user_domains: Vec::new(),
             contact_email: None,
-            accounts,
-            handle_index,
-            sessions: HashMap::new(),
             preferences: crate::preferences::PreferenceStore::new(repository_store.clone()),
             plc_tokens: crate::plc_tokens::PlcTokenStore::new(repository_store.clone()),
-            memory_hosting_receipts: HashMap::new(),
-            blobs: HashMap::new(),
             repos,
-            notifications,
             pending_account_keys: HashMap::new(),
             store,
             repository_store,
@@ -653,70 +688,72 @@ impl PdsCore {
             repository_signing,
             email_token_delivery: None,
             event_bus: None,
+            admin_config: crate::admin::AdminConfig::default(),
             extensions: HashMap::new(),
         })
     }
 
     pub(crate) fn verify_repository_startup(&self) -> Result<(), PdsError> {
-        if let Some(repository_store) = &self.repository_store {
-            let (signing_key_references, did_document_receipts) = {
-                let persistent = repository_store.persistent().map_err(|error| {
-                    PdsError::Internal(
-                        ServerFailure::new("repository state lock failed").with_source(error),
-                    )
-                })?;
-                (
-                    persistent.state().signing_key_references.clone(),
-                    persistent.state().did_document_receipts.clone(),
+        let (signing_key_references, did_document_receipts, all_accounts) = {
+            let persistent = self.repository_store.persistent().map_err(|error| {
+                PdsError::Internal(
+                    ServerFailure::new("repository state lock failed").with_source(error),
                 )
-            };
-            for did in self.accounts.keys() {
-                let did_value = Did::new(did.clone()).map_err(|cause| {
+            })?;
+            (
+                persistent.all_signing_key_references().map_err(|error| {
                     PdsError::Internal(
-                        ServerFailure::new("persistent hosted DID is invalid").with_source(cause),
+                        ServerFailure::new("signing key references loading failed")
+                            .with_source(error),
                     )
-                })?;
-                let account_bytes = self
-                    .store
-                    .get_account_by_did(did)
+                })?,
+                persistent.all_did_document_receipts().map_err(|error| {
+                    PdsError::Internal(
+                        ServerFailure::new("DID document receipts loading failed")
+                            .with_source(error),
+                    )
+                })?,
+                persistent.all_accounts().map_err(|error| {
+                    PdsError::Internal(
+                        ServerFailure::new("hosted accounts loading failed").with_source(error),
+                    )
+                })?,
+            )
+        };
+        for (did, account_bytes) in all_accounts {
+            let did_value = Did::new(did.clone()).map_err(|cause| {
+                PdsError::Internal(
+                    ServerFailure::new("persistent hosted DID is invalid").with_source(cause),
+                )
+            })?;
+            let authority =
+                crate::signing::PersistentRepositoryAuthorityPort::decode_account(&account_bytes)
                     .map_err(|error| {
-                        PdsError::Internal(
-                            ServerFailure::new("hosted account loading failed").with_source(error),
-                        )
-                    })?
-                    .ok_or_else(|| {
-                        PdsError::Internal(ServerFailure::new("persistent account is absent"))
-                    })?;
-                let authority = crate::signing::PersistentRepositoryAuthorityPort::decode_account(
-                    &account_bytes,
-                )
-                .map_err(|error| {
                     PdsError::Internal(
                         ServerFailure::new("hosted account authority decoding failed")
                             .with_source(error),
                     )
                 })?;
-                if !authority.availability.is_available()
-                    && authority.lifecycle
-                        == crate::signing::RepositoryLifecycleState::EmbeddedPdsInactive
-                    && !signing_key_references.contains_key(did)
-                    && !did_document_receipts.contains_key(did)
-                {
-                    continue;
-                }
-                self.repository_signing
-                    .verify_startup(
-                        &did_value,
-                        signing_key_references.get(did).map(String::as_str),
-                        did_document_receipts.get(did).map(Vec::as_slice),
-                    )
-                    .map_err(|error| {
-                        PdsError::Internal(
-                            ServerFailure::new("repository authority startup verification failed")
-                                .with_source(error),
-                        )
-                    })?;
+            if !authority.availability.is_available()
+                && authority.lifecycle
+                    == crate::signing::RepositoryLifecycleState::EmbeddedPdsInactive
+                && !signing_key_references.contains_key(&did)
+                && !did_document_receipts.contains_key(&did)
+            {
+                continue;
             }
+            self.repository_signing
+                .verify_startup(
+                    &did_value,
+                    signing_key_references.get(&did).map(String::as_str),
+                    did_document_receipts.get(&did).map(Vec::as_slice),
+                )
+                .map_err(|error| {
+                    PdsError::Internal(
+                        ServerFailure::new("repository authority startup verification failed")
+                            .with_source(error),
+                    )
+                })?;
         }
         Ok(())
     }
@@ -726,41 +763,19 @@ impl PdsCore {
         did: &Did,
     ) -> Result<&mut RepoEntry, PdsContextError> {
         let key = did.as_str().to_owned();
-        let bus_opt = self.event_bus.clone();
-        let block_directory = self
-            .store
-            .repository_blocks_directory()
-            .map(ToOwned::to_owned);
+        let shared_blocks = self.store.shared_blocks().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository block store loading failed").with_source(error),
+            )
+        })?;
         let entry = self.repos.entry(key.clone());
         let repo = match entry {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let store = if let Some(directory) = block_directory {
-                    RepoBlockStore::File {
-                        base: FileBlockStore::new(directory).map_err(|error| {
-                            PdsContextError::Internal(
-                                ServerFailure::new("repository block store opening failed")
-                                    .with_source(error),
-                            )
-                        })?,
-                        pending: PendingRepositoryBlocks::default(),
-                    }
-                } else {
-                    RepoBlockStore::Memory(MemoryBlockStore::new())
-                };
+                let store = RepoBlockStore::new(shared_blocks);
                 let cm = CommitManager::new(store, key.as_str(), None);
                 let pds_state =
                     PdsState::new(cm, Box::new(self.repository_signing.signer(did.clone())));
-                let pds_state = if self.repository_store.is_none() {
-                    if let Some(bus) = bus_opt {
-                        pds_state
-                            .with_commit_hook(Box::new(crate::firehose::FirehoseAdapter::new(bus)))
-                    } else {
-                        pds_state
-                    }
-                } else {
-                    pds_state
-                };
                 entry.insert(RepoEntry { state: pds_state })
             }
         };
@@ -1016,26 +1031,13 @@ impl PdsCore {
                     ServerFailure::new("session pair persistence failed").with_source(e),
                 )
             })?;
-        self.sessions.insert(
-            access_jwt.clone(),
-            Session {
-                did: did.to_owned(),
-            },
-        );
-        self.sessions.insert(
-            refresh_jwt.clone(),
-            Session {
-                did: did.to_owned(),
-            },
-        );
         Ok((access_jwt, refresh_jwt))
     }
 
     pub(crate) fn get_session_json(&self, did: &str) -> Result<JsonValue, PdsContextError> {
         let did_obj = Did::new(did).map_err(|_| PdsContextError::Unauthorized)?;
         let account = self
-            .accounts
-            .get(did_obj.as_str())
+            .load_account(did_obj.as_str())?
             .ok_or(PdsContextError::NotFound)?;
         let mut fields = vec![
             (
@@ -1096,22 +1098,6 @@ impl PdsCore {
         self.store.delete_sessions_for_did(did).map_err(|e| {
             PdsContextError::Internal(ServerFailure::new("session deletion failed").with_source(e))
         })?;
-        if self.repository_store.is_none() {
-            for (token, _) in self
-                .sessions
-                .iter()
-                .filter(|(_, session)| session.did == did)
-            {
-                let session_key = session_store_key(token)
-                    .map_err(crate::content_hash::internal("session key digest failed"))?;
-                self.store.delete_session(&session_key).map_err(|e| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("session deletion failed").with_source(e),
-                    )
-                })?;
-            }
-        }
-        self.sessions.retain(|_, session| session.did != did);
         Ok(())
     }
 }
@@ -1184,11 +1170,15 @@ impl PdsContext for PdsCore {
         crate::repo_ops::list_records(self, repo, collection, limit, cursor, reverse)
     }
     fn list_repository_dids(&self) -> Result<Vec<Did>, PdsContextError> {
-        let mut repositories = self
-            .accounts
-            .values()
-            .map(|account| account.did.clone())
-            .collect::<Vec<_>>();
+        let all = self.store.all_accounts().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("accounts loading failed").with_source(error),
+            )
+        })?;
+        let mut repositories = Vec::with_capacity(all.len());
+        for bytes in all {
+            repositories.push(Self::decode_account_bytes(&bytes)?.did);
+        }
         repositories.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         Ok(repositories)
     }
@@ -1203,11 +1193,18 @@ impl PdsContext for PdsCore {
                 "notification limit must be positive",
             )));
         }
-        let mut notifications = self
-            .notifications
-            .get(did.as_str())
-            .cloned()
-            .unwrap_or_default();
+        let persistent = self.repository_store.persistent().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("notification state lock failed").with_source(error),
+            )
+        })?;
+        let mut notifications = persistent
+            .get_notifications(did.as_str())
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("notification loading failed").with_source(error),
+                )
+            })?;
         notifications.sort_by(|left, right| {
             right
                 .indexed_at
@@ -1330,6 +1327,18 @@ impl PdsContext for PdsCore {
     }
     fn store_account(&mut self, input: &JsonValue) -> Result<JsonValue, PdsContextError> {
         crate::account::store_account(self, input)
+    }
+    fn verify_invite_code(&self, code: Option<&str>) -> Result<(), PdsContextError> {
+        let metadata = self.metadata_store().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("metadata store access failed").with_source(error),
+            )
+        })?;
+        crate::admin::verify_invite_code_in_store(
+            metadata.as_ref(),
+            self.admin_config.invite_code_required,
+            code,
+        )
     }
     fn validate_credentials(&mut self, input: &JsonValue) -> Result<JsonValue, PdsContextError> {
         crate::account::validate_credentials(self, input)

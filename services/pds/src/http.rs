@@ -1,6 +1,6 @@
 //! HTTP request decoding and direct PDS operation dispatch.
 
-use neco_atproto_server_core::context::ServerFailure;
+use neco_atproto_server_core::context::{PdsContext, ServerFailure};
 use neco_atproto_server_core::json::JsonValueExt;
 use std::sync::{Arc, Mutex};
 
@@ -16,11 +16,162 @@ use crate::routes::{XrpcRouteAuth, XrpcRouteSpec};
 
 type SharedState = Arc<Mutex<PdsCore>>;
 
+fn method_as_str(method: &neco_atproto_server_core::http_host::http::Method) -> &str {
+    use neco_atproto_server_core::http_host::http::Method;
+    match method {
+        Method::Get => "GET",
+        Method::Post => "POST",
+        Method::Put => "PUT",
+        Method::Delete => "DELETE",
+        Method::Patch => "PATCH",
+        Method::Head => "HEAD",
+        Method::Options => "OPTIONS",
+        Method::Other(other) => other.as_str(),
+    }
+}
+
+fn dpop_authorization_token(
+    headers: &neco_atproto_server_core::http_host::http::HeaderMap,
+) -> Option<&str> {
+    let header = headers.get(neco_atproto_server_core::http_host::http::header::AUTHORIZATION)?;
+    if header
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dpop "))
+    {
+        Some(header[5..].trim())
+    } else {
+        None
+    }
+}
+
+fn dpop_proof_header(
+    headers: &neco_atproto_server_core::http_host::http::HeaderMap,
+) -> Option<&str> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("dpop"))
+        .map(|(_, value)| value)
+}
+
 pub(crate) fn dispatch_xrpc_request(
+    route: XrpcRouteSpec,
+    request: Request,
+    state: SharedState,
+    validator: &dyn TokenValidator,
+) -> Response {
+    let dpop_token = dpop_authorization_token(request.headers()).map(str::to_owned);
+    let dpop_proof = dpop_proof_header(request.headers()).map(str::to_owned);
+
+    if let Some(access_token) = dpop_token {
+        let (store, pds_endpoint) = match state.lock() {
+            Ok(core) => match core.metadata_store() {
+                Ok(store) => (store, core.pds_endpoint.clone()),
+                Err(err) => {
+                    return crate::oauth::http::oauth_error_response(
+                        &crate::oauth::OAuthAsError::new(
+                            500,
+                            "server_error",
+                            "dispatch_xrpc_request",
+                            "metadata store access failed",
+                        )
+                        .with_source(err),
+                    );
+                }
+            },
+            Err(_) => {
+                return crate::oauth::http::oauth_error_response(&crate::oauth::OAuthAsError::new(
+                    500,
+                    "server_error",
+                    "dispatch_xrpc_request",
+                    "PDS state lock is poisoned",
+                ));
+            }
+        };
+        let now = crate::api::pds_current_timestamp();
+        match route.auth {
+            XrpcRouteAuth::Refresh => {
+                let err = match crate::oauth::dpop::issue_dpop_nonce(
+                    store.as_ref(),
+                    crate::oauth::dpop::DpopNonceNamespace::ResourceServer,
+                    now,
+                ) {
+                    Ok(nonce) => crate::oauth::OAuthAsError::invalid_token(
+                        "dispatch_xrpc_request",
+                        "DPoP access tokens are not valid for refresh routes",
+                    )
+                    .with_dpop_nonce(nonce),
+                    Err(err) => err,
+                };
+                return crate::oauth::http::oauth_error_response(&err);
+            }
+            XrpcRouteAuth::Access => {
+                let expected_url = format!(
+                    "{}{}",
+                    crate::oauth::metadata::normalize_issuer_origin(&pds_endpoint),
+                    request.path()
+                );
+                let method = method_as_str(request.method()).to_owned();
+                let verified = match crate::oauth::service::authenticate_dpop_access_token(
+                    store.as_ref(),
+                    &access_token,
+                    dpop_proof.as_deref(),
+                    &method,
+                    &expected_url,
+                    now,
+                ) {
+                    Ok(verified) => verified,
+                    Err(err) => return crate::oauth::http::oauth_error_response(&err),
+                };
+                let response = dispatch_xrpc_request_inner(
+                    route,
+                    request,
+                    state,
+                    validator,
+                    Some((verified.did, access_token)),
+                );
+                return crate::oauth::http::attach_header(
+                    response,
+                    "dpop-nonce",
+                    &verified.dpop_nonce,
+                );
+            }
+            XrpcRouteAuth::None => {
+                let response = dispatch_xrpc_request_inner(route, request, state, validator, None);
+                if let Ok(nonce) = crate::oauth::dpop::issue_dpop_nonce(
+                    store.as_ref(),
+                    crate::oauth::dpop::DpopNonceNamespace::ResourceServer,
+                    now,
+                ) {
+                    return crate::oauth::http::attach_header(response, "dpop-nonce", &nonce);
+                }
+                return response;
+            }
+        }
+    }
+
+    let response = dispatch_xrpc_request_inner(route, request, state.clone(), validator, None);
+    if dpop_proof.is_some() {
+        if let Ok(core) = state.lock() {
+            if let Ok(store) = core.metadata_store() {
+                if let Ok(nonce) = crate::oauth::dpop::issue_dpop_nonce(
+                    store.as_ref(),
+                    crate::oauth::dpop::DpopNonceNamespace::ResourceServer,
+                    crate::api::pds_current_timestamp(),
+                ) {
+                    return crate::oauth::http::attach_header(response, "dpop-nonce", &nonce);
+                }
+            }
+        }
+    }
+    response
+}
+
+fn dispatch_xrpc_request_inner(
     route: XrpcRouteSpec,
     mut request: Request,
     state: SharedState,
     validator: &dyn TokenValidator,
+    dpop_actor: Option<(String, String)>,
 ) -> Response {
     let headers = request.headers().clone();
     let contracts = state.lock().expect("state lock").contracts.clone();
@@ -76,6 +227,8 @@ pub(crate) fn dispatch_xrpc_request(
         (None, Some(body))
     };
     let mut bearer_did = None;
+    let mut authenticated_token: Option<String> = None;
+    let is_dpop_actor = dpop_actor.is_some();
     let mut lifecycle_actor = None;
     let mut input = match route.nsid {
         "com.atproto.repo.uploadBlob" => JsonValue::Obj(vec![
@@ -139,29 +292,35 @@ pub(crate) fn dispatch_xrpc_request(
     };
 
     if route.auth != XrpcRouteAuth::None {
-        let auth = match authorize_bearer_header(
-            validator,
-            headers.get(neco_atproto_server_core::http_host::http::header::AUTHORIZATION),
-        ) {
-            Ok(auth) => auth,
-            Err(error) => return xrpc_error_response(error),
+        let (auth_did, auth_token) = if let Some((did, token)) = dpop_actor {
+            (did, Some(token))
+        } else {
+            let auth = match authorize_bearer_header(
+                validator,
+                headers.get(neco_atproto_server_core::http_host::http::header::AUTHORIZATION),
+            ) {
+                Ok(auth) => auth,
+                Err(error) => return xrpc_error_response(error),
+            };
+            let accepted = matches!(
+                (route.auth, auth.scope),
+                (XrpcRouteAuth::Access, AuthScope::Full)
+                    | (XrpcRouteAuth::Refresh, AuthScope::Transitional)
+            );
+            if !accepted {
+                return xrpc_error_response(XrpcErrorResponse {
+                    status: 401,
+                    error: Some("InvalidToken".to_owned()),
+                    message: Some("token scope does not match the route".to_owned()),
+                });
+            }
+            (auth.did, bearer_token(&headers))
         };
-        let accepted = matches!(
-            (route.auth, auth.scope),
-            (XrpcRouteAuth::Access, AuthScope::Full)
-                | (XrpcRouteAuth::Refresh, AuthScope::Transitional)
-        );
-        if !accepted {
-            return xrpc_error_response(XrpcErrorResponse {
-                status: 401,
-                error: Some("InvalidToken".to_owned()),
-                message: Some("token scope does not match the route".to_owned()),
-            });
-        }
-        bearer_did = Some(auth.did.clone());
-        if let Some(token) = bearer_token(&headers) {
+        bearer_did = Some(auth_did.clone());
+        authenticated_token = auth_token.clone();
+        if let Some(token) = auth_token {
             if is_account_lifecycle(route.nsid) {
-                let did = match neco_atproto_core::Did::new(&auth.did) {
+                let did = match neco_atproto_core::Did::new(&auth_did) {
                     Ok(did) => did,
                     Err(_) => {
                         return xrpc_error_response(XrpcErrorResponse {
@@ -185,7 +344,7 @@ pub(crate) fn dispatch_xrpc_request(
                     token: token.clone(),
                 });
             } else {
-                insert_field(&mut input, "did", JsonValue::Str(auth.did));
+                insert_field(&mut input, "did", JsonValue::Str(auth_did));
             }
             let name = match route.auth {
                 XrpcRouteAuth::Access => "access-jwt",
@@ -199,6 +358,22 @@ pub(crate) fn dispatch_xrpc_request(
     }
 
     let mut core = state.lock().expect("state lock");
+    if route.nsid == "com.atproto.server.getSession" && is_dpop_actor {
+        let Some(did) = bearer_did.clone() else {
+            return xrpc_error_response(XrpcErrorResponse {
+                status: 401,
+                error: Some("InvalidToken".to_owned()),
+                message: Some("session DID is absent".to_owned()),
+            });
+        };
+        return match core.get_session_account_json(&JsonValue::Obj(vec![(
+            "did".to_owned(),
+            JsonValue::Str(did),
+        )])) {
+            Ok(value) => operation_response(route, &contracts, value),
+            Err(error) => xrpc_error_response(operation_error_response(OperationError(error))),
+        };
+    }
     if is_did_signing_action(route.nsid) {
         let did = bearer_did
             .as_deref()
@@ -441,16 +616,28 @@ pub(crate) fn dispatch_xrpc_request(
             .get("repo")
             .and_then(JsonValue::as_str)
             .and_then(|value| neco_atproto_core::Did::new(value).ok());
-        let actor_capability_identity = match bearer_token(&headers)
-            .map(|token| crate::core::session_store_key(&token))
-            .transpose()
-        {
-            Ok(identity) => identity,
-            Err(error) => {
-                return xrpc_error_response(operation_error_response(OperationError(
-                    crate::content_hash::internal("token digest failed")(error),
-                )))
+        let actor_capability_identity = match authenticated_token.as_deref() {
+            Some(token) if is_dpop_actor => {
+                match crate::oauth::service::oauth_capability_identity(token) {
+                    Ok(identity) => Some(identity),
+                    Err(error) => {
+                        return xrpc_error_response(operation_error_response(OperationError(
+                            neco_atproto_server_core::context::PdsContextError::Internal(
+                                ServerFailure::new("token digest failed").with_source(error),
+                            ),
+                        )));
+                    }
+                }
             }
+            Some(token) => match crate::core::session_store_key(token) {
+                Ok(identity) => Some(identity),
+                Err(error) => {
+                    return xrpc_error_response(operation_error_response(OperationError(
+                        crate::content_hash::internal("token digest failed")(error),
+                    )));
+                }
+            },
+            None => None,
         };
         match (bearer, repository, actor_capability_identity) {
             (Some(bearer), Some(repository), Some(actor_capability_identity)) => {
@@ -495,8 +682,10 @@ pub(crate) fn dispatch_xrpc_request(
             .and_then(JsonValue::as_str)
             .and_then(|value| {
                 neco_atproto_core::Did::new(value).ok().or_else(|| {
-                    core.handle_index
-                        .get(value)
+                    core.store
+                        .resolve_handle(value)
+                        .ok()
+                        .and_then(|dids| dids.into_iter().next())
                         .and_then(|did| neco_atproto_core::Did::new(did).ok())
                 })
             });
@@ -723,62 +912,98 @@ fn dispatch_account_lifecycle(
                     ServerFailure::new("account availability decoding failed").with_source(error),
                 )
             })?;
-        let persistent = core
-            .repository_store
-            .as_ref()
-            .ok_or_else(|| {
-                PdsContextError::Internal(ServerFailure::new("repository store is absent"))
-            })?
-            .persistent()
+        let persistent = core.repository_store.persistent().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository state lock failed").with_source(error),
+            )
+        })?;
+        let head = persistent
+            .get_repo_head(did.as_str())
             .map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("repository state lock failed").with_source(error),
+                    ServerFailure::new("repository head reading failed").with_source(error),
                 )
-            })?;
-        let durable = persistent.state();
-        let head = durable
-            .repo_heads
-            .get(did.as_str())
+            })?
             .ok_or(PdsContextError::NotFound)?;
-        let did_prefix = format!("{}\u{1f}", did.as_str());
-        let indexed_records = durable
-            .repo_records
-            .keys()
-            .filter(|key| key.starts_with(&did_prefix))
-            .count();
+        let commit_cid = neco_atproto_core::Cid::new(&head.commit_cid).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository head commit CID is invalid").with_source(error),
+            )
+        })?;
+        let commit_bytes =
+            neco_atproto_repo::blockstore::BlockStore::read_block(persistent.blocks(), &commit_cid)
+                .map_err(|error| {
+                    PdsContextError::Internal(
+                        ServerFailure::new("repository commit reading failed").with_source(error),
+                    )
+                })?
+                .ok_or(PdsContextError::NotFound)?;
+        let commit = neco_atproto_repo::CommitData::decode(&commit_bytes).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository commit decoding failed").with_source(error),
+            )
+        })?;
+        let entries = neco_atproto_repo::mst::MstWalker::new(
+            persistent.blocks(),
+            &neco_atproto_repo::DagCborMstDecoder,
+        )
+        .list_by_prefix(commit.data(), "", None, None)
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository MST walk failed").with_source(error),
+            )
+        })?;
+        let indexed_records = entries.len();
         let mut expected_blob_cids = std::collections::BTreeSet::new();
-        for bytes in durable
-            .repo_records
-            .iter()
-            .filter(|(key, _)| key.starts_with(&did_prefix))
-            .map(|(_, bytes)| bytes)
-        {
-            if let Ok(value) = serde_json::from_slice(bytes) {
-                collect_standard_blob_cids(&value, &mut expected_blob_cids);
+        for (_, record_cid) in &entries {
+            if let Ok(Some(record_bytes)) = neco_atproto_repo::blockstore::BlockStore::read_block(
+                persistent.blocks(),
+                record_cid,
+            ) {
+                if let Ok(record_value) =
+                    neco_atproto_server_core::dag_cbor::decode_record(&record_bytes)
+                {
+                    collect_standard_blob_cids(&record_value, &mut expected_blob_cids);
+                }
             }
         }
-        let imported_blobs = expected_blob_cids
-            .iter()
-            .filter(|cid| durable.blobs.contains_key(*cid))
-            .count();
-        let private_state_values = durable
-            .sessions
-            .values()
-            .filter(|bytes| {
-                crate::contracts::parse_exact_json_bytes(bytes)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("did")
-                            .and_then(JsonValue::as_str)
-                            .map(str::to_owned)
-                    })
-                    .as_deref()
-                    == Some(did.as_str())
-            })
-            .count();
+        let mut imported_blobs = 0usize;
+        for cid in &expected_blob_cids {
+            if persistent.has_blob(cid).map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("blob existence check failed").with_source(error),
+                )
+            })? {
+                imported_blobs += 1;
+            }
+        }
+        let private_state_values = persistent
+            .session_hashes_for_did(did.as_str())
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("session count lookup failed").with_source(error),
+                )
+            })?
+            .len();
         let valid_did = neco_atproto_core::Did::new(did.as_str()).is_ok()
-            && durable.did_document_receipts.contains_key(did.as_str());
+            && persistent
+                .get_did_document_receipt(did.as_str())
+                .map_err(|error| {
+                    PdsContextError::Internal(
+                        ServerFailure::new("DID receipt lookup failed").with_source(error),
+                    )
+                })?
+                .is_some();
+        let repo_blocks = crate::persistent_state::count_reachable_blocks(
+            persistent.blocks(),
+            &commit_cid,
+            commit.data(),
+        )
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository block count failed").with_source(error),
+            )
+        })?;
         return Ok(JsonValue::Obj(vec![
             (
                 "activated".to_owned(),
@@ -792,7 +1017,7 @@ fn dispatch_account_lifecycle(
             ("repoRev".to_owned(), JsonValue::Str(head.revision.clone())),
             (
                 "repoBlocks".to_owned(),
-                JsonValue::Num((head.reachable_blocks.len()).into()),
+                JsonValue::Num((repo_blocks).into()),
             ),
             (
                 "indexedRecords".to_owned(),
@@ -842,18 +1067,19 @@ fn dispatch_account_lifecycle(
                 "account deletion token delivery is absent",
             ))
         })?;
-        let repository_store = core.repository_store.clone().ok_or_else(|| {
-            PdsContextError::Internal(ServerFailure::new("repository store is absent"))
-        })?;
-        let mut persistent = repository_store.persistent().map_err(|error| {
+        let repository_store = core.repository_store.clone();
+        let persistent = repository_store.persistent().map_err(|error| {
             PdsContextError::Internal(
                 ServerFailure::new("repository state lock failed").with_source(error),
             )
         })?;
         let request_revision = persistent
-            .state()
-            .account_deletion_tokens
-            .get(did.as_str())
+            .get_account_deletion_token(did.as_str())
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("deletion token reading failed").with_source(error),
+                )
+            })?
             .map_or(1, |record| record.request_revision.saturating_add(1));
         let issued_at = crate::api::pds_current_timestamp();
         let expires_at = issued_at.checked_add(900).ok_or_else(|| {
@@ -882,14 +1108,13 @@ fn dispatch_account_lifecycle(
                 ServerFailure::new("deletion token is invalid").with_source(cause),
             )
         })?;
-        let mut next = persistent.state().clone();
-        next.account_deletion_tokens
-            .insert(did.as_str().to_owned(), record);
-        persistent.replace(next).map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("deletion token persistence failed").with_source(error),
-            )
-        })?;
+        persistent
+            .put_account_deletion_token(did.as_str(), &record)
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("deletion token persistence failed").with_source(error),
+                )
+            })?;
         drop(persistent);
         delivery
             .deliver(
@@ -916,8 +1141,7 @@ fn dispatch_account_lifecycle(
             return Err(PdsContextError::Forbidden);
         }
         let account = core
-            .accounts
-            .get(did.as_str())
+            .load_account(did.as_str())?
             .ok_or(PdsContextError::NotFound)?;
         if !neco_argon2::argon2id_verify(&account.password_hash, password.as_bytes()) {
             return Err(PdsContextError::Unauthorized);
@@ -927,22 +1151,18 @@ fn dispatch_account_lifecycle(
         }
         let deletion_token_identity = crate::core::session_store_key(token)
             .map_err(crate::content_hash::internal("token digest failed"))?;
-        let persistent = core
-            .repository_store
-            .as_ref()
-            .ok_or_else(|| {
-                PdsContextError::Internal(ServerFailure::new("repository store is absent"))
-            })?
-            .persistent()
+        let persistent = core.repository_store.persistent().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository state lock failed").with_source(error),
+            )
+        })?;
+        let deletion_record = persistent
+            .get_account_deletion_token(did.as_str())
             .map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("repository state lock failed").with_source(error),
+                    ServerFailure::new("deletion token reading failed").with_source(error),
                 )
-            })?;
-        let deletion_record = persistent
-            .state()
-            .account_deletion_tokens
-            .get(did.as_str())
+            })?
             .ok_or(PdsContextError::Unauthorized)?;
         if deletion_record.consumed
             || deletion_record.token_identity != deletion_token_identity
@@ -963,6 +1183,32 @@ fn dispatch_account_lifecycle(
         return Ok(JsonValue::Obj(vec![]));
     }
     if matches!(command, AccountLifecycleCommand::Activate) {
+        let account_bytes = core
+            .store
+            .get_account_by_did(did.as_str())
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("account loading failed").with_source(error),
+                )
+            })?
+            .ok_or(PdsContextError::NotFound)?;
+        let value: serde_json::Value = serde_json::from_slice(&account_bytes).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("account JSON decoding failed").with_source(error),
+            )
+        })?;
+        let availability: crate::account::AccountAvailability =
+            serde_json::from_value(value.get("availability").cloned().ok_or_else(|| {
+                PdsContextError::Internal(ServerFailure::new("availability is absent"))
+            })?)
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("account availability decoding failed").with_source(error),
+                )
+            })?;
+        if availability.policy() != crate::account::AccountStatusPolicy::RepositoryRepair {
+            return Err(PdsContextError::Forbidden);
+        }
         use crate::account::AccountLifecycleAdministrationPort;
         crate::account::account_lifecycle_administration(core).activate(
             &did,
@@ -994,28 +1240,24 @@ fn dispatch_account_lifecycle(
     Ok(JsonValue::Obj(vec![]))
 }
 
-fn collect_standard_blob_cids(
-    value: &serde_json::Value,
-    output: &mut std::collections::BTreeSet<String>,
-) {
+fn collect_standard_blob_cids(value: &JsonValue, output: &mut std::collections::BTreeSet<String>) {
     match value {
-        serde_json::Value::Object(object) => {
-            if object.get("$type").and_then(serde_json::Value::as_str) == Some("blob") {
-                if let Some(cid) = object
+        JsonValue::Obj(entries) => {
+            if value.get("$type").and_then(JsonValue::as_str) == Some("blob") {
+                if let Some(cid) = value
                     .get("ref")
-                    .and_then(serde_json::Value::as_object)
                     .and_then(|reference| reference.get("$link"))
-                    .and_then(serde_json::Value::as_str)
+                    .and_then(JsonValue::as_str)
                     .filter(|cid| neco_atproto_core::Cid::new(*cid).is_ok())
                 {
                     output.insert(cid.to_owned());
                 }
             }
-            for nested in object.values() {
+            for (_, nested) in entries {
                 collect_standard_blob_cids(nested, output);
             }
         }
-        serde_json::Value::Array(values) => {
+        JsonValue::Arr(values) => {
             for nested in values {
                 collect_standard_blob_cids(nested, output);
             }
@@ -1024,7 +1266,7 @@ fn collect_standard_blob_cids(
     }
 }
 
-fn rfc3339_now() -> String {
+pub(crate) fn rfc3339_now() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
@@ -1194,6 +1436,7 @@ fn operation_error_response(error: OperationError) -> XrpcErrorResponse {
     use neco_atproto_server_core::context::PdsContextError;
     let (status, name) = match &error.0 {
         PdsContextError::InvalidRequest(_) => (400, "InvalidRequest"),
+        PdsContextError::InvalidInviteCode(_) => (400, "InvalidInviteCode"),
         PdsContextError::NotFound => (404, "NotFound"),
         PdsContextError::Forbidden => (403, "Forbidden"),
         PdsContextError::Unauthorized => (401, "AuthenticationRequired"),
@@ -1316,6 +1559,11 @@ mod failure_tests {
                 PdsContextError::InvalidRequest(ServerFailure::new("storage failed")),
                 400,
                 "InvalidRequest",
+            ),
+            (
+                PdsContextError::InvalidInviteCode("invite code not found".to_owned()),
+                400,
+                "InvalidInviteCode",
             ),
             (PdsContextError::NotFound, 404, "NotFound"),
             (PdsContextError::Forbidden, 403, "Forbidden"),

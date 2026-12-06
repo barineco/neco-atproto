@@ -235,10 +235,6 @@ fn native_payload_retains_full_commit_links_blocks_operations_and_extras() {
     .unwrap()
     .to_bytes()
     .unwrap();
-    let car_base64 = neco_base64::encode_url(&car)
-        .replace('-', "+")
-        .replace('_', "/");
-    let expected_blocks = JsonValue::Obj(vec![("$bytes".into(), JsonValue::Str(car_base64))]);
     let payload = map(vec![
         ("seq", number(9007199254740993)),
         ("rebase", vec![0xf4]),
@@ -278,35 +274,22 @@ fn native_payload_retains_full_commit_links_blocks_operations_and_extras() {
     assert_eq!(d.raw_bytes, expected);
     assert_eq!(d.sequence.unwrap().as_i64(), 9007199254740993);
     assert!(!d.origins.is_empty());
-    let SubscribeReposMessage::com_atproto_sync_subscribeRepos_commit(JsonValue::Obj(ref fields)) =
-        d.message
+    let SubscribeReposMessage::com_atproto_sync_subscribeRepos_commit(ref commit) = d.message
     else {
         panic!()
     };
+    assert_eq!(commit.blocks.data, car);
+    assert!(!commit.blobs.is_empty());
+    assert!(commit.prevData.is_some());
+    assert!(commit.extras.iter().any(|(k, _)| k == "future"));
     assert_eq!(
-        fields.iter().find(|(k, _)| k == "blocks").unwrap().1,
-        expected_blocks
+        commit.ops[0].cid,
+        necoherence::semantic_codegen_runtime::Nullable::Value(commit.ops[0].prev.clone().unwrap())
     );
-    for key in ["commit", "ops", "blobs", "since", "prevData", "future"] {
-        assert!(fields.iter().any(|(k, _)| k == key));
-    }
-    let JsonValue::Arr(ops) = &fields.iter().find(|(key, _)| key == "ops").unwrap().1 else {
-        panic!()
-    };
-    let JsonValue::Obj(op) = &ops[0] else {
-        panic!()
-    };
+    assert_eq!(Some(commit.commit.as_str()), commit.prevData.as_deref());
     assert_eq!(
-        op.iter().find(|(key, _)| key == "cid").unwrap().1,
-        op.iter().find(|(key, _)| key == "prev").unwrap().1
-    );
-    assert_eq!(
-        fields.iter().find(|(key, _)| key == "commit").unwrap().1,
-        fields.iter().find(|(key, _)| key == "prevData").unwrap().1
-    );
-    assert_eq!(
-        fields.iter().find(|(key, _)| key == "since").unwrap().1,
-        JsonValue::Null
+        commit.since,
+        necoherence::semantic_codegen_runtime::Nullable::Null
     );
     assert_eq!(subscription.last_received_cursor(), d.sequence);
     drop(subscription);

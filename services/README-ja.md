@@ -11,13 +11,13 @@ AT Protocol のサーバー層クレート群 ( コア・PDS・リレー・同�
 ```toml
 [dependencies]
 # PDS を利用する場合 ( core と sync を自動有効化 )
-neco-atproto-server = { version = "0.2", features = ["pds"] }
+neco-atproto-server = { version = "0.3", features = ["pds"] }
 
 # リレーを利用する場合 ( core と sync を自動有効化 )
-neco-atproto-server = { version = "0.2", features = ["bgs"] }
+neco-atproto-server = { version = "0.3", features = ["bgs"] }
 
 # すべてのサーバー機能を有効にする場合
-neco-atproto-server = { version = "0.2", features = ["full"] }
+neco-atproto-server = { version = "0.3", features = ["full"] }
 ```
 
 ## 機能フラグとモジュール対応

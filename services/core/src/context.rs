@@ -212,6 +212,8 @@ pub enum PdsContextError {
     Unauthorized,
     /// 入力 JSON / パラメータが lexicon に違反、または validation 失敗。
     InvalidRequest(ServerFailure),
+    /// 招待コードが未指定・不存在・無効化済み・使用回数枯渇のいずれか。
+    InvalidInviteCode(String),
     /// 一時的な障害 (DB / 外部サービス)。retry 可能性あり。
     Unavailable(ServerFailure),
     /// 内部不変条件違反。retry しても直らない。
@@ -225,6 +227,7 @@ impl core::fmt::Display for PdsContextError {
             Self::Forbidden => write!(f, "forbidden"),
             Self::Unauthorized => write!(f, "unauthorized"),
             Self::InvalidRequest(msg) => write!(f, "invalid request: {msg}"),
+            Self::InvalidInviteCode(msg) => write!(f, "{msg}"),
             Self::Unavailable(msg) => write!(f, "service unavailable: {msg}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
         }
@@ -432,6 +435,11 @@ pub trait PdsContext: Send + Sync {
         Err(PdsContextError::Internal(ServerFailure::new(
             "not implemented",
         )))
+    }
+
+    /// 招待コードの事前検証を行う。既定実装は常に許可する。
+    fn verify_invite_code(&self, _code: Option<&str>) -> Result<(), PdsContextError> {
+        Ok(())
     }
 
     /// `validate_credentials` bridge。

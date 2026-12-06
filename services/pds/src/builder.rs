@@ -145,8 +145,36 @@ impl SdkPdsApp {
         })
     }
 
+    pub fn serve_listener_until_stopped(
+        self,
+        listener: TcpListener,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), PdsError> {
+        let router = self.build_router();
+        host::serve_until_stopped(listener, router, stop).map_err(|e| {
+            PdsError::Internal(ServerFailure::new("HTTP serving failed").with_source(e))
+        })
+    }
+
     pub(crate) fn into_router(self) -> App<SharedState> {
         self.build_router()
+    }
+
+    pub fn persistent_state(
+        &self,
+    ) -> Result<crate::persistent_state::PersistentStateStore, PdsError> {
+        let core = self
+            .state
+            .lock()
+            .map_err(|_| PdsError::Internal(ServerFailure::new("PDS state lock is poisoned")))?;
+        core.repository_store
+            .persistent()
+            .map(|guard| guard.clone())
+            .map_err(|error| {
+                PdsError::Internal(
+                    ServerFailure::new("persistent state lock failed").with_source(error),
+                )
+            })
     }
 
     pub fn administer_account(
@@ -271,19 +299,26 @@ impl SdkPdsApp {
                             .as_deref()
                             .and_then(|q| query_param(q, "cursor"))
                             .and_then(|c| c.parse().ok());
-                        let authorization_state = state.clone();
+                        let authorization_state = Arc::downgrade(&state);
                         let authorizer: crate::firehose::EventDeliveryAuthorizer =
                             Arc::new(move |frame| {
-                                authorization_state.lock().is_ok_and(|core| {
-                                    crate::firehose::authorize_persistent_event_delivery(
-                                        &core, frame,
-                                    )
-                                })
+                                authorization_state
+                                    .upgrade()
+                                    .is_some_and(|core_arc| {
+                                        core_arc.lock().is_ok_and(|core| {
+                                            crate::firehose::authorize_persistent_event_delivery(
+                                                &core, frame,
+                                            )
+                                        })
+                                    })
                             });
-                        let replay_state = state.clone();
+                        let replay_state = Arc::downgrade(&state);
                         let replay_source: crate::firehose::ReplaySource =
                             Arc::new(move |cursor| {
-                                let core = replay_state
+                                let core_arc = replay_state
+                                    .upgrade()
+                                    .ok_or_else(|| "PDS state is closed".to_owned())?;
+                                let core = core_arc
                                     .lock()
                                     .map_err(|_| "PDS state lock is poisoned".to_owned())?;
                                 crate::firehose::classify_replay(&core, cursor)
@@ -320,7 +355,8 @@ impl SdkPdsApp {
                 let s = state.lock().expect("state lock");
                 match Handle::new(&handle)
                     .ok()
-                    .and_then(|h| s.handle_index.get(h.as_str()).cloned())
+                    .and_then(|h| s.store.resolve_handle(h.as_str()).ok())
+                    .and_then(|dids| dids.into_iter().next())
                 {
                     Some(did) => (
                         [(
@@ -339,6 +375,104 @@ impl SdkPdsApp {
             }),
         );
 
+        router = router
+            .route(
+                "/.well-known/oauth-protected-resource",
+                host::get(|_req: Request, state: SharedState| async move {
+                    crate::oauth::http::handle_protected_resource_metadata(state)
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                host::get(|_req: Request, state: SharedState| async move {
+                    crate::oauth::http::handle_authorization_server_metadata(state)
+                }),
+            )
+            .route(
+                "/oauth/par",
+                host::post(|req: Request, state: SharedState| async move {
+                    crate::oauth::http::handle_par(req, state)
+                }),
+            )
+            .route(
+                "/oauth/authorize",
+                host::any(|req: Request, state: SharedState| async move {
+                    crate::oauth::http::handle_authorize(req, state)
+                }),
+            )
+            .route(
+                "/oauth/token",
+                host::post(|req: Request, state: SharedState| async move {
+                    crate::oauth::http::handle_token(req, state)
+                }),
+            )
+            .route(
+                "/oauth/revoke",
+                host::post(|req: Request, state: SharedState| async move {
+                    crate::oauth::http::handle_revoke(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_HEALTH,
+                host::get(|_req: Request, _state: SharedState| async move {
+                    crate::admin::handle_health()
+                }),
+            )
+            .route(
+                crate::admin::PATH_GET_ACCOUNT_INFO,
+                host::get(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_get_account_info(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_LIST_ACCOUNTS,
+                host::get(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_list_accounts(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_UPDATE_SUBJECT_STATUS,
+                host::post(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_update_subject_status(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_UPDATE_ACCOUNT_STATUS,
+                host::post(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_update_account_status(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_CREATE_INVITE_CODE,
+                host::post(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_create_invite_code(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_LIST_INVITE_CODES,
+                host::get(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_list_invite_codes(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_DISABLE_INVITE_CODES,
+                host::post(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_disable_invite_codes(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_LIST_REPOS,
+                host::get(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_list_repos(req, state)
+                }),
+            )
+            .route(
+                crate::admin::PATH_GET_SERVER_STATS,
+                host::get(|req: Request, state: SharedState| async move {
+                    crate::admin::handle_get_server_stats(req, state)
+                }),
+            );
+
         for (path, handler) in get_routes {
             router = router.route(
                 &path,
@@ -355,9 +489,33 @@ impl SdkPdsApp {
 
         router.layer(neco_atproto_server_core::http_host::from_fn_with_state(
             validator,
-            bearer_auth,
+            pds_auth_middleware,
         ))
     }
+}
+
+async fn pds_auth_middleware(
+    validator: Arc<dyn TokenValidator>,
+    mut request: Request,
+    next: host::MiddlewareNext<SharedState>,
+) -> Response {
+    if crate::admin::is_admin_or_health_path(request.path()) {
+        request.extensions_mut().insert(AuthInfo::anonymous());
+        return next.run(request).await;
+    }
+    let is_dpop = request
+        .headers()
+        .get(host::http::header::AUTHORIZATION)
+        .is_some_and(|header| {
+            header
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dpop "))
+        });
+    if is_dpop {
+        request.extensions_mut().insert(AuthInfo::anonymous());
+        return next.run(request).await;
+    }
+    bearer_auth(validator, request, next).await
 }
 
 fn read_plc_document(
@@ -415,6 +573,7 @@ pub struct PdsBuilder {
     repository_authority_port: Option<Arc<dyn RepositoryAuthorityPort>>,
     email_token_delivery: Option<Arc<dyn crate::account::EmailTokenDeliveryPort>>,
     enable_firehose: bool,
+    admin_config: crate::admin::AdminConfig,
     get_routes: Vec<(String, PdsGetRouteHandler)>,
     extensions: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     data_dir: Option<PathBuf>,
@@ -435,6 +594,7 @@ impl PdsBuilder {
             repository_authority_port: None,
             email_token_delivery: None,
             enable_firehose: false,
+            admin_config: crate::admin::AdminConfig::default(),
             get_routes: Vec::new(),
             extensions: HashMap::new(),
             data_dir: None,
@@ -505,6 +665,17 @@ impl PdsBuilder {
 
     pub fn enable_firehose(mut self) -> Self {
         self.enable_firehose = true;
+        self
+    }
+
+    pub fn admin_password(mut self, password: impl Into<String>) -> Self {
+        let password = password.into();
+        self.admin_config.password = (!password.is_empty()).then_some(password);
+        self
+    }
+
+    pub fn invite_code_required(mut self, required: bool) -> Self {
+        self.admin_config.invite_code_required = required;
         self
     }
 
@@ -661,6 +832,7 @@ impl PdsBuilder {
         })?;
         core.available_user_domains = self.available_user_domains;
         core.contact_email = self.contact_email;
+        core.admin_config = self.admin_config;
         core.plc_signer = Some(plc_signer);
         core.plc_directory = Some(plc_directory);
         core.identity_resolver = Some(identity_resolver);
@@ -678,9 +850,9 @@ impl PdsBuilder {
             let bus = Arc::new(build_event_bus(1024));
             let durable_cursor = core
                 .repository_store
-                .as_ref()
-                .and_then(|store| store.persistent().ok())
-                .and_then(|persistent| persistent.state().events.last().map(|event| event.cursor()))
+                .persistent()
+                .ok()
+                .and_then(|persistent| persistent.last_event_seq().ok())
                 .unwrap_or(0);
             bus.resume_after(durable_cursor);
             core.event_bus = Some(bus.clone());

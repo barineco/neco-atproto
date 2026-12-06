@@ -1,7 +1,7 @@
 use crate::{
     adapter::{Context, Origin},
     client::{query_value, Client},
-    stream::{self, NativeStreamMessage},
+    stream::{self, StreamMessage},
 };
 use neco_atproto_sync::{
     RawWebSocketEnd, RawWebSocketReceive, WebSocketCancellation, WebSocketCondition,
@@ -386,8 +386,7 @@ impl Subscription {
                             ))
                         }
                     };
-                    let message = match stream::decode_native_message(self.request.context, &frame)
-                    {
+                    let message = match stream::decode_message(self.request.context, &frame) {
                         Ok(message) => message,
                         Err(cause) => {
                             let observed = stream::rejected_sequence(&frame)
@@ -411,10 +410,15 @@ impl Subscription {
                         }
                     };
                     match message {
-                        NativeStreamMessage::Ignored { op, t } => {
-                            return Ok(SubscriptionReceive::Ignored { op, t })
+                        StreamMessage::Ignored { op, t } => {
+                            return Ok(SubscriptionReceive::Ignored {
+                                op,
+                                t: t.map(str::to_owned),
+                            })
                         }
-                        NativeStreamMessage::Error { error, message } => {
+                        StreamMessage::Error { error, message } => {
+                            let error = error.to_owned();
+                            let message = message.map(str::to_owned);
                             let declared = self
                                 .request
                                 .descriptor
@@ -443,10 +447,11 @@ impl Subscription {
                                 bytes,
                             ));
                         }
-                        NativeStreamMessage::Message {
+                        StreamMessage::Message {
                             value,
                             sequence,
                             mut origins,
+                            ..
                         } => {
                             let sequence = match sequence {
                                 Some(value) => {

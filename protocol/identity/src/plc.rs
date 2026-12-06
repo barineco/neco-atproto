@@ -1,4 +1,4 @@
-use crate::did_key::{parse_did_key, KeyAlgorithm};
+use crate::did_key::parse_did_key;
 use crate::encoding::{base58btc_decode, base64url_decode_strict, base64url_encode};
 use crate::failure::{IdentityFailure, IdentityFailureKind, IdentityHashFailure};
 use crate::types::{DidDocument, SourceKind};
@@ -914,27 +914,12 @@ fn verify_signature(
     for (index, key) in authority.iter().enumerate() {
         let key = parse_did_key(key)
             .map_err(|cause| fail("invalid signature authority key").with_cause(cause))?;
-        let valid = match key.algorithm() {
-            KeyAlgorithm::Secp256k1 => {
-                let public = neco_secp::PublicKey::from_sec1_bytes(key.compressed_public_key())
-                    .map_err(|e| {
-                        fail("invalid secp256k1 authority").with_witness(format!("{e:?}"))
-                    })?;
-                public
-                    .verify_ecdsa_prehash(*digest, &neco_secp::EcdsaSignature::from_bytes(bytes))
-                    .map_err(|e| format!("{e:?}"))
-            }
-            KeyAlgorithm::P256 => {
-                let public = neco_p256::PublicKey::from_sec1_bytes(key.compressed_public_key())
-                    .map_err(|e| fail("invalid P-256 authority").with_witness(format!("{e:?}")))?;
-                public
-                    .verify_ecdsa_prehash(*digest, &neco_p256::EcdsaSignature::from_bytes(bytes))
-                    .map_err(|e| format!("{e:?}"))
-            }
-        };
-        match valid {
+        match key.verify_prehash(digest, &bytes) {
             Ok(()) => return Ok(index),
-            Err(condition) => causes.push(format!("key[{index}]:{condition}")),
+            Err(cause) => causes.push(format!(
+                "key[{index}]:{}",
+                cause.witness().unwrap_or(cause.condition())
+            )),
         }
     }
     Err(fail("no rotation authority verifies a low-S signature").with_witness(causes.join(";")))
@@ -943,7 +928,7 @@ fn verify_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::did_key::{encode_did_key, ParsedDidKey};
+    use crate::did_key::{encode_did_key, KeyAlgorithm, ParsedDidKey};
 
     struct Signer {
         secret: neco_secp::SecretKey,

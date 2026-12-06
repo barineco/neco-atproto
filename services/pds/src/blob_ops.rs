@@ -15,10 +15,11 @@ pub(crate) fn upload_blob_typed(
 ) -> Result<UploadBlobOutput, PdsContextError> {
     let cid = compute_blob_cid(data)
         .map_err(crate::content_hash::internal("blob CID computation failed"))?;
-    core.store.put_blob(cid.as_str(), data).map_err(|e| {
-        PdsContextError::Internal(ServerFailure::new("blob persistence failed").with_source(e))
-    })?;
-    core.blobs.insert(cid.as_str().to_owned(), data.to_vec());
+    core.store
+        .put_blob_with_mime(cid.as_str(), data, mime)
+        .map_err(|e| {
+            PdsContextError::Internal(ServerFailure::new("blob persistence failed").with_source(e))
+        })?;
     Ok(UploadBlobOutput {
         cid,
         size: data.len(),
@@ -32,7 +33,6 @@ pub(crate) fn get_blob_typed(core: &PdsCore, cid: &Cid) -> Result<Vec<u8>, PdsCo
         .map_err(|e| {
             PdsContextError::Internal(ServerFailure::new("blob loading failed").with_source(e))
         })?
-        .or_else(|| core.blobs.get(cid.as_str()).cloned())
         .ok_or(PdsContextError::NotFound)
 }
 

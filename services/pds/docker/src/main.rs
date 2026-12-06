@@ -111,6 +111,16 @@ fn env_optional_nonempty(key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn parse_admin_password(raw: Option<&str>) -> Option<String> {
+    raw.map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_invite_code_required(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
+}
+
 fn parse_available_user_domains(raw: Option<&str>) -> Vec<String> {
     raw.map(|value| {
         value
@@ -152,6 +162,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let available_user_domains =
         parse_available_user_domains(std::env::var("PDS_AVAILABLE_USER_DOMAINS").ok().as_deref());
     let contact_email = env_optional_nonempty("PDS_CONTACT_EMAIL");
+    let admin_password = parse_admin_password(std::env::var("PDS_ADMIN_PASSWORD").ok().as_deref());
+    let invite_code_required =
+        parse_invite_code_required(std::env::var("PDS_INVITE_CODE_REQUIRED").ok().as_deref());
     if identity_resolver_endpoint.trim().is_empty() {
         return Err("PDS_IDENTITY_RESOLVER_ENDPOINT must not be empty".into());
     }
@@ -194,6 +207,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(email) = contact_email {
         builder = builder.contact_email(email);
     }
+    if let Some(password) = admin_password {
+        builder = builder.admin_password(password);
+    }
+    builder = builder.invite_code_required(invite_code_required);
     let app = builder.build_file()?;
 
     let _ = writeln!(std::io::stderr().lock(), "PDS listening on {addr}");
@@ -207,5 +224,35 @@ fn main() {
     if let Err(e) = run() {
         let _ = writeln!(std::io::stderr().lock(), "error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_admin_password_trims_and_rejects_empty() {
+        assert_eq!(parse_admin_password(None), None);
+        assert_eq!(parse_admin_password(Some("")), None);
+        assert_eq!(parse_admin_password(Some("   ")), None);
+        assert_eq!(
+            parse_admin_password(Some("  secret-pass  ")),
+            Some("secret-pass".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_invite_code_required_accepts_true_and_one() {
+        assert!(!parse_invite_code_required(None));
+        assert!(!parse_invite_code_required(Some("")));
+        assert!(!parse_invite_code_required(Some("false")));
+        assert!(!parse_invite_code_required(Some("0")));
+        assert!(!parse_invite_code_required(Some("yes")));
+        assert!(parse_invite_code_required(Some("true")));
+        assert!(parse_invite_code_required(Some("TRUE")));
+        assert!(parse_invite_code_required(Some(" True ")));
+        assert!(parse_invite_code_required(Some("1")));
+        assert!(parse_invite_code_required(Some(" 1 ")));
     }
 }

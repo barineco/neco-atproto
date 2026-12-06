@@ -8,10 +8,10 @@ AT Protocol の購読ストリーム向けに、フレームの符号化・復�
 
 ```toml
 [dependencies]
-neco-atproto-sync = "0.2"
+neco-atproto-sync = "0.3"
 
 # WebSocket クライアント機能を有効にする場合
-neco-atproto-sync = { version = "0.2", features = ["websocket"] }
+neco-atproto-sync = { version = "0.3", features = ["websocket"] }
 ```
 
 ## 使用例

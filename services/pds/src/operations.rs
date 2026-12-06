@@ -605,6 +605,7 @@ impl PdsOperations<'_> {
         let handle = ctx_required_string(input, "handle")?;
         let password = ctx_required_string(input, "password")?;
         let email = optional_string(input, "email");
+        let invite_code = optional_string(input, "inviteCode");
 
         let validated = self.pds.validate_handle(NecoJsonValue::Str(handle))?;
         let validated_str = validated
@@ -625,6 +626,8 @@ impl PdsOperations<'_> {
                 ))
             })?
             .to_owned();
+
+        self.pds.verify_invite_code(invite_code.as_deref())?;
 
         let migration_did = optional_string(input, "did");
         let did = if let Some(did) = &migration_did {
@@ -672,6 +675,9 @@ impl PdsOperations<'_> {
         }
         if migration_did.is_some() {
             store_fields.push(("migration".to_owned(), NecoJsonValue::Bool(true)));
+        }
+        if let Some(code) = invite_code {
+            store_fields.push(("inviteCode".to_owned(), NecoJsonValue::Str(code)));
         }
         self.pds.store_account(&NecoJsonValue::Obj(store_fields))?;
 

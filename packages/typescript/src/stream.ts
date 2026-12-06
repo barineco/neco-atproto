@@ -1,7 +1,11 @@
 import { bytesToHex, decodeDrisl, decodeDrislPrefix, decodeFailure, normalizeFailure, type DecodeContext, type DecodeFailure, type DrislValue, type NormalizedJson } from './drisl.js';
-import { semanticValues as S } from 'necoherence';
+import { semanticValues as V } from 'necoherence';
 import * as adapter from './adapter.js';
-import { normalizedJsonString } from './drisl.js';
+import type * as lexicon from './lexicon.js';
+
+const messageTypeId = 'com.atproto.sync.subscribeRepos@/defs/main/message/schema' as const;
+export type SubscribeReposMessage = lexicon.TypeMap[typeof messageTypeId];
+const originalTypes = new WeakMap<object, string | undefined>();
 
 export interface RawStreamFrame {
   readonly kind: 'frame';
@@ -11,12 +15,12 @@ export interface RawStreamFrame {
 }
 export type StreamVariant = `#${string}`;
 export type StreamMessage =
-  | { readonly kind: 'message'; readonly variant: StreamVariant; readonly value: NormalizedJson }
+  | { readonly kind: 'message'; readonly variant: StreamVariant; readonly value: SubscribeReposMessage }
   | { readonly kind: 'error'; readonly error: string; readonly message: string | null }
   | { readonly kind: 'ignored'; readonly op: number | bigint; readonly t: string | null };
 export type MessageFailure =
   | { readonly kind: 'failure'; readonly tag: 'Structural'; readonly failure: DecodeFailure }
-  | { readonly kind: 'failure'; readonly tag: 'SchemaFailure'; readonly path: string; readonly condition: 'schema_violation'; readonly type_id: string; readonly source_evidence: readonly adapter.Origin[]; readonly failure: S.ValueFailure }
+  | { readonly kind: 'failure'; readonly tag: 'SchemaFailure'; readonly path: string; readonly condition: 'schema_violation'; readonly type_id: string; readonly source_evidence: readonly adapter.Origin[]; readonly failure: V.ValueFailure }
   | { readonly kind: 'failure'; readonly tag: 'CodecFailure'; readonly path: ''; readonly condition: 'UnknownSubscription' | 'NonCodec' | 'UnknownType'; readonly failure: unknown };
 function structuralFailure(failure: DecodeFailure): MessageFailure {
   return { kind: 'failure', tag: 'Structural', failure };
@@ -125,15 +129,46 @@ export function decodeMessage(frame: RawStreamFrame): StreamMessage | MessageFai
   }
   if (subscription === undefined || selected === null) return { kind: 'failure', tag: 'CodecFailure', path: '', condition: 'UnknownSubscription', failure: operation };
   if (selected.tag !== 'Codec') return { kind: 'failure', tag: 'CodecFailure', path: '', condition: selected.tag, failure: selected };
+  const record = converted.value as { readonly [key: string]: NormalizedJson };
+  const originalType = typeof record['$type'] === 'string' ? record['$type'] : undefined;
+  const tagged: { [key: string]: NormalizedJson } = Object.create(null);
+  for (const [key, entry] of Object.entries(record)) tagged[key] = entry;
+  tagged['$type'] = operation + frame.t;
+  let typed: SubscribeReposMessage;
   try {
-    const tagged = { ...(converted.value as { readonly [key: string]: NormalizedJson }), $type: operation + frame.t };
-    selected.codec.decode(normalizedJsonString(tagged));
+    typed = adapter.lexiconRuntime.decode(messageTypeId, V.toExact(tagged));
   } catch (error) {
-    if (!(error instanceof S.SemanticValueError)) throw error;
+    if (!(error instanceof V.SemanticValueError)) throw error;
     const path = error.failure.path.map(part => '/' + String(part).replace(/~/g, '~0').replace(/\//g, '~1')).join('');
     return { kind: 'failure', tag: 'SchemaFailure', path, condition: 'schema_violation', type_id: subscription.message.type_id, source_evidence: adapter.origins_for(subscription.message.type_id), failure: error.failure };
   }
-  return { kind: 'message', variant: frame.t as StreamVariant, value: converted.value };
+  const result: StreamMessage = { kind: 'message', variant: frame.t as StreamVariant, value: typed };
+  originalTypes.set(result, originalType);
+  return result;
+}
+function exactToNormalized(node: V.ExactJson, isRoot: boolean, originalType: string | undefined): NormalizedJson {
+  switch (node.tag) {
+    case 'Null': return null;
+    case 'Bool': return node.value;
+    case 'Integer': return safeInteger(BigInt(node.value));
+    case 'Decimal': return Number(node.text);
+    case 'String': return node.value;
+    case 'Array': return node.items.map(item => exactToNormalized(item, false, undefined));
+    case 'Object': {
+      if (!isRoot && node.members.length === 1 && node.members[0].key === '$bytes' && node.members[0].value.tag === 'String') {
+        const bytesObject: { [key: string]: NormalizedJson } = Object.create(null);
+        bytesObject['$bytes'] = node.members[0].value.value.replace(/=+$/, '');
+        return bytesObject;
+      }
+      const object: { [key: string]: NormalizedJson } = Object.create(null);
+      for (const member of node.members) {
+        if (isRoot && member.key === '$type') continue;
+        object[member.key] = exactToNormalized(member.value, false, undefined);
+      }
+      if (isRoot && originalType !== undefined) object['$type'] = originalType;
+      return object;
+    }
+  }
 }
 export function normalizeFrame(value: RawStreamFrame | DecodeFailure): NormalizedJson {
   if (value.kind === 'failure') return normalizeFailure(value);
@@ -145,7 +180,10 @@ export function normalizeMessage(value: StreamMessage | MessageFailure): Normali
     return { kind: 'failure', operation, phase: 'message', condition: value.condition, offset: null, path: value.path };
   }
   switch (value.kind) {
-    case 'message': return { kind: 'message', variant: value.variant, value: value.value };
+    case 'message': {
+      const encoded = adapter.lexiconRuntime.encode(messageTypeId, value.value);
+      return { kind: 'message', variant: value.variant, value: exactToNormalized(encoded, true, originalTypes.get(value)) };
+    }
     case 'error': return { kind: 'error', error: value.error, message: value.message };
     case 'ignored': return { kind: 'ignored', op: value.op, t: value.t };
   }

@@ -144,7 +144,10 @@ pub(crate) fn describe_server(
                     .collect(),
             ),
         ),
-        ("inviteCodeRequired".into(), JsonValue::Bool(false)),
+        (
+            "inviteCodeRequired".into(),
+            JsonValue::Bool(core.admin_config.invite_code_required),
+        ),
     ];
     if let Some(email) = &core.contact_email {
         fields.push((

@@ -63,10 +63,7 @@ pub(crate) fn prepare_pending_update(
     previous: &VerifiedPlcState,
     operation: &SignedPlcOperation,
 ) -> Result<(), PdsContextError> {
-    let Some(store) = core.repository_store.as_ref() else {
-        return Ok(());
-    };
-    let mut persistent = store.persistent().map_err(|cause| {
+    let persistent = core.repository_store.persistent().map_err(|cause| {
         PdsContextError::Internal(
             ServerFailure::new("PLC update intent loading failed")
                 .with_subject(did.as_str())
@@ -74,9 +71,15 @@ pub(crate) fn prepare_pending_update(
         )
     })?;
     if persistent
-        .state()
-        .pending_plc_updates
-        .contains_key(did.as_str())
+        .get_pending_plc_update(did.as_str())
+        .map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("PLC update intent reading failed")
+                    .with_subject(did.as_str())
+                    .with_source(cause),
+            )
+        })?
+        .is_some()
     {
         return Err(PdsContextError::Unavailable(
             ServerFailure::new("PLC update awaits recovery").with_subject(did.as_str()),
@@ -88,22 +91,19 @@ pub(crate) fn prepare_pending_update(
         cid: operation.cid().as_str().to_owned(),
         previous_cid: previous.cid().as_str().to_owned(),
     };
-    let mut next = persistent.state().clone();
-    next.pending_plc_updates
-        .insert(did.as_str().to_owned(), pending);
-    persistent.replace(next).map_err(|cause| {
-        PdsContextError::Internal(
-            ServerFailure::new("PLC update intent persistence failed")
-                .with_subject(did.as_str())
-                .with_source(cause),
-        )
-    })
+    persistent
+        .put_pending_plc_update(&pending)
+        .map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("PLC update intent persistence failed")
+                    .with_subject(did.as_str())
+                    .with_source(cause),
+            )
+        })
 }
 
 pub(crate) fn recover_pending_updates(core: &mut PdsCore) -> Result<(), PlcUpdateRecoveryFailure> {
-    let Some(store) = core.repository_store.clone() else {
-        return Ok(());
-    };
+    let store = core.repository_store.clone();
     let pending_updates = store
         .persistent()
         .map_err(|cause| {
@@ -113,9 +113,14 @@ pub(crate) fn recover_pending_updates(core: &mut PdsCore) -> Result<(), PlcUpdat
             )
             .with_source(cause)
         })?
-        .state()
-        .pending_plc_updates
-        .clone();
+        .all_pending_plc_updates()
+        .map_err(|cause| {
+            PlcUpdateRecoveryFailure::new(
+                "pending update inventory",
+                "PLC update intents could not be read",
+            )
+            .with_source(cause)
+        })?;
     for pending in pending_updates.values() {
         let fail = |condition| PlcUpdateRecoveryFailure::new(&pending.did, condition);
         let did = Did::new(&pending.did)
@@ -159,14 +164,14 @@ pub(crate) fn recover_pending_updates(core: &mut PdsCore) -> Result<(), PlcUpdat
                     "pending PLC operation CID differs from signed operation",
                 ));
             }
-            let mut persistent = store
+            let persistent = store
                 .persistent()
                 .map_err(|cause| fail("PLC update intent loading failed").with_source(cause))?;
-            let mut next = persistent.state().clone();
-            next.pending_plc_updates.remove(&pending.did);
-            persistent.replace(next).map_err(|cause| {
-                fail("unaccepted PLC update could not be cleared").with_source(cause)
-            })?;
+            persistent
+                .delete_pending_plc_update(&pending.did)
+                .map_err(|cause| {
+                    fail("unaccepted PLC update could not be cleared").with_source(cause)
+                })?;
         } else {
             return Err(
                 fail("PLC update recovery found an unexpected directory CID").with_witness(

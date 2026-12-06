@@ -52,26 +52,18 @@ pub(crate) fn classify_replay(
     core: &crate::core::PdsCore,
     cursor: u64,
 ) -> Result<ReplayClassification, String> {
-    let Some(repository_store) = core.repository_store.as_ref() else {
-        return core
-            .event_bus
-            .as_ref()
-            .ok_or_else(|| "firehose is unavailable".to_owned())?
-            .classify_replay(cursor)
-            .map_err(|error| error.to_string());
-    };
-    let store = repository_store
+    let store = core
+        .repository_store
         .persistent()
         .map_err(|error| error.to_string())?;
-    let latest = store
-        .state()
-        .events
-        .last()
-        .map_or(0, |event| event.cursor());
+    let latest = store.last_event_seq().map_err(|error| error.to_string())?;
     if cursor > latest {
         return Ok(ReplayClassification::Future);
     }
-    durable_event_frames_since(&store.state().events, cursor).map(ReplayClassification::Within)
+    let events = store
+        .list_events_since(cursor, usize::MAX)
+        .map_err(|error| error.to_string())?;
+    durable_event_frames_since(&events, cursor).map(ReplayClassification::Within)
 }
 
 pub fn durable_event_frames_since(
@@ -234,6 +226,7 @@ pub async fn run_session<C>(
     C: EventChannel<SubscribeReposFrame> + 'static,
 {
     let mut rx = bus.subscribe();
+    drop(bus);
 
     let mut delivered = cursor.unwrap_or(0);
     if let Some(c) = cursor {
@@ -319,27 +312,15 @@ pub(crate) fn authorize_persistent_event_delivery(
             crate::account::authorize_persistent_public_sync(core, event.did()).is_ok()
         }
         Ok(SyncEvent::Account(account)) => {
-            if core.repository_store.is_none() {
-                return account.active()
-                    && crate::account::authorize_persistent_public_sync(core, account.did())
-                        .is_ok();
+            let Ok(persistent) = core.repository_store.persistent() else {
+                return false;
+            };
+            let Ok(Some(event)) = persistent.get_event_by_seq(frame.seq) else {
+                return false;
+            };
+            if event.payload() != frame.payload {
+                return false;
             }
-            let Ok(persistent) = core
-                .repository_store
-                .as_ref()
-                .ok_or(())
-                .and_then(|store| store.persistent().map_err(|_| ()))
-            else {
-                return false;
-            };
-            let Some(event) = persistent
-                .state()
-                .events
-                .iter()
-                .find(|event| event.cursor() == frame.seq && event.payload() == frame.payload)
-            else {
-                return false;
-            };
             if account.active()
                 && event.subject_revision() == "1"
                 && matches!(
@@ -355,16 +336,15 @@ pub(crate) fn authorize_persistent_event_delivery(
             let Ok(event_identity) = event.identity() else {
                 return false;
             };
-            persistent
-                .state()
-                .account_transition_receipts
-                .values()
-                .any(|receipt| {
-                    receipt
-                        .publication_event_identity()
-                        .is_some_and(|identity| identity == event_identity)
-                        && receipt.verify_publication(event).is_ok()
-                })
+            let Ok(receipts) = persistent.all_account_transition_receipts() else {
+                return false;
+            };
+            receipts.values().any(|receipt| {
+                receipt
+                    .publication_event_identity()
+                    .is_some_and(|identity| identity == event_identity)
+                    && receipt.verify_publication(&event).is_ok()
+            })
         }
         Ok(SyncEvent::Info(_)) => true,
         Err(_) => false,

@@ -8,7 +8,7 @@ AT Protocol Relay (Big Graph Service) server in Rust (Rust 1.88+). Subscribes to
 
 ```toml
 [dependencies]
-neco-atproto-relay = "0.2"
+neco-atproto-relay = "0.3"
 ```
 
 Also available via the `bgs` feature on `neco-atproto-server`.

@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import neco.atproto.goals.Goals;
+import neco.atproto.lexicon.Lexicon;
 import neco.atproto.wire.Wire;
 import necoherence.semantic.ExactJson;
 
@@ -62,7 +63,13 @@ public final class ClientSmoke {
                 }
             } else if (path.startsWith("/xrpc/app.bsky.actor.getProfile?")) {
                 status = 200;
-                resp = "{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}";
+                if (path.contains("actor=invalid-profile.test")) {
+                    resp = "{\"handle\":\"alice.test\"}";
+                } else if (path.contains("actor=malformed-json.test")) {
+                    resp = "{\"did\":";
+                } else {
+                    resp = "{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}";
+                }
             } else if (path.startsWith("/xrpc/app.bsky.feed.getTimeline")) {
                 status = 200;
                 resp = "{\"feed\":[]}";
@@ -116,17 +123,27 @@ public final class ClientSmoke {
             require(!login.session().toString().contains("access-tok"), "toString must redact accessJwt");
 
             AtprotoClient authed = login.client();
-            JsonNode profile = authed.getProfile("alice.test");
-            equal(profile.get("displayName").asText(), "Alice");
+            Lexicon.TypeAppBskyActorGetProfileDefsMainOutputSchema profile = authed.getProfile("alice.test");
+            equal(profile.value().did(), "did:plc:alice");
+            equal(profile.value().handle(), "alice.test");
+            equal(profile.value().displayName().orElse(null), "Alice");
 
-            JsonNode timeline = authed.getTimeline(10, null);
-            equal(timeline.get("feed").size(), 0);
+            Lexicon.TypeAppBskyFeedGetTimelineDefsMainOutputSchema timeline = authed.getTimeline(10, null);
+            equal(timeline.feed().size(), 0);
 
-            JsonNode post = authed.createPost("Hello AT Protocol!", "2026-12-04T00:00:00Z");
-            equal(post.get("uri").asText(), "at://did:plc:alice/app.bsky.feed.post/3k2post");
+            Lexicon.TypeComAtprotoRepoCreateRecordDefsMainOutputSchema post =
+                    authed.createPost("Hello AT Protocol!", "2026-12-04T00:00:00Z");
+            equal(post.uri(), "at://did:plc:alice/app.bsky.feed.post/3k2post");
+            equal(post.cid(), "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 
-            JsonNode thread = authed.getPostThread("at://did:plc:alice/app.bsky.feed.post/3k2post", 3);
-            equal(thread.get("thread").get("notFound").asBoolean(), true);
+            Lexicon.TypeAppBskyFeedGetPostThreadDefsMainOutputSchema thread =
+                    authed.getPostThread("at://did:plc:alice/app.bsky.feed.post/3k2post", 3);
+            require(
+                    thread.thread() instanceof Lexicon.TypeAppBskyFeedGetPostThreadDefsMainOutputSchemaPropertiesThreadBranch1,
+                    "thread must be notFoundPost branch");
+            var notFound = ((Lexicon.TypeAppBskyFeedGetPostThreadDefsMainOutputSchemaPropertiesThreadBranch1) thread.thread()).value();
+            equal(notFound.notFound(), true);
+            equal(notFound.uri(), "at://did:plc:alice/app.bsky.feed.post/3k2post");
 
             JsonNode resolved = client.call(
                     "com.atproto.identity.resolveHandle",
@@ -164,6 +181,22 @@ public final class ClientSmoke {
             equal(observed.get(6).authorization(), "Bearer access-tok");
             equal(observed.get(7).authorization(), null);
             equal(observed.get(8).authorization(), "Bearer access-tok");
+
+            boolean invalidProfile = false;
+            try {
+                authed.getProfile("invalid-profile.test");
+            } catch (AtprotoClient.ClientException expected) {
+                invalidProfile = expected.kind.equals("response_shape");
+            }
+            require(invalidProfile, "schema-invalid 200 OK getProfile must throw response_shape");
+
+            boolean malformedJson = false;
+            try {
+                authed.getProfile("malformed-json.test");
+            } catch (AtprotoClient.ClientException expected) {
+                malformedJson = expected.kind.equals("response_shape");
+            }
+            require(malformedJson, "malformed JSON 200 OK getProfile must throw response_shape");
         } finally {
             server.stop(0);
         }

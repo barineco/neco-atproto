@@ -564,6 +564,7 @@ fn account_lifecycle_routes_publish_typed_state_changes() {
         .enable_firehose()
         .build_file_test_fixture()
         .expect("file PDS");
+    let durable_store = app.persistent_state().expect("durable store");
     thread::spawn(move || app.serve_listener(listener).expect("serve"));
     let client = TestClient::new();
     wait_ready(&client, &endpoint);
@@ -723,19 +724,18 @@ fn account_lifecycle_routes_publish_typed_state_changes() {
         }
     }
     send_ws_close(&mut firehose);
-    let durable: neco_atproto_pds::persistent_state::PdsPersistentState = serde_json::from_slice(
-        &std::fs::read(directory.path().join("pds-state.json")).expect("durable state"),
-    )
-    .expect("durable state JSON");
+    let durable_events = durable_store.all_events().expect("durable events");
     assert_eq!(
-        durable.events[durable.events.len() - 3..]
+        durable_events[durable_events.len() - 3..]
             .iter()
             .map(neco_atproto_pds::persistent_state::DurableEvent::kind)
             .collect::<Vec<_>>(),
         vec!["#identity", "#account", "#commit"]
     );
-    let activation_receipt = durable
-        .activation_event_receipts
+    let activation_receipts = durable_store
+        .all_activation_event_receipts()
+        .expect("activation receipts");
+    let activation_receipt = activation_receipts
         .values()
         .next()
         .expect("activation receipt");

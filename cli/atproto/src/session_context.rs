@@ -1,7 +1,6 @@
 use crate::{
     failure::{CliFailure, SessionFailure},
     identity,
-    login::field,
     session_store::FileSessionStore,
 };
 use neco_atproto::{
@@ -109,13 +108,11 @@ pub(crate) fn refresh(
             )
             .map_err(SessionFailure::Refresh)?
             .output;
-            let access = field(response.accessJwt, "accessJwt")?;
-            let refresh = field(response.refreshJwt, "refreshJwt")?;
             let replacement = StoredSession::bearer(
                 session.binding().did().clone(),
                 endpoint.clone(),
-                access,
-                Some(refresh),
+                response.accessJwt,
+                Some(response.refreshJwt),
             )
             .map_err(SessionFailure::Credential)?;
             let bytes = replacement.encode().map_err(SessionFailure::Credential)?;
