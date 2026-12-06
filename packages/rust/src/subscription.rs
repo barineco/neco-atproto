@@ -13,7 +13,7 @@ use std::{fmt, time::Instant};
 const OPERATION: &str = "com.atproto.sync.subscribeRepos";
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscribeReposParameters {
-    pub cursor: Option<JsonValue>,
+    pub cursor: Option<SubscriptionCursor>,
     pub extras: Vec<(String, JsonValue)>,
 }
 pub type SubscribeReposMessage =
@@ -149,7 +149,10 @@ impl SubscriptionRequest {
             }
             let mut fields = Vec::new();
             if let Some(cursor_val) = parameters.cursor {
-                fields.push(("cursor".to_owned(), cursor_val));
+                fields.push((
+                    "cursor".to_owned(),
+                    JsonValue::Num(cursor_val.as_i64().into()),
+                ));
             }
             let raw_params = JsonValue::Obj(fields);
             crate::adapter::validate_value(context, &descriptor.params, &raw_params).map_err(
@@ -169,43 +172,9 @@ impl SubscriptionRequest {
                     ))
                 },
             )?;
-            let value = raw_params;
-            let cursor = if let JsonValue::Obj(ref fields) = value {
-                fields
-                    .iter()
-                    .find(|(key, _)| key == "cursor")
-                    .map(|(_, value)| {
-                        let encoded = query_value(OPERATION, value).map_err(|cause| {
-                            SubscriptionFailure::local(
-                                endpoint.url.as_str(),
-                                SubscriptionPhase::Parameters,
-                                SubscriptionCondition::Parameters,
-                            )
-                            .caused(SubscriptionCause::Sdk(cause))
-                        })?;
-                        let neco_atproto_xrpc::QueryValue::Integer(value) = encoded else {
-                            return Err(SubscriptionFailure::local(
-                                endpoint.url.as_str(),
-                                SubscriptionPhase::Parameters,
-                                SubscriptionCondition::Parameters,
-                            ));
-                        };
-                        SubscriptionCursor::new(value).map_err(|mut failure| {
-                            failure.endpoint = endpoint.url.as_str().into();
-                            failure
-                        })
-                    })
-                    .transpose()?
-            } else {
-                return Err(SubscriptionFailure::local(
-                    endpoint.url.as_str(),
-                    SubscriptionPhase::Parameters,
-                    SubscriptionCondition::Parameters,
-                ));
-            };
             Ok(Self {
                 endpoint,
-                cursor,
+                cursor: parameters.cursor,
                 descriptor,
                 context,
             })
@@ -577,12 +546,22 @@ pub enum RemoteErrorClassification {
     Declared,
     Unknown,
 }
+#[derive(Debug)]
 pub struct RemoteSubscriptionError {
     pub classification: RemoteErrorClassification,
     pub error: String,
     pub message: Option<String>,
     pub origin: Origin,
 }
+impl fmt::Display for RemoteSubscriptionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.message {
+            Some(message) => write!(f, "{:?} {}: {}", self.classification, self.error, message),
+            None => write!(f, "{:?} {}", self.classification, self.error),
+        }
+    }
+}
+impl std::error::Error for RemoteSubscriptionError {}
 pub enum SubscriptionCause {
     Sdk(crate::SdkFailure),
     Transport(WebSocketFailure),
@@ -606,7 +585,17 @@ impl fmt::Display for SubscriptionCause {
         write!(f, "{self:?}")
     }
 }
-impl std::error::Error for SubscriptionCause {}
+impl std::error::Error for SubscriptionCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sdk(cause) => Some(cause),
+            Self::Transport(cause) => Some(cause),
+            Self::Frame(cause) => Some(cause),
+            Self::Message(cause) => Some(cause),
+            Self::Remote(cause) => Some(cause),
+        }
+    }
+}
 pub struct SubscriptionFailure {
     pub operation_identity: &'static str,
     pub phase: SubscriptionPhase,
@@ -710,7 +699,7 @@ pub enum SubscriptionRetryAdvice {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    fn parameters(cursor: Option<JsonValue>) -> SubscribeReposParameters {
+    fn parameters(cursor: Option<SubscriptionCursor>) -> SubscribeReposParameters {
         SubscribeReposParameters {
             cursor,
             extras: vec![],
@@ -753,21 +742,12 @@ mod tests {
     #[test]
     fn parameter_range_and_endpoint_validation_have_no_effects() {
         let client = Client::new().unwrap();
-        for number in ["-1", "9223372036854775808"] {
-            assert!(client
-                .subscription_request(
-                    SubscriptionEndpoint::development("ws://127.0.0.1:1").unwrap(),
-                    parameters(Some(
-                        necoherence::exact_json::parse_json_text(number).unwrap(),
-                    ))
-                )
-                .is_err());
-        }
+        assert!(SubscriptionCursor::new(-1).is_err());
         assert_eq!(
             client
                 .subscription_request(
                     SubscriptionEndpoint::development("ws://127.0.0.1:1").unwrap(),
-                    parameters(Some(JsonValue::Num(0.into())))
+                    parameters(Some(SubscriptionCursor::new(0).unwrap()))
                 )
                 .unwrap()
                 .cursor(),
@@ -847,6 +827,54 @@ mod tests {
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn subscription_failure_source_chains_through_subscription_cause() {
+        use std::error::Error;
+        let remote_failure = SubscriptionFailure::local(
+            "wss://pds.example",
+            SubscriptionPhase::Message,
+            SubscriptionCondition::RemoteError,
+        )
+        .caused(SubscriptionCause::Remote(RemoteSubscriptionError {
+            classification: RemoteErrorClassification::Declared,
+            error: "FutureCursor".into(),
+            message: Some("cursor in future".into()),
+            origin: crate::initialize_adapter()
+                .unwrap()
+                .subscription(OPERATION)
+                .unwrap()
+                .source
+                .clone(),
+        }));
+        let hop1 = remote_failure.source().expect("SubscriptionCause source");
+        assert!(hop1.downcast_ref::<SubscriptionCause>().is_some());
+        let hop2 = hop1.source().expect("RemoteSubscriptionError source");
+        let remote = hop2
+            .downcast_ref::<RemoteSubscriptionError>()
+            .expect("downcast RemoteSubscriptionError");
+        assert_eq!(remote.error, "FutureCursor");
+
+        let sdk_failure = SubscriptionFailure::local(
+            "wss://pds.example",
+            SubscriptionPhase::Parameters,
+            SubscriptionCondition::Parameters,
+        )
+        .caused(SubscriptionCause::Sdk(crate::client::SdkFailure::new(
+            OPERATION,
+            crate::client::ExecutionPhase::Context,
+            crate::client::SdkFailureKind::Policy,
+            crate::client::SdkCause::Policy(crate::execution_policy::PolicyFailure::Origin),
+        )));
+        let hop1 = sdk_failure.source().expect("SubscriptionCause");
+        let hop2 = hop1.source().expect("SdkFailure");
+        let hop3 = hop2.source().expect("SdkCause");
+        let hop4 = hop3.source().expect("PolicyFailure");
+        assert_eq!(
+            hop4.downcast_ref::<crate::execution_policy::PolicyFailure>(),
+            Some(&crate::execution_policy::PolicyFailure::Origin)
         );
     }
 }

@@ -214,7 +214,8 @@ mod tests {
             .subscription_request(
                 SubscriptionEndpoint::development(endpoint).unwrap(),
                 SubscribeReposParameters {
-                    cursor: cursor.map(|n| necoherence::exact_json::JsonValue::Num(n.into())),
+                    cursor: cursor
+                        .map(|n| neco_atproto::subscription::SubscriptionCursor::new(n).unwrap()),
                     extras: vec![],
                 },
             )

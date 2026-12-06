@@ -180,7 +180,18 @@ impl fmt::Display for RecordProofError {
     }
 }
 
-impl std::error::Error for RecordProofError {}
+impl std::error::Error for RecordProofError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CarDecode(cause) => Some(cause),
+            Self::CarEncode(cause) => Some(cause),
+            Self::CommitSignature(cause) => Some(cause),
+            Self::Mst(cause) => Some(cause),
+            Self::Path(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
 
 impl fmt::Display for CarDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1599,4 +1610,48 @@ pub fn invert_diff_car(
         });
     }
     Ok(restored)
+}
+
+#[cfg(test)]
+mod source_chain_tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn record_proof_error_source_chains_to_all_wrapped_causes() {
+        let decode_err = RecordProofError::CarDecode(CarDecodeError::InvalidCar(
+            neco_car::CarError::UnexpectedEnd,
+        ));
+        let hop1 = decode_err.source().expect("CarDecodeError source");
+        assert!(hop1.downcast_ref::<CarDecodeError>().is_some());
+        let hop2 = hop1.source().expect("CarError source");
+        assert!(hop2.downcast_ref::<neco_car::CarError>().is_some());
+
+        let encode_err = RecordProofError::CarEncode(CarEncodeError::WriteFailed(
+            neco_car::CarError::UnexpectedEnd,
+        ));
+        let hop1 = encode_err.source().expect("CarEncodeError source");
+        assert!(hop1.downcast_ref::<CarEncodeError>().is_some());
+        let hop2 = hop1.source().expect("CarError source");
+        assert!(hop2.downcast_ref::<neco_car::CarError>().is_some());
+
+        let sig_err = RecordProofError::CommitSignature(CommitVerifyError::SignatureMismatch);
+        assert!(sig_err
+            .source()
+            .and_then(|e| e.downcast_ref::<CommitVerifyError>())
+            .is_some());
+
+        let mst_err = RecordProofError::Mst(MstError::LimitExceeded);
+        assert!(mst_err
+            .source()
+            .and_then(|e| e.downcast_ref::<MstError>())
+            .is_some());
+
+        let path_err =
+            RecordProofError::Path(crate::record::RepositoryPath::parse("invalid").unwrap_err());
+        assert!(path_err
+            .source()
+            .and_then(|e| e.downcast_ref::<crate::record::RepositoryPathError>())
+            .is_some());
+    }
 }

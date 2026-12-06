@@ -858,8 +858,14 @@ fn user_activate_account_cannot_override_admin_suspend_or_takedown() {
     assert_eq!(status, 200);
     let did = created["did"].as_str().expect("did").to_owned();
     let access_jwt = created["accessJwt"].as_str().expect("accessJwt").to_owned();
+    let refresh_jwt = created["refreshJwt"]
+        .as_str()
+        .expect("refreshJwt")
+        .to_owned();
     let user_auth = format!("Bearer {access_jwt}");
     let user_header = [("Authorization", user_auth.as_str())];
+    let refresh_auth = format!("Bearer {refresh_jwt}");
+    let refresh_header = [("Authorization", refresh_auth.as_str())];
 
     for (action, expected_status) in [("suspend", "suspended"), ("takedown", "takendown")] {
         let (status, _) = server.post_json(
@@ -868,6 +874,28 @@ fn user_activate_account_cannot_override_admin_suspend_or_takedown() {
             &json!({ "did": did, "action": action }),
         );
         assert_eq!(status, 200);
+
+        let (status, _) = server.request(
+            "GET",
+            "/xrpc/com.atproto.server.getSession",
+            &user_header,
+            None,
+        );
+        assert_eq!(
+            status, 403,
+            "pre-existing Bearer accessJwt getSession must fail while {expected_status}"
+        );
+
+        let (status, _) = server.request(
+            "POST",
+            "/xrpc/com.atproto.server.refreshSession",
+            &refresh_header,
+            None,
+        );
+        assert_eq!(
+            status, 403,
+            "pre-existing Bearer refreshJwt refreshSession must fail while {expected_status}"
+        );
 
         let (status, _) = server.request(
             "POST",
@@ -914,4 +942,199 @@ fn user_activate_account_cannot_override_admin_suspend_or_takedown() {
         status, 200,
         "user self-activate must succeed from deactivated"
     );
+}
+
+#[test]
+fn update_subject_status_enforces_closed_state_input_matrix() {
+    let server = TestServer::start_memory(Some("admin-pw"), false);
+    let admin_auth = basic_auth("admin", "admin-pw");
+    let admin_header = [("Authorization", admin_auth.as_str())];
+
+    let (status, created) = server.post_json(
+        "/xrpc/com.atproto.server.createAccount",
+        &[],
+        &json!({
+            "handle": "matrix.test",
+            "password": "password-1234",
+            "email": "matrix@example.test",
+        }),
+    );
+    assert_eq!(status, 200);
+    let did = created["did"].as_str().expect("did").to_owned();
+
+    for (takedown_val, deactivated_val) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let (status, err) = server.post_json(
+            "/xrpc/com.atproto.admin.updateSubjectStatus",
+            &admin_header,
+            &json!({
+                "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+                "takedown": { "applied": takedown_val },
+                "deactivated": { "applied": deactivated_val },
+            }),
+        );
+        assert_eq!(status, 400, "simultaneous fields must fail: {err}");
+        assert_eq!(err["error"], "InvalidRequest");
+    }
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "deactivated": { "applied": true },
+        }),
+    );
+    assert_eq!(status, 200, "deactivate: {body}");
+    assert_eq!(body["deactivated"]["applied"], true);
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "deactivated": { "applied": true },
+        }),
+    );
+    assert_eq!(status, 200, "idempotent deactivate: {body}");
+    assert_eq!(body["deactivated"]["applied"], true);
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "takedown": { "applied": false },
+        }),
+    );
+    assert_eq!(status, 200, "deactivated + takedown false: {body}");
+    assert_eq!(body["deactivated"]["applied"], true);
+    assert_eq!(body["takedown"]["applied"], false);
+    let (status, info) = server.request(
+        "GET",
+        &format!("/xrpc/com.atproto.admin.getAccountInfo?did={did}"),
+        &admin_header,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(info["status"], "deactivated");
+    assert_eq!(info["active"], false);
+
+    let (status, _) = server.post_json(
+        "/xrpc/com.atproto.server.createSession",
+        &[],
+        &json!({ "identifier": "matrix.test", "password": "password-1234" }),
+    );
+    assert_eq!(
+        status, 200,
+        "createSession on deactivated must succeed for repair"
+    );
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "deactivated": { "applied": false },
+        }),
+    );
+    assert_eq!(status, 200, "reactivate from deactivated: {body}");
+    assert_eq!(body["deactivated"]["applied"], false);
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "takedown": { "applied": true, "ref": "case-42" },
+        }),
+    );
+    assert_eq!(status, 200, "takedown: {body}");
+    assert_eq!(body["takedown"]["applied"], true);
+    assert_eq!(body["takedown"]["ref"], "case-42");
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "takedown": { "applied": true, "ref": "case-42" },
+        }),
+    );
+    assert_eq!(status, 200, "idempotent takedown: {body}");
+    assert_eq!(body["takedown"]["applied"], true);
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "deactivated": { "applied": false },
+        }),
+    );
+    assert_eq!(status, 200, "takendown + deactivated false: {body}");
+    assert_eq!(body["takedown"]["applied"], true);
+    assert_eq!(body["deactivated"]["applied"], false);
+    let (status, info) = server.request(
+        "GET",
+        &format!("/xrpc/com.atproto.admin.getAccountInfo?did={did}"),
+        &admin_header,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(info["status"], "takendown");
+    assert_eq!(info["active"], false);
+
+    let (status, _) = server.post_json(
+        "/xrpc/com.atproto.server.createSession",
+        &[],
+        &json!({ "identifier": "matrix.test", "password": "password-1234" }),
+    );
+    assert_eq!(status, 401, "createSession on takendown must be rejected");
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "takedown": { "applied": false },
+        }),
+    );
+    assert_eq!(status, 200, "lift takedown: {body}");
+    assert_eq!(body["takedown"]["applied"], false);
+
+    let (status, _) = server.post_json(
+        "/xrpc/neco.pds.admin.updateAccountStatus",
+        &admin_header,
+        &json!({ "did": did, "action": "suspend" }),
+    );
+    assert_eq!(status, 200);
+
+    let (status, body) = server.post_json(
+        "/xrpc/com.atproto.admin.updateSubjectStatus",
+        &admin_header,
+        &json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": did },
+            "takedown": { "applied": false },
+        }),
+    );
+    assert_eq!(status, 200, "suspended + takedown false: {body}");
+    assert_eq!(body["takedown"]["applied"], false);
+    let (status, info) = server.request(
+        "GET",
+        &format!("/xrpc/com.atproto.admin.getAccountInfo?did={did}"),
+        &admin_header,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(info["status"], "suspended");
+    assert_eq!(info["active"], false);
+
+    let (status, _) = server.post_json(
+        "/xrpc/com.atproto.server.createSession",
+        &[],
+        &json!({ "identifier": "matrix.test", "password": "password-1234" }),
+    );
+    assert_eq!(status, 401, "createSession on suspended must be rejected");
 }

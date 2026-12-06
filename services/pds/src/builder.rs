@@ -72,6 +72,40 @@ impl TokenValidator for PdsCoreValidator {
                         message: Some("session DID differs".into()),
                     });
                 }
+                let account_bytes = self
+                    .store
+                    .get_account_by_did(&claims.sub)
+                    .map_err(|_| XrpcErrorResponse {
+                        status: 500,
+                        error: Some("InternalServerError".into()),
+                        message: Some("account lookup failed".into()),
+                    })?
+                    .ok_or_else(|| XrpcErrorResponse {
+                        status: 401,
+                        error: Some("InvalidToken".into()),
+                        message: Some("account is absent".into()),
+                    })?;
+                let account = PdsCore::decode_account_bytes(&account_bytes).map_err(|_| {
+                    XrpcErrorResponse {
+                        status: 500,
+                        error: Some("InternalServerError".into()),
+                        message: Some("account decoding failed".into()),
+                    }
+                })?;
+                if account.credentials_revoked {
+                    return Err(XrpcErrorResponse {
+                        status: 401,
+                        error: Some("InvalidToken".into()),
+                        message: Some("account credentials are revoked".into()),
+                    });
+                }
+                if !account.permits_bearer_session() {
+                    return Err(XrpcErrorResponse {
+                        status: 403,
+                        error: Some("Forbidden".into()),
+                        message: Some("account is not available".into()),
+                    });
+                }
                 Ok(AuthInfo {
                     did: claims.sub,
                     scope: if claims.raw_scope == "refresh" {
@@ -100,6 +134,7 @@ pub(crate) type SharedState = Arc<Mutex<PdsCore>>;
 #[derive(Clone)]
 pub struct SdkPdsApp {
     pub(crate) state: SharedState,
+    validator: Arc<dyn TokenValidator>,
     event_bus: Option<Arc<PdsEventBus>>,
     get_routes: Vec<(String, PdsGetRouteHandler)>,
     plc_documents: Option<PlcDocumentLookup>,
@@ -114,8 +149,13 @@ impl SdkPdsApp {
         event_bus: Option<Arc<PdsEventBus>>,
         get_routes: Vec<(String, PdsGetRouteHandler)>,
     ) -> Self {
+        let validator = Arc::new(PdsCoreValidator {
+            token_issuer: state.token_issuer.clone(),
+            store: state.store.clone(),
+        }) as Arc<dyn TokenValidator>;
         Self {
             state: Arc::new(Mutex::new(state)),
+            validator,
             event_bus,
             get_routes,
             plc_documents: None,
@@ -231,17 +271,10 @@ impl SdkPdsApp {
 
     fn build_router(self) -> App<SharedState> {
         let state_arc = self.state;
+        let validator = self.validator;
         let event_bus = self.event_bus;
         let get_routes = self.get_routes;
         let plc_documents = self.plc_documents;
-
-        let validator = {
-            let s = state_arc.lock().expect("state lock");
-            Arc::new(PdsCoreValidator {
-                token_issuer: s.token_issuer.clone(),
-                store: s.store.clone(),
-            })
-        } as Arc<dyn TokenValidator>;
 
         let mut router = App::new(state_arc.clone());
 
@@ -352,7 +385,13 @@ impl SdkPdsApp {
                             .into_response();
                     }
                 };
-                let s = state.lock().expect("state lock");
+                let Ok(s) = state.lock() else {
+                    return (
+                        neco_atproto_server_core::http_host::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "",
+                    )
+                        .into_response();
+                };
                 match Handle::new(&handle)
                     .ok()
                     .and_then(|h| s.store.resolve_handle(h.as_str()).ok())

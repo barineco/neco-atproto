@@ -1744,7 +1744,7 @@ fn in_memory_unified_storage_supports_full_lifecycle_and_check_account_status() 
             .subscription_request(
                 SubscriptionEndpoint::development(&ws_endpoint).expect("endpoint"),
                 SubscribeReposParameters {
-                    cursor: Some(JsonValue::Num(0.into())),
+                    cursor: Some(SubscriptionCursor::new(0).expect("cursor")),
                     extras: vec![],
                 },
             )

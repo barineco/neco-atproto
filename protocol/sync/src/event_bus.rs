@@ -42,7 +42,11 @@ pub enum EventChannelError {
     /// The receiver lagged behind and lost `u64` messages.
     Lagged(u64),
     /// A durable producer attempted to publish a non-consecutive cursor.
-    SequenceMismatch { expected: u64, actual: u64 },
+    SequenceMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    Poisoned,
 }
 
 impl core::fmt::Display for EventChannelError {
@@ -56,6 +60,7 @@ impl core::fmt::Display for EventChannelError {
                     "event sequence mismatch: expected {expected}, got {actual}"
                 )
             }
+            Self::Poisoned => f.write_str("event channel lock poisoned"),
         }
     }
 }
@@ -121,7 +126,10 @@ impl<C: EventChannel<SubscribeReposFrame>> EventBus<C> {
     where
         F: FnOnce(u64) -> SubscribeReposFrame,
     {
-        let mut history = self.history.lock().expect("event bus history poisoned");
+        let mut history = self
+            .history
+            .lock()
+            .map_err(|_| EventChannelError::Poisoned)?;
         let seq = self.seq_counter.load(Ordering::SeqCst) + 1;
         let frame = build(seq);
         debug_assert_eq!(frame.seq, seq, "publish closure must use the assigned seq");
@@ -166,13 +174,17 @@ impl<C: EventChannel<SubscribeReposFrame>> EventBus<C> {
 
     /// Sets the next publish position from a verified durable cursor.
     pub fn resume_after(&self, cursor: u64) {
-        let _history = self.history.lock().expect("event bus history poisoned");
-        self.seq_counter.store(cursor, Ordering::SeqCst);
+        if let Ok(_history) = self.history.lock() {
+            self.seq_counter.store(cursor, Ordering::SeqCst);
+        }
     }
 
     /// Publishes a frame whose sequence was assigned by the durable event log.
     pub fn publish_durable(&self, frame: SubscribeReposFrame) -> Result<u64, EventChannelError> {
-        let mut history = self.history.lock().expect("event bus history poisoned");
+        let mut history = self
+            .history
+            .lock()
+            .map_err(|_| EventChannelError::Poisoned)?;
         let expected = self.seq_counter.load(Ordering::SeqCst) + 1;
         if frame.seq != expected {
             return Err(EventChannelError::SequenceMismatch {
@@ -227,7 +239,7 @@ impl<C: EventChannel<SubscribeReposFrame>> EventBus<C> {
     pub fn history_len(&self) -> usize {
         self.history
             .lock()
-            .expect("event bus history poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
 }
@@ -479,6 +491,51 @@ mod tests {
         assert!(bus.inner.0.lock().unwrap().is_empty());
         assert_eq!(bus.publish_commit(|seq| Ok(dummy_frame(seq))).unwrap(), 1);
     }
+
+    #[test]
+    fn poisoned_history_returns_error_without_panicking() {
+        let bus = make_bus_with_capacity(4);
+        bus.publish(dummy_frame).unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = bus.history.lock().unwrap();
+            panic!("poison bus history");
+        });
+        assert_eq!(bus.publish(dummy_frame), Err(EventChannelError::Poisoned));
+        assert_eq!(
+            bus.publish_durable(dummy_frame(2)),
+            Err(EventChannelError::Poisoned)
+        );
+        assert_eq!(bus.history_len(), 1);
+        bus.resume_after(10);
+        assert_eq!(bus.seq_counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn commit_publish_error_source_chains_to_root_causes() {
+        use std::error::Error;
+        let decode_err = neco_cbor::decode_dag(&[]).unwrap_err();
+        let encode_err = CommitPublishError::Encode {
+            seq: 1,
+            cause: crate::error::SyncError::CborDecode(decode_err.clone()),
+        };
+        let hop1 = encode_err.source().expect("SyncError source");
+        assert!(hop1.downcast_ref::<crate::error::SyncError>().is_some());
+        let hop2 = hop1.source().expect("DecodeError source");
+        assert_eq!(
+            hop2.downcast_ref::<neco_cbor::DecodeError>(),
+            Some(&decode_err)
+        );
+
+        let channel_err = CommitPublishError::Channel {
+            seq: 2,
+            cause: EventChannelError::Poisoned,
+        };
+        let source = channel_err.source().expect("EventChannelError source");
+        assert_eq!(
+            source.downcast_ref::<EventChannelError>(),
+            Some(&EventChannelError::Poisoned)
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -504,4 +561,12 @@ impl std::fmt::Display for CommitPublishError {
         write!(f, "publish commit frame: {self:?}")
     }
 }
-impl std::error::Error for CommitPublishError {}
+impl std::error::Error for CommitPublishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Encode { cause, .. } => Some(cause),
+            Self::Channel { cause, .. } => Some(cause),
+            Self::Sequence { .. } | Self::Poisoned { .. } => None,
+        }
+    }
+}

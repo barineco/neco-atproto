@@ -139,7 +139,13 @@ impl fmt::Display for SafeOAuthCause {
         write!(f, "OAuth cause {:?}", self)
     }
 }
-impl std::error::Error for SafeOAuthCause {}
+impl std::error::Error for SafeOAuthCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.hash
+            .as_ref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OAuthErrorCode(String);
 impl OAuthErrorCode {

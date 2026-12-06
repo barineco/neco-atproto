@@ -104,7 +104,7 @@ fn firehose(endpoint: &str, cursor: Option<i64>) -> neco_atproto::subscription::
         .subscription_request(
             SubscriptionEndpoint::development(endpoint).expect("endpoint"),
             SubscribeReposParameters {
-                cursor: cursor.map(|value| ExactJson::Num(value.into())),
+                cursor: cursor.map(|value| SubscriptionCursor::new(value).expect("cursor")),
                 extras: vec![],
             },
         )

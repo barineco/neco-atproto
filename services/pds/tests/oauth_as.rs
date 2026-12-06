@@ -1887,3 +1887,907 @@ fn orthogonality_revoking_client_a_does_not_affect_client_b_other_user_or_bearer
 
     stop_pds(pds);
 }
+
+fn fetch_as_dpop_nonce(endpoint: &str, secret: &neco_p256::SecretKey, jti: &str) -> String {
+    let par_url = format!("{endpoint}/oauth/par");
+    let proof = sign_dpop_jwt(
+        secret,
+        "POST",
+        &par_url,
+        current_unix_secs(),
+        jti,
+        None,
+        None,
+        false,
+    );
+    let resp = http_request(
+        "POST",
+        &par_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("dpop", &proof),
+        ],
+        &[],
+    );
+    resp.header("dpop-nonce")
+        .expect("dpop-nonce header")
+        .to_owned()
+}
+
+fn create_par_and_get_csrf(
+    endpoint: &str,
+    secret: &neco_p256::SecretKey,
+    client_id: &str,
+    redirect_uri: &str,
+    challenge: &str,
+    jti: &str,
+) -> (String, String, String) {
+    let nonce = fetch_as_dpop_nonce(endpoint, secret, &format!("{jti}-init"));
+    let par_url = format!("{endpoint}/oauth/par");
+    let par_proof = sign_dpop_jwt(
+        secret,
+        "POST",
+        &par_url,
+        current_unix_secs(),
+        jti,
+        Some(&nonce),
+        None,
+        false,
+    );
+    let par_body = form_encode(&[
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("scope", "atproto"),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ]);
+    let par_resp = http_request(
+        "POST",
+        &par_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("dpop", &par_proof),
+        ],
+        &par_body,
+    );
+    assert_eq!(
+        par_resp.status,
+        201,
+        "PAR failed: {}",
+        String::from_utf8_lossy(&par_resp.body)
+    );
+    let request_uri = par_resp.json()["request_uri"]
+        .as_str()
+        .expect("request_uri")
+        .to_owned();
+    let next_nonce = par_resp
+        .header("dpop-nonce")
+        .expect("dpop-nonce")
+        .to_owned();
+
+    let mut auth_url = Url::parse(&format!("{endpoint}/oauth/authorize")).unwrap();
+    auth_url
+        .query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("request_uri", &request_uri);
+    let get_resp = http_request("GET", auth_url.as_str(), &[], &[]);
+    assert_eq!(get_resp.status, 200);
+    let html = String::from_utf8(get_resp.body).unwrap();
+    let csrf_token = extract_hidden_input(&html, "csrf_token");
+    (request_uri, csrf_token, next_nonce)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn issue_auth_code_raw(
+    endpoint: &str,
+    secret: &neco_p256::SecretKey,
+    client_id: &str,
+    redirect_uri: &str,
+    challenge: &str,
+    handle: &str,
+    password: &str,
+    jti: &str,
+) -> (String, String) {
+    let (request_uri, csrf_token, next_nonce) =
+        create_par_and_get_csrf(endpoint, secret, client_id, redirect_uri, challenge, jti);
+    let post_body = form_encode(&[
+        ("client_id", client_id),
+        ("request_uri", &request_uri),
+        ("csrf_token", &csrf_token),
+        ("identifier", handle),
+        ("password", password),
+        ("decision", "approve"),
+    ]);
+    let post_resp = http_request(
+        "POST",
+        &format!("{endpoint}/oauth/authorize"),
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &post_body,
+    );
+    assert_eq!(post_resp.status, 303);
+    let location = post_resp.header("location").expect("location");
+    let code = Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .expect("code param");
+    (code, next_nonce)
+}
+
+#[test]
+fn concurrent_exchange_code_allows_exactly_one_winner() {
+    use std::sync::{Arc, Barrier};
+
+    let pds = start_memory_pds();
+    let endpoint = pds.endpoint().to_owned();
+    let (_did, _bearer) = create_account(&endpoint, "conc-code.test", "conc-pw-1");
+
+    let secret = neco_p256::SecretKey::generate().unwrap();
+    let redirect_uri = "http://127.0.0.1:9301/cb";
+    let client_id =
+        "http://localhost/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9301%2Fcb&scope=atproto";
+    let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    let challenge = sha256_b64url(verifier.as_bytes());
+
+    let (code, nonce) = issue_auth_code_raw(
+        &endpoint,
+        &secret,
+        client_id,
+        redirect_uri,
+        &challenge,
+        "conc-code.test",
+        "conc-pw-1",
+        "jti-conc-code-par",
+    );
+
+    let workers = 4usize;
+    let barrier = Arc::new(Barrier::new(workers));
+    let token_url = format!("{endpoint}/oauth/token");
+    let mut handles = Vec::new();
+    for idx in 0..workers {
+        let proof = sign_dpop_jwt(
+            &secret,
+            "POST",
+            &token_url,
+            current_unix_secs(),
+            &format!("jti-conc-code-{idx}"),
+            Some(&nonce),
+            None,
+            false,
+        );
+        let body = form_encode(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("code", &code),
+            ("code_verifier", verifier),
+        ]);
+        let barrier = Arc::clone(&barrier);
+        let url = token_url.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            http_request(
+                "POST",
+                &url,
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("dpop", &proof),
+                ],
+                &body,
+            )
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut failures = 0usize;
+    for handle in handles {
+        let resp = handle.join().unwrap();
+        if resp.status == 200 {
+            winners += 1;
+        } else {
+            assert_eq!(resp.status, 400);
+            assert_eq!(resp.json()["error"], "invalid_grant");
+            failures += 1;
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(failures, workers - 1);
+
+    stop_pds(pds);
+}
+
+#[test]
+fn concurrent_refresh_token_allows_exactly_one_winner() {
+    use std::sync::{Arc, Barrier};
+
+    let pds = start_memory_pds();
+    let endpoint = pds.endpoint().to_owned();
+    let (_did, _bearer) = create_account(&endpoint, "conc-ref.test", "conc-pw-2");
+
+    let secret = neco_p256::SecretKey::generate().unwrap();
+    let redirect_uri = "http://127.0.0.1:9302/cb";
+    let client_id =
+        "http://localhost/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9302%2Fcb&scope=atproto";
+    let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    let challenge = sha256_b64url(verifier.as_bytes());
+
+    let (code, nonce) = issue_auth_code_raw(
+        &endpoint,
+        &secret,
+        client_id,
+        redirect_uri,
+        &challenge,
+        "conc-ref.test",
+        "conc-pw-2",
+        "jti-conc-ref-par",
+    );
+    let token_url = format!("{endpoint}/oauth/token");
+    let ex_proof = sign_dpop_jwt(
+        &secret,
+        "POST",
+        &token_url,
+        current_unix_secs(),
+        "jti-conc-ref-ex",
+        Some(&nonce),
+        None,
+        false,
+    );
+    let ex_body = form_encode(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("code", &code),
+        ("code_verifier", verifier),
+    ]);
+    let ex_resp = http_request(
+        "POST",
+        &token_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("dpop", &ex_proof),
+        ],
+        &ex_body,
+    );
+    assert_eq!(ex_resp.status, 200);
+    let refresh_token = ex_resp.json()["refresh_token"]
+        .as_str()
+        .expect("refresh_token")
+        .to_owned();
+    let ref_nonce = ex_resp.header("dpop-nonce").expect("dpop-nonce").to_owned();
+
+    let workers = 4usize;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::new();
+    for idx in 0..workers {
+        let proof = sign_dpop_jwt(
+            &secret,
+            "POST",
+            &token_url,
+            current_unix_secs(),
+            &format!("jti-conc-ref-{idx}"),
+            Some(&ref_nonce),
+            None,
+            false,
+        );
+        let body = form_encode(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", &refresh_token),
+        ]);
+        let barrier = Arc::clone(&barrier);
+        let url = token_url.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            http_request(
+                "POST",
+                &url,
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("dpop", &proof),
+                ],
+                &body,
+            )
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut failures = 0usize;
+    for handle in handles {
+        let resp = handle.join().unwrap();
+        if resp.status == 200 {
+            winners += 1;
+        } else {
+            assert_eq!(resp.status, 400);
+            assert_eq!(resp.json()["error"], "invalid_grant");
+            failures += 1;
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(failures, workers - 1);
+
+    stop_pds(pds);
+}
+
+#[test]
+fn concurrent_dpop_jti_replay_allows_exactly_one_winner() {
+    use std::sync::{Arc, Barrier};
+
+    let pds = start_memory_pds();
+    let endpoint = pds.endpoint().to_owned();
+
+    let secret = neco_p256::SecretKey::generate().unwrap();
+    let redirect_uri = "http://127.0.0.1:9303/cb";
+    let client_id =
+        "http://localhost/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9303%2Fcb&scope=atproto";
+    let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    let challenge = sha256_b64url(verifier.as_bytes());
+
+    let nonce = fetch_as_dpop_nonce(&endpoint, &secret, "jti-conc-replay-init");
+    let par_url = format!("{endpoint}/oauth/par");
+    let shared_proof = sign_dpop_jwt(
+        &secret,
+        "POST",
+        &par_url,
+        current_unix_secs(),
+        "jti-conc-shared-single",
+        Some(&nonce),
+        None,
+        false,
+    );
+    let par_body = form_encode(&[
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("scope", "atproto"),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+    ]);
+
+    let workers = 4usize;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let barrier = Arc::clone(&barrier);
+        let url = par_url.clone();
+        let proof = shared_proof.clone();
+        let body = par_body.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            http_request(
+                "POST",
+                &url,
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("dpop", &proof),
+                ],
+                &body,
+            )
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut failures = 0usize;
+    for handle in handles {
+        let resp = handle.join().unwrap();
+        if resp.status == 201 {
+            winners += 1;
+        } else {
+            assert_eq!(resp.status, 400);
+            assert_eq!(resp.json()["error"], "invalid_dpop_proof");
+            failures += 1;
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(failures, workers - 1);
+
+    stop_pds(pds);
+}
+
+#[test]
+fn concurrent_authorize_approve_vs_deny_allows_exactly_one_winner() {
+    use std::sync::{Arc, Barrier};
+
+    let pds = start_memory_pds();
+    let endpoint = pds.endpoint().to_owned();
+    let (_did, _bearer) = create_account(&endpoint, "conc-auth.test", "conc-pw-4");
+
+    let secret = neco_p256::SecretKey::generate().unwrap();
+    let redirect_uri = "http://127.0.0.1:9304/cb";
+    let client_id =
+        "http://localhost/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9304%2Fcb&scope=atproto";
+    let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    let challenge = sha256_b64url(verifier.as_bytes());
+
+    let (request_uri, csrf_token, _nonce) = create_par_and_get_csrf(
+        &endpoint,
+        &secret,
+        client_id,
+        redirect_uri,
+        &challenge,
+        "jti-conc-auth-par",
+    );
+
+    let decisions = ["approve", "deny", "approve", "deny"];
+    let barrier = Arc::new(Barrier::new(decisions.len()));
+    let auth_url = format!("{endpoint}/oauth/authorize");
+    let mut handles = Vec::new();
+    for decision in decisions {
+        let body = form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &csrf_token),
+            ("identifier", "conc-auth.test"),
+            ("password", "conc-pw-4"),
+            ("decision", decision),
+        ]);
+        let barrier = Arc::clone(&barrier);
+        let url = auth_url.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            http_request(
+                "POST",
+                &url,
+                &[("content-type", "application/x-www-form-urlencoded")],
+                &body,
+            )
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut failures = 0usize;
+    for handle in handles {
+        let resp = handle.join().unwrap();
+        if resp.status == 303 {
+            winners += 1;
+        } else {
+            assert_eq!(resp.status, 400);
+            assert_eq!(resp.json()["error"], "invalid_request");
+            failures += 1;
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(failures, decisions.len() - 1);
+
+    stop_pds(pds);
+}
+
+#[test]
+fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
+    use neco_atproto_identity::plc::{SignedPlcOperation, VerifiedPlcState};
+    use neco_atproto_pds::api::PdsSigningKey;
+    use neco_atproto_pds::plc_directory::PlcDirectoryPort;
+    use neco_atproto_pds::signing::FileRepositoryKeyPort;
+    use neco_atproto_pds::storage_ports::{TABLE_OAUTH_AUTH_CODES, TABLE_OAUTH_TOKENS};
+    use neco_atproto_pds::{EmailTokenDeliveryPort, EmailTokenPurpose, PdsBuilder};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct LifecyclePlc {
+        states: Arc<Mutex<BTreeMap<String, VerifiedPlcState>>>,
+    }
+
+    impl PlcDirectoryPort for LifecyclePlc {
+        fn submit_operation(
+            &self,
+            did: &Did,
+            operation: &SignedPlcOperation,
+        ) -> Result<String, IdentityFailure> {
+            let mut guard = self.states.lock().unwrap();
+            let next = match guard.get(did.as_str()) {
+                None => VerifiedPlcState::from_genesis(operation)?,
+                Some(current) => current.apply(operation)?,
+            };
+            let cid = next.cid().as_str().to_owned();
+            guard.insert(did.as_str().to_owned(), next);
+            Ok(cid)
+        }
+
+        fn current_state(&self, did: &Did) -> Result<VerifiedPlcState, IdentityFailure> {
+            self.states
+                .lock()
+                .unwrap()
+                .get(did.as_str())
+                .cloned()
+                .ok_or_else(|| {
+                    IdentityFailure::new(
+                        IdentityFailureKind::DidNotFound,
+                        "current_state",
+                        did.as_str(),
+                        "lifecycle-plc",
+                        "not found",
+                    )
+                })
+        }
+    }
+
+    impl IdentityTransport for LifecyclePlc {
+        fn resolve_handle(
+            &mut self,
+            handle: &neco_atproto_core::Handle,
+        ) -> Result<ResolutionObservation, IdentityFailure> {
+            Err(IdentityFailure::new(
+                IdentityFailureKind::HandleNotFound,
+                "resolve_handle",
+                handle.as_str(),
+                "lifecycle-plc",
+                "unused",
+            ))
+        }
+
+        fn resolve_did(&mut self, did: &Did) -> Result<ResolutionObservation, IdentityFailure> {
+            let doc = self.current_state(did)?.document()?;
+            Ok(ResolutionObservation::new(
+                "resolve_did",
+                "lifecycle-plc",
+                serde_json::to_vec(doc.raw()).unwrap(),
+                SourceKind::Plc,
+            ))
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturingEmailDelivery {
+        tokens: Mutex<Vec<String>>,
+    }
+
+    impl EmailTokenDeliveryPort for CapturingEmailDelivery {
+        fn deliver(
+            &self,
+            _purpose: EmailTokenPurpose,
+            _did: &Did,
+            _email: &str,
+            token: &str,
+            _expires_at: u64,
+        ) -> Result<(), String> {
+            self.tokens.lock().unwrap().push(token.to_owned());
+            Ok(())
+        }
+    }
+
+    let key_dir = tempfile::tempdir().unwrap();
+    let plc = LifecyclePlc::default();
+    let email_delivery = Arc::new(CapturingEmailDelivery::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}");
+
+    let app = PdsBuilder::new(Did::new("did:web:pds.test").unwrap())
+        .jwt_secret([0x55; 32])
+        .pds_endpoint(&endpoint)
+        .plc_signer(Arc::new(PdsSigningKey::from_bytes([0x66; 32]).unwrap()))
+        .repository_key_port(Arc::new(
+            FileRepositoryKeyPort::open(key_dir.path().join("keys")).unwrap(),
+        ))
+        .plc_directory(Arc::new(plc.clone()))
+        .identity_resolver(Arc::new(Mutex::new(ResolvingIdentity::new(
+            plc,
+            ResolutionEnvironment::Development,
+        ))))
+        .email_token_delivery(email_delivery.clone())
+        .admin_password("admin-secret")
+        .build_memory()
+        .unwrap();
+
+    let persistent_state = app.persistent_state().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let server_thread = std::thread::spawn(move || {
+        let _ = app.serve_listener_until_stopped(listener, stop_flag);
+    });
+    wait_ready(&endpoint);
+
+    let admin_auth = format!("Basic {}", neco_base64::encode(b"admin:admin-secret"));
+    let redirect_uri = "http://127.0.0.1:9310/cb";
+    let client_id =
+        "http://localhost/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9310%2Fcb&scope=atproto";
+    let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    let challenge = sha256_b64url(verifier.as_bytes());
+    let secret = neco_p256::SecretKey::generate().unwrap();
+
+    for (idx, transition) in ["suspend", "takedown", "deactivate", "delete"]
+        .iter()
+        .enumerate()
+    {
+        let handle = format!("life-{transition}.test");
+        let password = format!("pw-{transition}-123");
+        let (did, bearer_jwt) = create_account(&endpoint, &handle, &password);
+
+        let (code_for_token, tok_nonce) = issue_auth_code_raw(
+            &endpoint,
+            &secret,
+            client_id,
+            redirect_uri,
+            &challenge,
+            &handle,
+            &password,
+            &format!("jti-life-par-tok-{idx}"),
+        );
+        let token_url = format!("{endpoint}/oauth/token");
+        let ex_proof = sign_dpop_jwt(
+            &secret,
+            "POST",
+            &token_url,
+            current_unix_secs(),
+            &format!("jti-life-ex-tok-{idx}"),
+            Some(&tok_nonce),
+            None,
+            false,
+        );
+        let ex_body = form_encode(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("code", &code_for_token),
+            ("code_verifier", verifier),
+        ]);
+        let ex_resp = http_request(
+            "POST",
+            &token_url,
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("dpop", &ex_proof),
+            ],
+            &ex_body,
+        );
+        assert_eq!(ex_resp.status, 200);
+        let access_token = ex_resp.json()["access_token"].as_str().unwrap().to_owned();
+        let refresh_token = ex_resp.json()["refresh_token"].as_str().unwrap().to_owned();
+
+        let (pending_code, pending_nonce) = issue_auth_code_raw(
+            &endpoint,
+            &secret,
+            client_id,
+            redirect_uri,
+            &challenge,
+            &handle,
+            &password,
+            &format!("jti-life-par-pending-{idx}"),
+        );
+
+        match *transition {
+            "suspend" | "takedown" => {
+                let body = serde_json::to_vec(&json!({
+                    "did": did,
+                    "action": transition,
+                }))
+                .unwrap();
+                let resp = http_request(
+                    "POST",
+                    &format!("{endpoint}/xrpc/neco.pds.admin.updateAccountStatus"),
+                    &[
+                        ("content-type", "application/json"),
+                        ("authorization", &admin_auth),
+                    ],
+                    &body,
+                );
+                assert_eq!(resp.status, 200, "admin {transition} failed");
+            }
+            "deactivate" => {
+                let resp = http_request(
+                    "POST",
+                    &format!("{endpoint}/xrpc/com.atproto.server.deactivateAccount"),
+                    &[
+                        ("content-type", "application/json"),
+                        ("authorization", &format!("Bearer {bearer_jwt}")),
+                    ],
+                    b"{}",
+                );
+                assert_eq!(resp.status, 200, "deactivate failed");
+            }
+            "delete" => {
+                let req_del = http_request(
+                    "POST",
+                    &format!("{endpoint}/xrpc/com.atproto.server.requestAccountDelete"),
+                    &[("authorization", &format!("Bearer {bearer_jwt}"))],
+                    &[],
+                );
+                assert_eq!(req_del.status, 200, "requestAccountDelete failed");
+                let del_token = email_delivery
+                    .tokens
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .expect("deletion token delivered");
+                let del_body = serde_json::to_vec(&json!({
+                    "did": did,
+                    "password": password,
+                    "token": del_token,
+                }))
+                .unwrap();
+                let del_resp = http_request(
+                    "POST",
+                    &format!("{endpoint}/xrpc/com.atproto.server.deleteAccount"),
+                    &[
+                        ("content-type", "application/json"),
+                        ("authorization", &format!("Bearer {bearer_jwt}")),
+                    ],
+                    &del_body,
+                );
+                assert_eq!(del_resp.status, 200, "deleteAccount failed");
+            }
+            _ => unreachable!(),
+        }
+
+        let remaining_tokens: Vec<_> = persistent_state
+            .metadata()
+            .list_kv(TABLE_OAUTH_TOKENS)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, bytes)| {
+                serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .and_then(|v| v.get("did").and_then(Value::as_str).map(|d| d == did))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            remaining_tokens.is_empty(),
+            "TABLE_OAUTH_TOKENS must be empty for {did} after {transition}"
+        );
+
+        let remaining_codes: Vec<_> = persistent_state
+            .metadata()
+            .list_kv(TABLE_OAUTH_AUTH_CODES)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, bytes)| {
+                serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .and_then(|v| v.get("did").and_then(Value::as_str).map(|d| d == did))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            remaining_codes.is_empty(),
+            "TABLE_OAUTH_AUTH_CODES must be empty for {did} after {transition}"
+        );
+
+        let pending_ex_proof = sign_dpop_jwt(
+            &secret,
+            "POST",
+            &token_url,
+            current_unix_secs(),
+            &format!("jti-life-ex-after-{idx}"),
+            Some(&pending_nonce),
+            None,
+            false,
+        );
+        let pending_ex_body = form_encode(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect_uri),
+            ("code", &pending_code),
+            ("code_verifier", verifier),
+        ]);
+        let pending_ex_resp = http_request(
+            "POST",
+            &token_url,
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("dpop", &pending_ex_proof),
+            ],
+            &pending_ex_body,
+        );
+        assert_eq!(
+            pending_ex_resp.status, 400,
+            "exchange_code must be rejected after {transition}"
+        );
+        assert_eq!(pending_ex_resp.json()["error"], "invalid_grant");
+
+        let ref_nonce = pending_ex_resp
+            .header("dpop-nonce")
+            .expect("dpop-nonce")
+            .to_owned();
+        let ref_proof = sign_dpop_jwt(
+            &secret,
+            "POST",
+            &token_url,
+            current_unix_secs(),
+            &format!("jti-life-ref-after-{idx}"),
+            Some(&ref_nonce),
+            None,
+            false,
+        );
+        let ref_body = form_encode(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("refresh_token", &refresh_token),
+        ]);
+        let ref_resp = http_request(
+            "POST",
+            &token_url,
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("dpop", &ref_proof),
+            ],
+            &ref_body,
+        );
+        assert_eq!(
+            ref_resp.status, 400,
+            "refresh_token must be rejected after {transition}"
+        );
+        assert_eq!(ref_resp.json()["error"], "invalid_grant");
+
+        let session_url = format!("{endpoint}/xrpc/com.atproto.server.getSession");
+        let rs_init_proof = sign_dpop_jwt(
+            &secret,
+            "GET",
+            &session_url,
+            current_unix_secs(),
+            &format!("jti-life-rs-init-{idx}"),
+            None,
+            Some(&access_token),
+            false,
+        );
+        let rs_init = http_request(
+            "GET",
+            &session_url,
+            &[
+                ("authorization", &format!("DPoP {access_token}")),
+                ("dpop", &rs_init_proof),
+            ],
+            &[],
+        );
+        let rs_nonce = rs_init
+            .header("dpop-nonce")
+            .expect("rs dpop-nonce")
+            .to_owned();
+        let rs_proof = sign_dpop_jwt(
+            &secret,
+            "GET",
+            &session_url,
+            current_unix_secs(),
+            &format!("jti-life-rs-after-{idx}"),
+            Some(&rs_nonce),
+            Some(&access_token),
+            false,
+        );
+        let rs_resp = http_request(
+            "GET",
+            &session_url,
+            &[
+                ("authorization", &format!("DPoP {access_token}")),
+                ("dpop", &rs_proof),
+            ],
+            &[],
+        );
+        assert_eq!(
+            rs_resp.status, 401,
+            "DPoP access token must be rejected after {transition}"
+        );
+
+        let (new_req_uri, new_csrf, _) = create_par_and_get_csrf(
+            &endpoint,
+            &secret,
+            client_id,
+            redirect_uri,
+            &challenge,
+            &format!("jti-life-new-auth-{idx}"),
+        );
+        let new_auth_body = form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &new_req_uri),
+            ("csrf_token", &new_csrf),
+            ("identifier", &handle),
+            ("password", &password),
+            ("decision", "approve"),
+        ]);
+        let new_auth_resp = http_request(
+            "POST",
+            &format!("{endpoint}/oauth/authorize"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            &new_auth_body,
+        );
+        assert_eq!(
+            new_auth_resp.status, 401,
+            "new /oauth/authorize must be rejected after {transition}"
+        );
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server_thread.join();
+}

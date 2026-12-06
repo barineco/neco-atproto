@@ -243,7 +243,35 @@ mod socket_failure {
             write!(f, "WebSocket {:?}: {:?}", self.phase, self.condition)
         }
     }
-    impl Error for WebSocketFailure {}
+    impl Error for WebSocketFailure {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.raw_cause()
+                .map(|cause| cause as &(dyn Error + 'static))
+        }
+    }
 }
 #[cfg(feature = "websocket")]
 pub use socket_failure::WebSocketFailure;
+
+#[cfg(all(test, feature = "websocket"))]
+mod tests {
+    use super::*;
+    use std::error::Error;
+    use std::io;
+
+    #[test]
+    fn websocket_failure_source_downcasts_to_underlying_io_error() {
+        let failure = WebSocketFailure::io(
+            "wss://pds.example",
+            WebSocketPhase::Connect,
+            io::Error::new(io::ErrorKind::ConnectionRefused, "refused"),
+            None,
+            false,
+        );
+        let source = failure.source().expect("io::Error source");
+        let io_err = source
+            .downcast_ref::<io::Error>()
+            .expect("downcast io::Error");
+        assert_eq!(io_err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+}

@@ -2222,3 +2222,23 @@ fn oauth_observed_failure_displays_origin_status_and_valid_json_error() {
         "OAuth Begin Par: Predicate(Status), server https://auth.example, HTTP 500"
     );
 }
+
+#[test]
+fn oauth_failure_source_chains_through_safe_oauth_cause_to_hash_error() {
+    use std::error::Error;
+    let root = neco_sha2::Sha256Error::MessageTooLong {
+        processed: 0,
+        appended: 1,
+        maximum: 0,
+    };
+    let mut failure = OAuthFailure::new(
+        OAuthOperation::Begin,
+        OAuthStage::Crypto,
+        OAuthFailureKind::Crypto,
+    );
+    failure.cause.hash = Some(root);
+    let hop1 = failure.source().expect("SafeOAuthCause source");
+    assert!(hop1.downcast_ref::<SafeOAuthCause>().is_some());
+    let hop2 = hop1.source().expect("Sha256Error source");
+    assert_eq!(hop2.downcast_ref::<neco_sha2::Sha256Error>(), Some(&root));
+}

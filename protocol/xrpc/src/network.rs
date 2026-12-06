@@ -31,6 +31,24 @@ pub enum ExecutionFailure {
     InstructionDigest(Sha256Error),
 }
 
+impl std::fmt::Display for ExecutionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reducer(failure) => write!(f, "network execution reducer failed: {failure:?}"),
+            Self::InstructionDigest(error) => write!(f, "instruction digest failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ExecutionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Reducer(_) => None,
+            Self::InstructionDigest(error) => Some(error),
+        }
+    }
+}
+
 pub trait OperationExecutor {
     fn endpoint(&self) -> &str;
 

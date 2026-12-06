@@ -62,23 +62,10 @@ pub(crate) fn dispatch_xrpc_request(
     let dpop_token = dpop_authorization_token(request.headers()).map(str::to_owned);
     let dpop_proof = dpop_proof_header(request.headers()).map(str::to_owned);
 
-    if let Some(access_token) = dpop_token {
-        let (store, pds_endpoint) = match state.lock() {
-            Ok(core) => match core.metadata_store() {
-                Ok(store) => (store, core.pds_endpoint.clone()),
-                Err(err) => {
-                    return crate::oauth::http::oauth_error_response(
-                        &crate::oauth::OAuthAsError::new(
-                            500,
-                            "server_error",
-                            "dispatch_xrpc_request",
-                            "metadata store access failed",
-                        )
-                        .with_source(err),
-                    );
-                }
-            },
-            Err(_) => {
+    let mut core = match state.lock() {
+        Ok(core) => core,
+        Err(_) => {
+            if dpop_token.is_some() {
                 return crate::oauth::http::oauth_error_response(&crate::oauth::OAuthAsError::new(
                     500,
                     "server_error",
@@ -86,7 +73,30 @@ pub(crate) fn dispatch_xrpc_request(
                     "PDS state lock is poisoned",
                 ));
             }
+            return xrpc_error_response(XrpcErrorResponse {
+                status: 500,
+                error: Some("InternalServerError".to_owned()),
+                message: Some("PDS state lock is poisoned".to_owned()),
+            });
+        }
+    };
+
+    if let Some(access_token) = dpop_token {
+        let store = match core.metadata_store() {
+            Ok(store) => store,
+            Err(err) => {
+                return crate::oauth::http::oauth_error_response(
+                    &crate::oauth::OAuthAsError::new(
+                        500,
+                        "server_error",
+                        "dispatch_xrpc_request",
+                        "metadata store access failed",
+                    )
+                    .with_source(err),
+                );
+            }
         };
+        let pds_endpoint = core.pds_endpoint.clone();
         let now = crate::api::pds_current_timestamp();
         match route.auth {
             XrpcRouteAuth::Refresh => {
@@ -125,7 +135,7 @@ pub(crate) fn dispatch_xrpc_request(
                 let response = dispatch_xrpc_request_inner(
                     route,
                     request,
-                    state,
+                    &mut core,
                     validator,
                     Some((verified.did, access_token)),
                 );
@@ -136,7 +146,8 @@ pub(crate) fn dispatch_xrpc_request(
                 );
             }
             XrpcRouteAuth::None => {
-                let response = dispatch_xrpc_request_inner(route, request, state, validator, None);
+                let response =
+                    dispatch_xrpc_request_inner(route, request, &mut core, validator, None);
                 if let Ok(nonce) = crate::oauth::dpop::issue_dpop_nonce(
                     store.as_ref(),
                     crate::oauth::dpop::DpopNonceNamespace::ResourceServer,
@@ -149,17 +160,15 @@ pub(crate) fn dispatch_xrpc_request(
         }
     }
 
-    let response = dispatch_xrpc_request_inner(route, request, state.clone(), validator, None);
+    let response = dispatch_xrpc_request_inner(route, request, &mut core, validator, None);
     if dpop_proof.is_some() {
-        if let Ok(core) = state.lock() {
-            if let Ok(store) = core.metadata_store() {
-                if let Ok(nonce) = crate::oauth::dpop::issue_dpop_nonce(
-                    store.as_ref(),
-                    crate::oauth::dpop::DpopNonceNamespace::ResourceServer,
-                    crate::api::pds_current_timestamp(),
-                ) {
-                    return crate::oauth::http::attach_header(response, "dpop-nonce", &nonce);
-                }
+        if let Ok(store) = core.metadata_store() {
+            if let Ok(nonce) = crate::oauth::dpop::issue_dpop_nonce(
+                store.as_ref(),
+                crate::oauth::dpop::DpopNonceNamespace::ResourceServer,
+                crate::api::pds_current_timestamp(),
+            ) {
+                return crate::oauth::http::attach_header(response, "dpop-nonce", &nonce);
             }
         }
     }
@@ -169,12 +178,12 @@ pub(crate) fn dispatch_xrpc_request(
 fn dispatch_xrpc_request_inner(
     route: XrpcRouteSpec,
     mut request: Request,
-    state: SharedState,
+    core: &mut PdsCore,
     validator: &dyn TokenValidator,
     dpop_actor: Option<(String, String)>,
 ) -> Response {
     let headers = request.headers().clone();
-    let contracts = state.lock().expect("state lock").contracts.clone();
+    let contracts = core.contracts.clone();
     let query =
         match crate::contract_transport::query_to_json(&contracts, route.nsid, request.raw_query())
         {
@@ -357,7 +366,6 @@ fn dispatch_xrpc_request_inner(
         }
     }
 
-    let mut core = state.lock().expect("state lock");
     if route.nsid == "com.atproto.server.getSession" && is_dpop_actor {
         let Some(did) = bearer_did.clone() else {
             return xrpc_error_response(XrpcErrorResponse {
@@ -380,26 +388,22 @@ fn dispatch_xrpc_request_inner(
             .and_then(|value| neco_atproto_core::Did::new(value).ok());
         let result = match route.nsid {
             "com.atproto.server.reserveSigningKey" => {
-                crate::hosting_routes::reserve_signing_key(&mut core, &input)
+                crate::hosting_routes::reserve_signing_key(core, &input)
             }
             "com.atproto.identity.getRecommendedDidCredentials" => match did {
-                Some(did) => {
-                    crate::hosting_routes::get_recommended_did_credentials(&mut core, &did)
-                }
+                Some(did) => crate::hosting_routes::get_recommended_did_credentials(core, &did),
                 None => Err(did_action_did_absent()),
             },
             "com.atproto.identity.requestPlcOperationSignature" => match did {
-                Some(did) => {
-                    crate::hosting_routes::request_plc_operation_signature(&mut core, &did)
-                }
+                Some(did) => crate::hosting_routes::request_plc_operation_signature(core, &did),
                 None => Err(did_action_did_absent()),
             },
             "com.atproto.identity.signPlcOperation" => match did {
-                Some(did) => crate::hosting_routes::sign_plc_operation(&mut core, &did, &input),
+                Some(did) => crate::hosting_routes::sign_plc_operation(core, &did, &input),
                 None => Err(did_action_did_absent()),
             },
             "com.atproto.identity.submitPlcOperation" => match did {
-                Some(did) => crate::hosting_routes::submit_plc_operation(&mut core, &did, &input),
+                Some(did) => crate::hosting_routes::submit_plc_operation(core, &did, &input),
                 None => Err(did_action_did_absent()),
             },
             _ => unreachable!("did signing action was selected above"),
@@ -423,15 +427,25 @@ fn dispatch_xrpc_request_inner(
                 message: Some("repository DID is absent".to_owned()),
             });
         };
-        let content_length = repository_import.as_ref().map_or(0, |body| body.len());
+        let Some(import_stream) = repository_import.as_mut() else {
+            return xrpc_error_response(XrpcErrorResponse {
+                status: 400,
+                error: Some("InvalidRequest".to_owned()),
+                message: Some(
+                    "input $: bounded application/vnd.ipld.car Content-Length is required"
+                        .to_owned(),
+                ),
+            });
+        };
+        let content_length = import_stream.len();
         let result = crate::inactive_import::import_repository_reader(
-            &mut core,
+            core,
             &did,
-            repository_import.as_mut().expect("validated import stream"),
+            import_stream,
             content_length,
         );
         let ok = result.is_ok();
-        crate::hosting_routes::record_import_repo(&mut core, &did, content_length, ok);
+        crate::hosting_routes::record_import_repo(core, &did, content_length, ok);
         return match result {
             Ok(_) => operation_response(route, &contracts, JsonValue::Obj(Vec::new())),
             Err(error) => xrpc_error_response(operation_error_response(OperationError(
@@ -482,8 +496,8 @@ fn dispatch_xrpc_request_inner(
                 }
             },
         };
-        let page = crate::inactive_import::list_missing_blobs(&mut core, &did, cursor, limit);
-        crate::hosting_routes::record_list_missing_blobs(&mut core, &did, page.is_ok());
+        let page = crate::inactive_import::list_missing_blobs(core, &did, cursor, limit);
+        crate::hosting_routes::record_list_missing_blobs(core, &did, page.is_ok());
         return match page {
             Ok(page) => operation_response(
                 route,
@@ -524,11 +538,11 @@ fn dispatch_xrpc_request_inner(
         if let Some(did) = bearer_did
             .as_deref()
             .and_then(|value| neco_atproto_core::Did::new(value).ok())
-            .filter(|did| crate::inactive_import::is_inactive_account(&core, did))
+            .filter(|did| crate::inactive_import::is_inactive_account(core, did))
         {
             let bytes = binary_body.as_deref().unwrap_or_default();
-            let blob = crate::inactive_import::upload_inactive_blob(&mut core, &did, bytes);
-            crate::hosting_routes::record_upload_blob(&mut core, &did, bytes.len(), blob.is_ok());
+            let blob = crate::inactive_import::upload_inactive_blob(core, &did, bytes);
+            crate::hosting_routes::record_upload_blob(core, &did, bytes.len(), blob.is_ok());
             return match blob {
                 Ok(cid) => operation_response(
                     route,
@@ -603,7 +617,7 @@ fn dispatch_xrpc_request_inner(
                 ),
             )));
         };
-        return match crate::account::store_preferences(&mut core, &did, preferences) {
+        return match crate::account::store_preferences(core, &did, preferences) {
             Ok(()) => operation_response(route, &contracts, JsonValue::Obj(Vec::new())),
             Err(error) => xrpc_error_response(operation_error_response(OperationError(error))),
         };
@@ -699,7 +713,7 @@ fn dispatch_xrpc_request_inner(
                 })
             }
         };
-        let grant = match crate::account::authorize_persistent_public_sync(&core, &subject) {
+        let grant = match crate::account::authorize_persistent_public_sync(core, &subject) {
             Ok(grant) => grant,
             Err(_) => {
                 return xrpc_error_response(XrpcErrorResponse {
@@ -721,9 +735,9 @@ fn dispatch_xrpc_request_inner(
                 message: Some("verified account actor is absent".to_owned()),
             });
         };
-        let outcome = dispatch_account_lifecycle(&mut core, route.nsid, &input, &actor);
+        let outcome = dispatch_account_lifecycle(core, route.nsid, &input, &actor);
         crate::hosting_routes::record_account_lifecycle(
-            &mut core,
+            core,
             route.nsid,
             &actor.did,
             outcome.is_ok(),
@@ -734,7 +748,7 @@ fn dispatch_xrpc_request_inner(
         };
     }
     if let Some((subject, grant)) = &public_sync {
-        if crate::account::consume_persistent_public_sync(&core, subject, grant).is_err() {
+        if crate::account::consume_persistent_public_sync(core, subject, grant).is_err() {
             return xrpc_error_response(XrpcErrorResponse {
                 status: 403,
                 error: Some("Forbidden".to_owned()),
@@ -743,7 +757,7 @@ fn dispatch_xrpc_request_inner(
         }
     }
     let executed = {
-        let mut operations = PdsOperations { pds: &mut *core };
+        let mut operations = PdsOperations { pds: core };
         operations.execute(route.nsid, input)
     };
     if route.nsid == "com.atproto.server.createAccount" {
@@ -753,7 +767,7 @@ fn dispatch_xrpc_request_inner(
                 .and_then(JsonValue::as_str)
                 .and_then(|value| neco_atproto_core::Did::new(value).ok())
             {
-                crate::hosting_routes::record_create_account(&mut core, &did, true);
+                crate::hosting_routes::record_create_account(core, &did, true);
             }
         }
     }
@@ -1615,5 +1629,66 @@ mod failure_tests {
             assert_eq!(response.error.as_deref(), Some(name));
             assert_eq!(response.message.as_deref(), Some("Invalid operation"));
         }
+    }
+
+    struct RejectAllValidator;
+
+    impl TokenValidator for RejectAllValidator {
+        fn validate(
+            &self,
+            _token: &str,
+        ) -> Result<neco_atproto_xrpc::server::AuthInfo, XrpcErrorResponse> {
+            Err(XrpcErrorResponse {
+                status: 401,
+                error: Some("InvalidToken".to_owned()),
+                message: Some("rejected".to_owned()),
+            })
+        }
+    }
+
+    #[test]
+    fn poisoned_state_mutex_returns_500_without_panicking() {
+        use neco_atproto_server_core::http_host::http::{Method, StatusCode};
+
+        let app = crate::PdsBuilder::new(neco_atproto_core::Did::new("did:web:pds.test").unwrap())
+            .jwt_secret([0x44; 32])
+            .build_test_fixture();
+        let state = app.state.clone();
+        let poisoned = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison mutex intentionally");
+        })
+        .join();
+        assert!(state.lock().is_err());
+
+        let route = crate::routes::XrpcRouteSpec {
+            nsid: "com.atproto.server.describeServer",
+            method: crate::routes::XrpcRouteMethod::Get,
+            auth: XrpcRouteAuth::None,
+        };
+        let req = Request::new(Method::Get, "/xrpc/com.atproto.server.describeServer");
+        let resp = dispatch_xrpc_request(route, req, state.clone(), &RejectAllValidator);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let dpop_req = Request::new(Method::Get, "/xrpc/com.atproto.server.getSession")
+            .with_header("authorization", "DPoP some-token");
+        let dpop_route = crate::routes::XrpcRouteSpec {
+            nsid: "com.atproto.server.getSession",
+            method: crate::routes::XrpcRouteMethod::Get,
+            auth: XrpcRouteAuth::Access,
+        };
+        let dpop_resp =
+            dispatch_xrpc_request(dpop_route, dpop_req, state.clone(), &RejectAllValidator);
+        assert_eq!(dpop_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let par_req = Request::new(Method::Post, "/oauth/par");
+        let par_resp = crate::oauth::http::handle_par(par_req, state.clone());
+        assert_eq!(par_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let admin_req = Request::new(Method::Get, crate::admin::PATH_GET_ACCOUNT_INFO)
+            .with_query("did=did:plc:abc");
+        let admin_resp = crate::admin::handle_get_account_info(admin_req, state);
+        assert_eq!(admin_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

@@ -67,8 +67,9 @@ export class ClientError extends Error {
     public readonly kind: string,
     message: string,
     public readonly detail: unknown = null,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "ClientError";
   }
 }
@@ -188,12 +189,23 @@ export class AtprotoClient {
             "xrpc_error",
             `XRPC error for ${operationId} (HTTP ${String(response.status)})`,
             decoded,
+            { cause: error },
           );
         }
-        throw new ClientError(error.phase, `request failed for ${operationId}: ${error.phase}`, error.detail);
+        throw new ClientError(
+          error.phase,
+          `request failed for ${operationId}: ${error.phase}`,
+          error.detail,
+          { cause: error },
+        );
       }
       if (error instanceof networkBinding.NetworkBindingError) {
-        throw new ClientError("request_invalid", `invalid request for ${operationId}: ${error.kind}`, error.detail);
+        throw new ClientError(
+          "request_invalid",
+          `invalid request for ${operationId}: ${error.kind}`,
+          error.detail,
+          { cause: error },
+        );
       }
       throw error;
     }
@@ -319,13 +331,23 @@ export class AtprotoClient {
       execution = await executor.execute(descriptor.descriptor_id, instruction);
     } catch (error) {
       if (error instanceof networkBinding.NetworkBindingError) {
-        throw new ClientError("request_invalid", `invalid request for ${operationId}: ${error.kind}`, error.detail);
+        throw new ClientError(
+          "request_invalid",
+          `invalid request for ${operationId}: ${error.kind}`,
+          error.detail,
+          { cause: error },
+        );
       }
       throw error;
     }
     const outcome = execution.terminal.outcome;
     if (outcome.tag !== "Response") {
-      throw new ClientError("transport", `request failed for ${operationId}: transport`, outcome);
+      throw new ClientError(
+        "transport",
+        `request failed for ${operationId}: transport`,
+        outcome,
+        { cause: outcome },
+      );
     }
     const response = outcome.response;
     const responseBody = new Uint8Array(response.body);
@@ -340,6 +362,7 @@ export class AtprotoClient {
         "xrpc_error",
         `XRPC error for ${operationId} (HTTP ${String(response.status)})`,
         decoded,
+        { cause: decoded },
       );
     }
     let text: string;
@@ -350,6 +373,7 @@ export class AtprotoClient {
         "response_shape",
         `response body for ${operationId} is not valid UTF-8`,
         error,
+        { cause: error },
       );
     }
     try {
@@ -364,12 +388,14 @@ export class AtprotoClient {
           "response_shape",
           `invalid typed response for ${operationId}: ${error.message}`,
           error,
+          { cause: error },
         );
       }
       throw new ClientError(
         "response_shape",
         `invalid typed response for ${operationId}`,
         error,
+        { cause: error },
       );
     }
   }

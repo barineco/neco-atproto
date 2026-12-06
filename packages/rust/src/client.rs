@@ -267,7 +267,21 @@ impl fmt::Display for SdkCause {
         f.write_str(self.category())
     }
 }
-impl std::error::Error for SdkCause {}
+impl std::error::Error for SdkCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Policy(cause) => Some(cause),
+            Self::Wire(cause) => Some(cause),
+            Self::Runtime(cause) => Some(cause),
+            Self::Xrpc(cause) => Some(cause),
+            Self::Execution(cause) => Some(cause),
+            Self::OAuth(cause) => Some(cause),
+            Self::Store(cause) => Some(cause),
+            Self::LexiconInitialization(cause) => Some(cause),
+            Self::AdapterInitialization(cause) => Some(cause),
+        }
+    }
+}
 pub struct SdkFailure {
     pub operation_identity: String,
     pub phase: ExecutionPhase,
@@ -1380,6 +1394,42 @@ mod tests {
         assert_eq!(
             failure.to_string(),
             "app.bsky.actor.getProfile Response: Network, server https://pds.example"
+        );
+    }
+
+    #[test]
+    fn sdk_failure_source_chains_through_sdk_cause_to_root_error() {
+        use std::error::Error;
+        let root = neco_sha2::Sha256Error::MessageTooLong {
+            processed: 0,
+            appended: 1,
+            maximum: 0,
+        };
+        let exec_failure = SdkFailure::new(
+            "com.atproto.server.getSession",
+            ExecutionPhase::Dispatch,
+            SdkFailureKind::Network,
+            SdkCause::Execution(neco_atproto_xrpc::ExecutionFailure::InstructionDigest(root)),
+        );
+        let hop1 = exec_failure.source().expect("SdkCause source");
+        assert!(hop1.downcast_ref::<SdkCause>().is_some());
+        let hop2 = hop1.source().expect("ExecutionFailure source");
+        assert!(hop2
+            .downcast_ref::<neco_atproto_xrpc::ExecutionFailure>()
+            .is_some());
+        let hop3 = hop2.source().expect("Sha256Error source");
+        assert_eq!(hop3.downcast_ref::<neco_sha2::Sha256Error>(), Some(&root));
+
+        let policy_err = policy_failure(
+            "com.atproto.server.getSession",
+            ExecutionPhase::Context,
+            PolicyFailure::Origin,
+        );
+        let hop1 = policy_err.source().expect("SdkCause source");
+        let hop2 = hop1.source().expect("PolicyFailure source");
+        assert_eq!(
+            hop2.downcast_ref::<PolicyFailure>(),
+            Some(&PolicyFailure::Origin)
         );
     }
 }

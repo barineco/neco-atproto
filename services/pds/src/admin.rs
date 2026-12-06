@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 
 use crate::account::{
     account_lifecycle_administration, transition_persistent_account, AccountAvailability,
-    AccountLifecycleAdministrationPort, AccountTransitionAction,
+    AccountLifecycleAdministrationPort, AccountTransitionAction, KnownAccountStatus,
+    PreservedAccountStatus,
 };
 use crate::builder::SharedState;
 use crate::http::{query_param, rfc3339_now};
@@ -655,6 +656,116 @@ struct SubjectRefInput {
     did: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CurrentSubjectState {
+    Available,
+    Takendown,
+    Deactivated,
+    Suspended,
+    Deleted,
+    OtherUnavailable,
+}
+
+impl CurrentSubjectState {
+    fn from_availability(availability: &AccountAvailability) -> Self {
+        match availability {
+            AccountAvailability::Available { status: None, .. } => Self::Available,
+            AccountAvailability::Unavailable {
+                status: Some(PreservedAccountStatus::Known(KnownAccountStatus::Takendown)),
+                ..
+            } => Self::Takendown,
+            AccountAvailability::Unavailable {
+                status: Some(PreservedAccountStatus::Known(KnownAccountStatus::Deactivated)),
+                ..
+            } => Self::Deactivated,
+            AccountAvailability::Unavailable {
+                status: Some(PreservedAccountStatus::Known(KnownAccountStatus::Suspended)),
+                ..
+            } => Self::Suspended,
+            AccountAvailability::Unavailable {
+                status: Some(PreservedAccountStatus::Known(KnownAccountStatus::Deleted)),
+                ..
+            } => Self::Deleted,
+            _ => Self::OtherUnavailable,
+        }
+    }
+}
+
+enum SubjectStatusRequest {
+    Takedown(StatusAttr),
+    Deactivated(StatusAttr),
+}
+
+enum SubjectStatusDecision {
+    NoOp,
+    Transition(AccountTransitionAction),
+}
+
+fn decide_subject_status_transition(
+    current: CurrentSubjectState,
+    request: &SubjectStatusRequest,
+) -> SubjectStatusDecision {
+    match (current, request) {
+        (CurrentSubjectState::Takendown, SubjectStatusRequest::Takedown(attr)) if attr.applied => {
+            SubjectStatusDecision::NoOp
+        }
+        (_, SubjectStatusRequest::Takedown(attr)) if attr.applied => {
+            SubjectStatusDecision::Transition(AccountTransitionAction::Takedown)
+        }
+        (CurrentSubjectState::Takendown, SubjectStatusRequest::Takedown(_)) => {
+            SubjectStatusDecision::Transition(AccountTransitionAction::Activate)
+        }
+        (_, SubjectStatusRequest::Takedown(_)) => SubjectStatusDecision::NoOp,
+        (CurrentSubjectState::Deactivated, SubjectStatusRequest::Deactivated(attr))
+            if attr.applied =>
+        {
+            SubjectStatusDecision::NoOp
+        }
+        (_, SubjectStatusRequest::Deactivated(attr)) if attr.applied => {
+            SubjectStatusDecision::Transition(AccountTransitionAction::Deactivate {
+                delete_after: None,
+            })
+        }
+        (CurrentSubjectState::Deactivated, SubjectStatusRequest::Deactivated(_)) => {
+            SubjectStatusDecision::Transition(AccountTransitionAction::Activate)
+        }
+        (_, SubjectStatusRequest::Deactivated(_)) => SubjectStatusDecision::NoOp,
+    }
+}
+
+fn load_subject_state(
+    core: &crate::core::PdsCore,
+    did: &Did,
+) -> Result<CurrentSubjectState, Response> {
+    let account_bytes = match core.store.get_account_by_did(did.as_str()) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(error_response(
+                StatusCode::NOT_FOUND,
+                "AccountNotFound",
+                "account not found",
+            ))
+        }
+        Err(_) => {
+            return Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "account loading failed",
+            ))
+        }
+    };
+    let account = crate::core::PdsCore::decode_account_bytes(&account_bytes).map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "account decoding failed",
+        )
+    })?;
+    Ok(CurrentSubjectState::from_availability(
+        &account.availability,
+    ))
+}
+
 pub(crate) fn handle_update_subject_status(req: Request, state: SharedState) -> Response {
     let mut core = match state.lock() {
         Ok(core) => core,
@@ -697,46 +808,48 @@ pub(crate) fn handle_update_subject_status(req: Request, state: SharedState) -> 
             )
         }
     };
-    let takedown_applied = input.takedown.as_ref().map(|attr| attr.applied);
-    let deactivated_applied = input.deactivated.as_ref().map(|attr| attr.applied);
-    if takedown_applied.is_none() && deactivated_applied.is_none() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "either takedown or deactivated must be provided",
-        );
-    }
-    if takedown_applied == Some(true) && deactivated_applied == Some(true) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "takedown and deactivated cannot both be applied simultaneously",
-        );
-    }
-    let capability = match admin_capability_identity() {
-        Ok(id) => id,
+    let requested = match (input.takedown, input.deactivated) {
+        (None, None) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "either takedown or deactivated must be provided",
+            );
+        }
+        (Some(_), Some(_)) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "takedown and deactivated cannot both be provided simultaneously",
+            );
+        }
+        (Some(attr), None) => SubjectStatusRequest::Takedown(attr),
+        (None, Some(attr)) => SubjectStatusRequest::Deactivated(attr),
+    };
+    let current_state = match load_subject_state(&core, &did) {
+        Ok(state) => state,
         Err(resp) => return resp,
     };
-    let observed_at = rfc3339_now();
-    let result = if takedown_applied == Some(true) {
-        account_lifecycle_administration(&mut core).takedown(&did, &capability, &observed_at)
-    } else if deactivated_applied == Some(true) {
-        transition_persistent_account(
-            &mut core,
-            &did,
-            AccountTransitionAction::Deactivate { delete_after: None },
-            &capability,
-            &observed_at,
-        )
-        .map(|_| ())
-    } else {
-        account_lifecycle_administration(&mut core)
-            .activate(&did, &capability, &observed_at)
-            .map(|_| ())
+    let decision = decide_subject_status_transition(current_state, &requested);
+    let actual_state = match decision {
+        SubjectStatusDecision::NoOp => current_state,
+        SubjectStatusDecision::Transition(action) => {
+            let capability = match admin_capability_identity() {
+                Ok(id) => id,
+                Err(resp) => return resp,
+            };
+            let observed_at = rfc3339_now();
+            if let Err(err) =
+                transition_persistent_account(&mut core, &did, action, &capability, &observed_at)
+            {
+                return map_transition_error(err);
+            }
+            match load_subject_state(&core, &did) {
+                Ok(state) => state,
+                Err(resp) => return resp,
+            }
+        }
     };
-    if let Err(err) = result {
-        return map_transition_error(err);
-    }
     let mut response = json!({
         "subject": {
             "$type": "com.atproto.admin.defs#repoRef",
@@ -744,15 +857,88 @@ pub(crate) fn handle_update_subject_status(req: Request, state: SharedState) -> 
         }
     });
     if let Some(obj) = response.as_object_mut() {
-        if let Some(takedown) = input.takedown {
-            if let Ok(val) = serde_json::to_value(takedown) {
-                obj.insert("takedown".to_owned(), val);
+        let insert_attr =
+            |obj: &mut serde_json::Map<String, Value>, key: &str, attr: StatusAttr| {
+                if let Ok(val) = serde_json::to_value(attr) {
+                    obj.insert(key.to_owned(), val);
+                }
+            };
+        match actual_state {
+            CurrentSubjectState::Takendown => {
+                let takedown_ref = match &requested {
+                    SubjectStatusRequest::Takedown(attr) if attr.applied => attr.reference.clone(),
+                    _ => None,
+                };
+                insert_attr(
+                    obj,
+                    "takedown",
+                    StatusAttr {
+                        applied: true,
+                        reference: takedown_ref,
+                    },
+                );
+                if matches!(requested, SubjectStatusRequest::Deactivated(_)) {
+                    insert_attr(
+                        obj,
+                        "deactivated",
+                        StatusAttr {
+                            applied: false,
+                            reference: None,
+                        },
+                    );
+                }
             }
-        }
-        if let Some(deactivated) = input.deactivated {
-            if let Ok(val) = serde_json::to_value(deactivated) {
-                obj.insert("deactivated".to_owned(), val);
+            CurrentSubjectState::Deactivated => {
+                let deactivated_ref = match &requested {
+                    SubjectStatusRequest::Deactivated(attr) if attr.applied => {
+                        attr.reference.clone()
+                    }
+                    _ => None,
+                };
+                insert_attr(
+                    obj,
+                    "deactivated",
+                    StatusAttr {
+                        applied: true,
+                        reference: deactivated_ref,
+                    },
+                );
+                if matches!(requested, SubjectStatusRequest::Takedown(_)) {
+                    insert_attr(
+                        obj,
+                        "takedown",
+                        StatusAttr {
+                            applied: false,
+                            reference: None,
+                        },
+                    );
+                }
             }
+            CurrentSubjectState::Available
+            | CurrentSubjectState::Suspended
+            | CurrentSubjectState::Deleted
+            | CurrentSubjectState::OtherUnavailable => match requested {
+                SubjectStatusRequest::Takedown(_) => {
+                    insert_attr(
+                        obj,
+                        "takedown",
+                        StatusAttr {
+                            applied: false,
+                            reference: None,
+                        },
+                    );
+                }
+                SubjectStatusRequest::Deactivated(_) => {
+                    insert_attr(
+                        obj,
+                        "deactivated",
+                        StatusAttr {
+                            applied: false,
+                            reference: None,
+                        },
+                    );
+                }
+            },
         }
     }
     json_response(StatusCode::OK, &response)

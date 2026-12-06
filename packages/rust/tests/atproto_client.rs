@@ -169,7 +169,7 @@ fn handle_connection(mut stream: TcpStream, observed: &Arc<Mutex<Vec<ObservedReq
 fn thin_client_login_helpers_call_recipe_and_errors_over_loopback_http() {
     assert!(matches!(
         AtprotoClient::new("ftp://invalid"),
-        Err(ClientFailure::InvalidEndpoint(_))
+        Err(ClientFailure::InvalidEndpoint { .. })
     ));
 
     let server = MockAtprotoServer::start();

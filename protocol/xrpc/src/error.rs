@@ -144,4 +144,39 @@ impl std::fmt::Display for XrpcFailure {
     }
 }
 
-impl std::error::Error for XrpcFailure {}
+impl std::error::Error for XrpcFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0
+            .lower
+            .as_deref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::ExecutionFailure;
+    use neco_sha2::Sha256Error;
+    use std::error::Error;
+
+    #[test]
+    fn xrpc_failure_source_chains_through_execution_failure_to_root_cause() {
+        let root = Sha256Error::MessageTooLong {
+            processed: 0,
+            appended: 1,
+            maximum: 0,
+        };
+        let failure = XrpcFailure::new(
+            XrpcFailureKind::Transport,
+            "com.atproto.server.getSession",
+            "https://pds.example",
+            "digest failed",
+        )
+        .lower(ExecutionFailure::InstructionDigest(root));
+        let hop1 = failure.source().expect("ExecutionFailure source");
+        assert!(hop1.downcast_ref::<ExecutionFailure>().is_some());
+        let hop2 = hop1.source().expect("Sha256Error source");
+        assert_eq!(hop2.downcast_ref::<Sha256Error>(), Some(&root));
+    }
+}

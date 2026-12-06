@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "hickory-resolver",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-cid",
  "serde",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-identity"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-xrpc",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-repo"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-core",
  "neco-car",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-sync"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-xrpc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "mime",
  "neco-atproto-core",
@@ -1532,7 +1532,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sdk-consumer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto",
  "neco-atproto-xrpc",

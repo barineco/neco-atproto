@@ -78,7 +78,7 @@ pub async fn run(mut socket: WebSocket, bus: Arc<BgsEventBus>, cursor: Option<u6
                 .await;
                 return;
             }
-            Err(EventChannelError::SequenceMismatch { .. }) => return,
+            Err(EventChannelError::SequenceMismatch { .. } | EventChannelError::Poisoned) => return,
         }
     }
 }

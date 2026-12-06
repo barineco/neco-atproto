@@ -116,6 +116,25 @@ pub(crate) struct Account {
     pub(crate) email: Option<String>,
     pub(crate) password_hash: String,
     pub(crate) credentials_revoked: bool,
+    pub(crate) availability: crate::account::AccountAvailability,
+}
+
+impl Account {
+    pub(crate) fn permits_bearer_session(&self) -> bool {
+        if self.credentials_revoked {
+            return false;
+        }
+        let policy = self.availability.policy();
+        if !matches!(
+            policy,
+            crate::account::AccountStatusPolicy::Normal
+                | crate::account::AccountStatusPolicy::RepositoryRepair
+        ) {
+            return false;
+        }
+        self.availability.is_available()
+            || policy == crate::account::AccountStatusPolicy::RepositoryRepair
+    }
 }
 
 pub(crate) struct PendingAccountRepositoryKey {
@@ -407,12 +426,30 @@ impl PdsCore {
             .get("email")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
+        let raw_json: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("account JSON decoding failed").with_source(error),
+            )
+        })?;
+        let availability: crate::account::AccountAvailability =
+            serde_json::from_value(raw_json.get("availability").cloned().ok_or_else(|| {
+                PdsContextError::Internal(ServerFailure::new(
+                    "persistent account availability is absent",
+                ))
+            })?)
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new("persistent account availability decoding failed")
+                        .with_source(error),
+                )
+            })?;
         Ok(Account {
             did,
             handle,
             email,
             password_hash,
             credentials_revoked,
+            availability,
         })
     }
 
@@ -444,6 +481,8 @@ impl PdsCore {
         };
         let account = account.ok_or(PdsError::InvalidCredentials)?;
         if account.credentials_revoked
+            || !account.availability.is_available()
+            || account.availability.policy() != crate::account::AccountStatusPolicy::Normal
             || !crate::api::pds_password_verify(&account.password_hash, password.as_bytes())
         {
             return Err(PdsError::InvalidCredentials);
@@ -1090,6 +1129,15 @@ impl PdsCore {
             .ok_or(PdsContextError::Unauthorized)?;
         if stored_did != claims.sub {
             return Err(PdsContextError::Unauthorized);
+        }
+        let account = self
+            .load_account(&claims.sub)?
+            .ok_or(PdsContextError::Unauthorized)?;
+        if account.credentials_revoked {
+            return Err(PdsContextError::Unauthorized);
+        }
+        if !account.permits_bearer_session() {
+            return Err(PdsContextError::Forbidden);
         }
         Ok(claims.sub)
     }

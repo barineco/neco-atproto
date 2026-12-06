@@ -114,15 +114,21 @@ pub fn recipes_for_goal(goal_id: String) -> List(String) {
 }
 
 pub fn recipe_descriptor(recipe_id: String) -> Result(RecipeDescriptor, Nil) {
-  let #(_, recipes) = catalog()
+  use #(_, recipes) <- result.try(
+    ffi_load_catalog() |> result.replace_error(Nil),
+  )
   recipes
   |> list.find(fn(r) { r.0 == recipe_id })
   |> result.map(to_descriptor)
 }
 
-fn find_raw_recipe(recipe_id: String) -> Result(RawRecipe, Nil) {
-  let #(_, recipes) = catalog()
+fn find_raw_recipe(recipe_id: String) -> Result(RawRecipe, String) {
+  use #(_, recipes) <- result.try(
+    ffi_load_catalog()
+    |> result.map_error(fn(reason) { "failed to load goal catalog: " <> reason }),
+  )
   list.find(recipes, fn(r) { r.0 == recipe_id })
+  |> result.replace_error("unknown recipe: " <> recipe_id)
 }
 
 pub fn admit_recipe(
@@ -132,7 +138,7 @@ pub fn admit_recipe(
     Ok(checked) -> Ok(checked)
     Error(_) ->
       case find_raw_recipe(recipe_id) {
-        Error(_) -> Error("unknown recipe: " <> recipe_id)
+        Error(reason) -> Error(reason)
         Ok(#(_, _, _, _, expected_json, exchange_json)) ->
           case signatures.admit_generation(expected_json, exchange_json) {
             Ok(checked) -> {
@@ -151,7 +157,7 @@ pub fn execute_recipe(
   dispatch: fn(SiteCall) -> SiteOutcome,
 ) -> GoalResult {
   case find_raw_recipe(recipe_id) {
-    Error(_) -> GoalExecutionFailure("lookup", "unknown recipe: " <> recipe_id)
+    Error(reason) -> GoalExecutionFailure("lookup", reason)
     Ok(raw) -> {
       let descriptor = to_descriptor(raw)
       case admit_recipe(recipe_id) {

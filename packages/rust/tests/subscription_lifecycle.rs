@@ -2,7 +2,6 @@
 
 use neco_atproto::*;
 use neco_atproto_sync::{WebSocketCancellation, WebSocketCondition, WebSocketPhase};
-use necoherence::exact_json::JsonValue;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -173,7 +172,7 @@ fn identity(seq: i128) -> Vec<u8> {
         ]),
     )
 }
-fn request(origin: &str, cursor: Option<JsonValue>) -> SubscriptionRequest {
+fn request(origin: &str, cursor: Option<SubscriptionCursor>) -> SubscriptionRequest {
     Client::new()
         .unwrap()
         .subscription_request(
@@ -385,7 +384,7 @@ fn exact_cursor_query_replay_gaps_and_caller_processed_resume() {
                 eof(&mut s);
             }
         });
-        let retained = request(&origin, Some(JsonValue::Num(n.into())));
+        let retained = request(&origin, Some(SubscriptionCursor::new(n).unwrap()));
         let mut s = open(&retained);
         assert_eq!(delivery(s.receive().unwrap()).sequence.unwrap().as_i64(), n);
         if n < i64::MAX {
@@ -405,16 +404,15 @@ fn exact_cursor_query_replay_gaps_and_caller_processed_resume() {
         }
         peer.join().unwrap();
     }
-    for value in ["1e3", "9007199254740993.0"] {
+    for value in [1000, 9007199254740993] {
         let req = request(
             "ws://127.0.0.1:1",
-            Some(necoherence::exact_json::parse_json_text(value).unwrap()),
+            Some(SubscriptionCursor::new(value).unwrap()),
         );
-        assert!(req.upgrade_url().as_str().ends_with(if value == "1e3" {
-            "cursor=1000"
-        } else {
-            "cursor=9007199254740993"
-        }));
+        assert!(req
+            .upgrade_url()
+            .as_str()
+            .ends_with(&format!("cursor={value}")));
     }
 }
 
@@ -811,7 +809,7 @@ fn requested_cursor_rejects_first_delivery_below_requested_without_progress() {
         send(&mut s, 2, &identity(4));
         eof(&mut s);
     });
-    let mut subscription = open(&request(&origin, Some(JsonValue::Num(5.into()))));
+    let mut subscription = open(&request(&origin, Some(SubscriptionCursor::new(5).unwrap())));
     let failure = failed(subscription.receive());
     assert_eq!(
         failure.condition,

@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "hickory-resolver",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-adapter"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "necoherence",
  "num-bigint",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto",
  "neco-atproto-cli-interaction",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-cli-interaction"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ctrlc",
  "libc",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-cid",
  "neco-json 0.2.0",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-datum"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-repo",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-docker-pds"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-identity",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-generator"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-adapter",
  "neco-quotient-certificate",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-identity"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-xrpc",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-pds"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-pds-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "neco-atproto",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-relay"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-repo"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-core",
  "neco-car",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-pds",
  "neco-atproto-relay",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-server-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-repo",
@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-sync"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-xrpc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "mime",
  "neco-atproto-core",

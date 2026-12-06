@@ -51,6 +51,8 @@ describe("AtprotoClient thin HTTP entry layer", () => {
         } else if (url.startsWith("/xrpc/app.bsky.actor.getProfile?")) {
           if (url.includes("actor=invalid-profile.test")) {
             send(200, { handle: "alice.test" });
+          } else if (url.includes("actor=missing-profile.test")) {
+            send(400, { error: "InvalidRequest", message: "profile not found" });
           } else {
             send(200, { did: "did:plc:alice", handle: "alice.test", displayName: "Alice" });
           }
@@ -156,5 +158,33 @@ describe("AtprotoClient thin HTTP entry layer", () => {
     await expect(authed.getProfile("invalid-profile.test")).rejects.toMatchObject({
       kind: "response_shape",
     });
+
+    try {
+      await client.login("alice.test", "bad-password");
+      expect.unreachable("expected ClientError on bad-password");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ClientError);
+      expect((err as ClientError).kind).toBe("xrpc_error");
+      expect((err as ClientError).cause).toBeInstanceOf(Error);
+    }
+
+    try {
+      await authed.getProfile("invalid-profile.test");
+      expect.unreachable("expected ClientError on invalid profile");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ClientError);
+      expect((err as ClientError).kind).toBe("response_shape");
+      expect((err as ClientError).cause).toBeInstanceOf(Error);
+    }
+
+    try {
+      await authed.getProfile("missing-profile.test");
+      expect.unreachable("expected ClientError on missing profile");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ClientError);
+      const clientErr = err as ClientError;
+      expect(clientErr.kind).toBe("xrpc_error");
+      expect(clientErr.cause).toEqual(clientErr.detail);
+    }
   });
 });

@@ -11,8 +11,8 @@ use crate::oauth::dpop::{
 use crate::oauth::metadata::normalize_issuer_origin;
 use crate::oauth::{constant_time_eq, random_base64url_token, sha256_base64url, OAuthAsError};
 use crate::storage_ports::{
-    MetadataBatchOp, PdsMetadataStore, TABLE_OAUTH_AUTH_CODES, TABLE_OAUTH_PAR_REQUESTS,
-    TABLE_OAUTH_TOKENS,
+    MetadataBatchOp, PdsMetadataStore, StorageError, TABLE_ACCOUNTS, TABLE_OAUTH_AUTH_CODES,
+    TABLE_OAUTH_PAR_REQUESTS, TABLE_OAUTH_TOKENS,
 };
 
 pub const PAR_TTL_SECS: u64 = 120;
@@ -149,6 +149,77 @@ fn access_key(hash: &str) -> String {
 
 fn refresh_key(hash: &str) -> String {
     format!("refresh:{hash}")
+}
+
+#[derive(Deserialize)]
+struct DidRecord {
+    did: String,
+}
+
+pub(crate) fn collect_oauth_keys_for_did(
+    store: &dyn PdsMetadataStore,
+    did: &str,
+) -> Result<(Vec<String>, Vec<String>), StorageError> {
+    let mut token_keys = Vec::new();
+    for (key, bytes) in store.list_kv(TABLE_OAUTH_TOKENS)? {
+        let record: DidRecord = serde_json::from_slice(&bytes).map_err(|err| {
+            StorageError::new(
+                "decode oauth token",
+                key.clone(),
+                crate::storage_ports::StorageErrorKind::Decode,
+                "failed to decode OAuth token record",
+            )
+            .with_source(err)
+        })?;
+        if record.did == did {
+            token_keys.push(key);
+        }
+    }
+    token_keys.sort();
+    let mut auth_code_keys = Vec::new();
+    for (key, bytes) in store.list_kv(TABLE_OAUTH_AUTH_CODES)? {
+        let record: DidRecord = serde_json::from_slice(&bytes).map_err(|err| {
+            StorageError::new(
+                "decode oauth auth code",
+                key.clone(),
+                crate::storage_ports::StorageErrorKind::Decode,
+                "failed to decode OAuth auth code record",
+            )
+            .with_source(err)
+        })?;
+        if record.did == did {
+            auth_code_keys.push(key);
+        }
+    }
+    auth_code_keys.sort();
+    Ok((token_keys, auth_code_keys))
+}
+
+fn ensure_account_available(
+    store: &dyn PdsMetadataStore,
+    operation: &'static str,
+    did: &str,
+    fresh_nonce: &str,
+    unavailable_error: impl FnOnce() -> OAuthAsError,
+) -> Result<(), OAuthAsError> {
+    let Some(account_bytes) = store.get_kv(TABLE_ACCOUNTS, did).map_err(|err| {
+        OAuthAsError::storage(operation, err).with_dpop_nonce(fresh_nonce.to_owned())
+    })?
+    else {
+        return Err(unavailable_error().with_dpop_nonce(fresh_nonce.to_owned()));
+    };
+    let account = crate::core::PdsCore::decode_account_bytes(&account_bytes).map_err(|err| {
+        OAuthAsError::new(500, "server_error", operation, "failed to decode account")
+            .with_source(err)
+            .with_dpop_nonce(fresh_nonce.to_owned())
+    })?;
+    if account.credentials_revoked
+        || !account.availability.is_available()
+        || account.availability.policy() != crate::account::AccountStatusPolicy::Normal
+    {
+        return Err(unavailable_error().with_dpop_nonce(fresh_nonce.to_owned()));
+    }
+    Ok(())
 }
 
 fn reject_private_key_jwt(
@@ -523,6 +594,9 @@ pub fn exchange_code(
     }
     verify_pkce_s256(op, input.code_verifier, &stored.code_challenge)
         .map_err(|err| err.with_dpop_nonce(fresh_nonce.clone()))?;
+    ensure_account_available(store, op, &stored.did, &fresh_nonce, || {
+        OAuthAsError::new(400, "invalid_grant", op, "account is not available")
+    })?;
 
     issue_token_pair(
         store,
@@ -631,6 +705,9 @@ pub fn refresh_token(
         )
         .with_dpop_nonce(fresh_nonce));
     }
+    ensure_account_available(store, op, &stored.did, &fresh_nonce, || {
+        OAuthAsError::new(400, "invalid_grant", op, "account is not available")
+    })?;
 
     let deletions = [
         MetadataBatchOp::Delete {
@@ -827,7 +904,16 @@ pub fn is_oauth_capability_active(
     let stored: StoredAccessToken = serde_json::from_slice(&bytes).map_err(|err| {
         OAuthAsError::new(500, "server_error", op, "failed to decode access token").with_source(err)
     })?;
-    Ok(Some(stored.did == did && now < stored.expires_at))
+    if stored.did != did || now >= stored.expires_at {
+        return Ok(Some(false));
+    }
+    match ensure_account_available(store, op, &stored.did, "", || {
+        OAuthAsError::invalid_token(op, "account is not available")
+    }) {
+        Ok(()) => Ok(Some(true)),
+        Err(err) if err.status == 401 => Ok(Some(false)),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn authenticate_dpop_access_token(
@@ -887,6 +973,9 @@ pub fn authenticate_dpop_access_token(
         )
         .with_dpop_nonce(fresh_nonce));
     }
+    ensure_account_available(store, op, &stored.did, &fresh_nonce, || {
+        OAuthAsError::invalid_token(op, "account is not available")
+    })?;
 
     Ok(AuthenticatedDpopAccess {
         did: stored.did,
@@ -901,6 +990,24 @@ mod tests {
     use super::*;
     use crate::storage_ports::MemoryMetadataStore;
     use serde_json::json;
+
+    fn seed_active_account(store: &MemoryMetadataStore, did: &str, handle: &str, origin: &str) {
+        let did_val = neco_atproto_core::Did::new(did).unwrap();
+        let availability =
+            crate::account::AccountAvailability::from_wire(&did_val, origin, true, None, 1)
+                .unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "did": did,
+            "handle": handle,
+            "passwordHash": "test-hash",
+            "hosted": true,
+            "availability": availability,
+            "lifecycle": "EmbeddedPdsActive",
+            "lifecycleRevision": 1,
+        }))
+        .unwrap();
+        store.put_kv(TABLE_ACCOUNTS, did, &bytes).unwrap();
+    }
 
     fn sign_dpop(
         secret: &neco_p256::SecretKey,
@@ -947,6 +1054,7 @@ mod tests {
     fn full_service_lifecycle_code_exchange_refresh_and_revoke() {
         let store = MemoryMetadataStore::new();
         let origin = "http://127.0.0.1:2583";
+        seed_active_account(&store, "did:plc:alice", "alice.test", origin);
         let now = 1_700_000_000;
         let secret = neco_p256::SecretKey::generate().unwrap();
         let redirect_uri = "http://127.0.0.1:9000/cb";
@@ -1131,6 +1239,7 @@ mod tests {
     fn expired_access_token_is_rejected() {
         let store = MemoryMetadataStore::new();
         let origin = "http://127.0.0.1:2583";
+        seed_active_account(&store, "did:plc:alice", "alice.test", origin);
         let now = 1_700_000_000;
         let secret = neco_p256::SecretKey::generate().unwrap();
         let redirect_uri = "http://127.0.0.1:9000/cb";
@@ -1238,6 +1347,7 @@ mod tests {
     fn expired_par_and_expired_auth_code_are_rejected() {
         let store = MemoryMetadataStore::new();
         let origin = "http://127.0.0.1:2583";
+        seed_active_account(&store, "did:plc:alice", "alice.test", origin);
         let now = 1_700_000_000;
         let secret = neco_p256::SecretKey::generate().unwrap();
         let redirect_uri = "http://127.0.0.1:9000/cb";
@@ -1367,6 +1477,7 @@ mod tests {
     fn client_id_redirect_uri_and_refresh_jkt_mismatches_are_rejected() {
         let store = MemoryMetadataStore::new();
         let origin = "http://127.0.0.1:2583";
+        seed_active_account(&store, "did:plc:alice", "alice.test", origin);
         let now = 1_700_000_000;
         let secret = neco_p256::SecretKey::generate().unwrap();
         let other_secret = neco_p256::SecretKey::generate().unwrap();

@@ -12,7 +12,8 @@ use crate::retention::RetentionOwner;
 use crate::storage_ports::{
     MetadataBatchOp, TABLE_ACCOUNTS, TABLE_ACCOUNT_DELETION_TOKENS,
     TABLE_ACCOUNT_TRANSITION_RECEIPTS, TABLE_ACTIVATION_EVENT_RECEIPTS, TABLE_DID_DOC_RECEIPTS,
-    TABLE_JOURNALS, TABLE_NOTIFICATIONS, TABLE_REPO_HEADS, TABLE_REPO_RETENTION, TABLE_SESSIONS,
+    TABLE_JOURNALS, TABLE_NOTIFICATIONS, TABLE_OAUTH_AUTH_CODES, TABLE_OAUTH_TOKENS,
+    TABLE_REPO_HEADS, TABLE_REPO_RETENTION, TABLE_SESSIONS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +390,18 @@ impl RepositoryStore {
             ops.push(MetadataBatchOp::DeleteSessionIndex {
                 did: journal.did().to_owned(),
                 token_hash: session_key.to_owned(),
+            });
+        }
+        for token_key in journal.revoked_oauth_tokens() {
+            ops.push(MetadataBatchOp::Delete {
+                table: TABLE_OAUTH_TOKENS,
+                key: token_key.clone(),
+            });
+        }
+        for code_key in journal.revoked_oauth_auth_codes() {
+            ops.push(MetadataBatchOp::Delete {
+                table: TABLE_OAUTH_AUTH_CODES,
+                key: code_key.clone(),
             });
         }
         if journal.deletion_token_identity().is_some() {

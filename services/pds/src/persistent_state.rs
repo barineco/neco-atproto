@@ -17,9 +17,9 @@ use crate::storage_ports::{
     TABLE_ACCOUNT_PREFERENCES, TABLE_ACCOUNT_TRANSITION_RECEIPTS, TABLE_ACTIVATION_EVENT_RECEIPTS,
     TABLE_BLOB_META, TABLE_DID_DOC_RECEIPTS, TABLE_HOSTING_ACTION_RECEIPTS,
     TABLE_INACTIVE_IMPORT_CANDIDATES, TABLE_JOURNALS, TABLE_MISSING_BLOB_SNAPSHOTS,
-    TABLE_NOTIFICATIONS, TABLE_PENDING_PLC_GENESES, TABLE_PENDING_PLC_UPDATES,
-    TABLE_PLC_OPERATION_TOKENS, TABLE_REPO_HEADS, TABLE_REPO_RETENTION, TABLE_SESSIONS,
-    TABLE_SIGNING_KEY_REFS,
+    TABLE_NOTIFICATIONS, TABLE_OAUTH_AUTH_CODES, TABLE_OAUTH_TOKENS, TABLE_PENDING_PLC_GENESES,
+    TABLE_PENDING_PLC_UPDATES, TABLE_PLC_OPERATION_TOKENS, TABLE_REPO_HEADS, TABLE_REPO_RETENTION,
+    TABLE_SESSIONS, TABLE_SIGNING_KEY_REFS,
 };
 use neco_atproto_core::Cid;
 use neco_atproto_repo::blockstore::{
@@ -1037,6 +1037,10 @@ pub struct AccountTransitionJournal {
     authority_receipt: Vec<u8>,
     events: Vec<DurableEvent>,
     activation_receipt: Option<ActivationEventReceipt>,
+    #[serde(default)]
+    revoked_oauth_tokens: Vec<String>,
+    #[serde(default)]
+    revoked_oauth_auth_codes: Vec<String>,
     stage: AccountJournalStage,
 }
 
@@ -1092,10 +1096,23 @@ impl AccountTransitionJournal {
             authority_receipt,
             events,
             activation_receipt,
+            revoked_oauth_tokens: Vec::new(),
+            revoked_oauth_auth_codes: Vec::new(),
             stage: AccountJournalStage::Prepared,
         };
         journal.validate()?;
         Ok(journal)
+    }
+
+    pub(crate) fn with_revoked_oauth(
+        mut self,
+        revoked_oauth_tokens: Vec<String>,
+        revoked_oauth_auth_codes: Vec<String>,
+    ) -> Result<Self, PersistenceFailure> {
+        self.revoked_oauth_tokens = revoked_oauth_tokens;
+        self.revoked_oauth_auth_codes = revoked_oauth_auth_codes;
+        self.validate()?;
+        Ok(self)
     }
 
     pub(crate) fn did(&self) -> &str {
@@ -1120,6 +1137,14 @@ impl AccountTransitionJournal {
 
     pub(crate) fn revoked_sessions(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.receipt.revoked_sessions()
+    }
+
+    pub(crate) fn revoked_oauth_tokens(&self) -> &[String] {
+        &self.revoked_oauth_tokens
+    }
+
+    pub(crate) fn revoked_oauth_auth_codes(&self) -> &[String] {
+        &self.revoked_oauth_auth_codes
     }
 
     pub(crate) fn deletion_token_identity(&self) -> Option<&str> {
@@ -1318,6 +1343,15 @@ impl AccountTransitionJournal {
                 ));
             }
             _ => {}
+        }
+        if matches!(
+            self.receipt.action(),
+            crate::account::AccountTransitionAction::Activate
+        ) && (!self.revoked_oauth_tokens.is_empty() || !self.revoked_oauth_auth_codes.is_empty())
+        {
+            return Err(PersistenceFailure::InconsistentJournal(
+                "activation transition revokes OAuth credentials".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -2339,6 +2373,18 @@ impl PersistentStateStore {
                 ops.push(MetadataBatchOp::DeleteSessionIndex {
                     did: journal.did().to_owned(),
                     token_hash: session_key.to_owned(),
+                });
+            }
+            for token_key in journal.revoked_oauth_tokens() {
+                ops.push(MetadataBatchOp::Delete {
+                    table: TABLE_OAUTH_TOKENS,
+                    key: token_key.clone(),
+                });
+            }
+            for code_key in journal.revoked_oauth_auth_codes() {
+                ops.push(MetadataBatchOp::Delete {
+                    table: TABLE_OAUTH_AUTH_CODES,
+                    key: code_key.clone(),
                 });
             }
             if journal.deletion_token_identity().is_some() {

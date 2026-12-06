@@ -1024,19 +1024,22 @@ pub fn canonical_account_event(
     if availability.receipt().did() != did.as_str() {
         return Err(AccountAuthorizationFailure::DidMismatch);
     }
-    let mut value = serde_json::json!({
-        "$type": "com.atproto.sync.subscribeRepos#account",
-        "did": did.as_str(),
-        "active": availability.is_available(),
-        "observationRevision": availability.receipt().observation_revision(),
-    });
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "$type".to_owned(),
+        serde_json::Value::String("com.atproto.sync.subscribeRepos#account".to_owned()),
+    );
+    map.insert("did".to_owned(), did.as_str().into());
+    map.insert("active".to_owned(), availability.is_available().into());
+    map.insert(
+        "observationRevision".to_owned(),
+        availability.receipt().observation_revision().into(),
+    );
     if let Some(status) = availability.status() {
-        value
-            .as_object_mut()
-            .expect("account event is an object")
-            .insert("status".to_owned(), status.as_wire().into());
+        map.insert("status".to_owned(), status.as_wire().into());
     }
-    serde_json::to_vec(&value).map_err(|_| AccountAuthorizationFailure::InvalidObservation)
+    serde_json::to_vec(&serde_json::Value::Object(map))
+        .map_err(|_| AccountAuthorizationFailure::InvalidObservation)
 }
 
 pub(crate) fn transition_persistent_account(
@@ -1607,6 +1610,31 @@ pub(crate) fn transition_persistent_account(
     } else {
         std::collections::BTreeMap::new()
     };
+    let (revoked_oauth_tokens, revoked_oauth_auth_codes) = if matches!(
+        &action,
+        AccountTransitionAction::Deactivate { .. }
+            | AccountTransitionAction::Suspend
+            | AccountTransitionAction::Takedown
+            | AccountTransitionAction::Delete { .. }
+            | AccountTransitionAction::ExternalObservation { active: false, .. }
+    ) {
+        let persistent = repository_store.persistent().map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("repository state lock failed").with_source(error),
+            )
+        })?;
+        crate::oauth::service::collect_oauth_keys_for_did(
+            persistent.metadata().as_ref(),
+            did.as_str(),
+        )
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("OAuth credential inventory loading failed").with_source(error),
+            )
+        })?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let journal = crate::persistent_state::AccountTransitionJournal::new(
         transition.clone(),
         did.as_str().to_owned(),
@@ -1615,6 +1643,7 @@ pub(crate) fn transition_persistent_account(
         events.clone(),
         revoked_sessions,
     )
+    .and_then(|journal| journal.with_revoked_oauth(revoked_oauth_tokens, revoked_oauth_auth_codes))
     .map_err(|error| {
         PdsContextError::Internal(
             ServerFailure::new("account journal construction failed").with_source(error),
@@ -2226,7 +2255,8 @@ pub(crate) fn validate_credentials(
         .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("password required")))?
         .to_owned();
     let account = lookup_account_by_identifier(core, &identifier)?;
-    if account.credentials_revoked || !argon2id_verify(&account.password_hash, password.as_bytes())
+    if !account.permits_bearer_session()
+        || !argon2id_verify(&account.password_hash, password.as_bytes())
     {
         return Err(PdsContextError::Unauthorized);
     }

@@ -1,6 +1,6 @@
 {
   "name": "neco-atproto",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "AT Protocol Lexicon types, codecs, DRISL/CAR, permission sets, and goal catalog for TypeScript",
   "license": "MIT",
   "homepage": "https://github.com/barineco/neco-atproto",
@@ -29,8 +29,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "necoherence": "0.4.0",
-    "necoherence-http-adapter": "0.4.0"
+    "necoherence": "0.4.1",
+    "necoherence-http-adapter": "0.4.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

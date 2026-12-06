@@ -284,7 +284,7 @@ pub async fn run_session<C>(
                     send_ws_error(&mut socket, "ConsumerTooSlow", Some("subscriber lagged")).await;
                 return;
             }
-            Err(EventChannelError::SequenceMismatch { .. }) => return,
+            Err(EventChannelError::SequenceMismatch { .. } | EventChannelError::Poisoned) => return,
         }
     }
 }

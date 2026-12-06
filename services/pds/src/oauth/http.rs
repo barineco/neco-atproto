@@ -125,31 +125,6 @@ fn render_authorize_html(view: &AuthorizeView, error_message: Option<&str>) -> S
     )
 }
 
-fn lock_store_and_endpoint(
-    state: &SharedState,
-    operation: &'static str,
-) -> Result<
-    (
-        std::sync::Arc<dyn crate::storage_ports::PdsMetadataStore>,
-        String,
-    ),
-    OAuthAsError,
-> {
-    let core = state.lock().map_err(|_| {
-        OAuthAsError::new(500, "server_error", operation, "PDS state lock is poisoned")
-    })?;
-    let store = core.metadata_store().map_err(|err| {
-        OAuthAsError::new(
-            500,
-            "server_error",
-            operation,
-            "metadata store access failed",
-        )
-        .with_source(err)
-    })?;
-    Ok((store, core.pds_endpoint.clone()))
-}
-
 pub fn handle_protected_resource_metadata(state: SharedState) -> Response {
     let endpoint = match state.lock() {
         Ok(core) => core.pds_endpoint.clone(),
@@ -181,13 +156,35 @@ pub fn handle_authorization_server_metadata(state: SharedState) -> Response {
 }
 
 pub fn handle_par(request: Request, state: SharedState) -> Response {
-    let (store, endpoint) = match lock_store_and_endpoint(&state, "handle_par") {
-        Ok(pair) => pair,
-        Err(err) => return oauth_error_response(&err),
-    };
     let dpop_header = header_case_insensitive(&request, "dpop").map(str::to_owned);
     let body = request.into_body();
     let form = parse_form_urlencoded(&body);
+    let core = match state.lock() {
+        Ok(core) => core,
+        Err(_) => {
+            return oauth_error_response(&OAuthAsError::new(
+                500,
+                "server_error",
+                "handle_par",
+                "PDS state lock is poisoned",
+            ));
+        }
+    };
+    let store = match core.metadata_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return oauth_error_response(
+                &OAuthAsError::new(
+                    500,
+                    "server_error",
+                    "handle_par",
+                    "metadata store access failed",
+                )
+                .with_source(err),
+            );
+        }
+    };
+    let endpoint = core.pds_endpoint.clone();
     let now = crate::api::pds_current_timestamp();
 
     let result = create_par(
@@ -211,6 +208,7 @@ pub fn handle_par(request: Request, state: SharedState) -> Response {
             now,
         },
     );
+    drop(core);
 
     match result {
         Ok(out) => {
@@ -242,16 +240,40 @@ pub fn handle_authorize(request: Request, state: SharedState) -> Response {
 }
 
 fn handle_authorize_get(request: Request, state: SharedState) -> Response {
-    let (store, _endpoint) = match lock_store_and_endpoint(&state, "handle_authorize_get") {
-        Ok(pair) => pair,
-        Err(err) => return oauth_error_response(&err),
-    };
     let query = parse_query_map(request.raw_query());
     let client_id = query.get("client_id").map(String::as_str).unwrap_or("");
     let request_uri = query.get("request_uri").map(String::as_str).unwrap_or("");
+    let core = match state.lock() {
+        Ok(core) => core,
+        Err(_) => {
+            return oauth_error_response(&OAuthAsError::new(
+                500,
+                "server_error",
+                "handle_authorize_get",
+                "PDS state lock is poisoned",
+            ));
+        }
+    };
+    let store = match core.metadata_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return oauth_error_response(
+                &OAuthAsError::new(
+                    500,
+                    "server_error",
+                    "handle_authorize_get",
+                    "metadata store access failed",
+                )
+                .with_source(err),
+            );
+        }
+    };
     let now = crate::api::pds_current_timestamp();
 
-    match prepare_authorize(store.as_ref(), client_id, request_uri, now) {
+    let result = prepare_authorize(store.as_ref(), client_id, request_uri, now);
+    drop(core);
+
+    match result {
         Ok(view) => {
             let html = render_authorize_html(&view, None);
             let mut resp = (
@@ -279,12 +301,34 @@ fn handle_authorize_post(request: Request, state: SharedState) -> Response {
         .unwrap_or("approve");
     let identifier = form.get("identifier").map(String::as_str).unwrap_or("");
     let password = form.get("password").map(String::as_str).unwrap_or("");
-    let now = crate::api::pds_current_timestamp();
 
-    let (store, endpoint) = match lock_store_and_endpoint(&state, "handle_authorize_post") {
-        Ok(pair) => pair,
-        Err(err) => return oauth_error_response(&err),
+    let core = match state.lock() {
+        Ok(core) => core,
+        Err(_) => {
+            return oauth_error_response(&OAuthAsError::new(
+                500,
+                "server_error",
+                "handle_authorize_post",
+                "PDS state lock is poisoned",
+            ));
+        }
     };
+    let store = match core.metadata_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return oauth_error_response(
+                &OAuthAsError::new(
+                    500,
+                    "server_error",
+                    "handle_authorize_post",
+                    "metadata store access failed",
+                )
+                .with_source(err),
+            );
+        }
+    };
+    let endpoint = core.pds_endpoint.clone();
+    let now = crate::api::pds_current_timestamp();
 
     let par = match validate_authorize_csrf(store.as_ref(), client_id, request_uri, csrf_token, now)
     {
@@ -304,50 +348,37 @@ fn handle_authorize_post(request: Request, state: SharedState) -> Response {
         };
     }
 
-    let authenticated_did = {
-        let core = match state.lock() {
-            Ok(core) => core,
-            Err(_) => {
-                return oauth_error_response(&OAuthAsError::new(
+    let authenticated_did = match core.authenticate_account_credentials(identifier, password) {
+        Ok(account) => account.did.as_str().to_owned(),
+        Err(crate::core::PdsError::InvalidCredentials) => {
+            let view = AuthorizeView {
+                request_uri: par.request_uri,
+                client_id: par.client_id,
+                redirect_uri: par.redirect_uri,
+                scope: par.scope,
+                login_hint: Some(identifier.to_owned()),
+                csrf_token: par.csrf_token,
+            };
+            let html = render_authorize_html(&view, Some("Invalid handle/DID or password."));
+            let mut resp = (
+                StatusCode::UNAUTHORIZED,
+                [("content-type", "text/html; charset=utf-8")],
+                html.into_bytes(),
+            )
+                .into_response();
+            resp = attach_header(resp, "cache-control", "no-store");
+            return resp;
+        }
+        Err(err) => {
+            return oauth_error_response(
+                &OAuthAsError::new(
                     500,
                     "server_error",
                     "handle_authorize_post",
-                    "PDS state lock is poisoned",
-                ));
-            }
-        };
-        match core.authenticate_account_credentials(identifier, password) {
-            Ok(account) => account.did.as_str().to_owned(),
-            Err(crate::core::PdsError::InvalidCredentials) => {
-                let view = AuthorizeView {
-                    request_uri: par.request_uri,
-                    client_id: par.client_id,
-                    redirect_uri: par.redirect_uri,
-                    scope: par.scope,
-                    login_hint: Some(identifier.to_owned()),
-                    csrf_token: par.csrf_token,
-                };
-                let html = render_authorize_html(&view, Some("Invalid handle/DID or password."));
-                let mut resp = (
-                    StatusCode::UNAUTHORIZED,
-                    [("content-type", "text/html; charset=utf-8")],
-                    html.into_bytes(),
+                    "account credential verification failed",
                 )
-                    .into_response();
-                resp = attach_header(resp, "cache-control", "no-store");
-                return resp;
-            }
-            Err(err) => {
-                return oauth_error_response(
-                    &OAuthAsError::new(
-                        500,
-                        "server_error",
-                        "handle_authorize_post",
-                        "account credential verification failed",
-                    )
-                    .with_source(err),
-                );
-            }
+                .with_source(err),
+            );
         }
     };
 
@@ -363,13 +394,35 @@ fn handle_authorize_post(request: Request, state: SharedState) -> Response {
 }
 
 pub fn handle_token(request: Request, state: SharedState) -> Response {
-    let (store, endpoint) = match lock_store_and_endpoint(&state, "handle_token") {
-        Ok(pair) => pair,
-        Err(err) => return oauth_error_response(&err),
-    };
     let dpop_header = header_case_insensitive(&request, "dpop").map(str::to_owned);
     let body = request.into_body();
     let form = parse_form_urlencoded(&body);
+    let core = match state.lock() {
+        Ok(core) => core,
+        Err(_) => {
+            return oauth_error_response(&OAuthAsError::new(
+                500,
+                "server_error",
+                "handle_token",
+                "PDS state lock is poisoned",
+            ));
+        }
+    };
+    let store = match core.metadata_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return oauth_error_response(
+                &OAuthAsError::new(
+                    500,
+                    "server_error",
+                    "handle_token",
+                    "metadata store access failed",
+                )
+                .with_source(err),
+            );
+        }
+    };
+    let endpoint = core.pds_endpoint.clone();
     let now = crate::api::pds_current_timestamp();
 
     let grant_type = form.get("grant_type").map(String::as_str).unwrap_or("");
@@ -418,6 +471,7 @@ pub fn handle_token(request: Request, state: SharedState) -> Response {
             .with_dpop_nonce(nonce))
         }
     };
+    drop(core);
 
     match result {
         Ok(out) => {
@@ -441,16 +495,40 @@ pub fn handle_token(request: Request, state: SharedState) -> Response {
 }
 
 pub fn handle_revoke(request: Request, state: SharedState) -> Response {
-    let (store, _endpoint) = match lock_store_and_endpoint(&state, "handle_revoke") {
-        Ok(pair) => pair,
-        Err(err) => return oauth_error_response(&err),
-    };
     let body = request.into_body();
     let form = parse_form_urlencoded(&body);
     let token = form.get("token").map(String::as_str).unwrap_or("");
+    let core = match state.lock() {
+        Ok(core) => core,
+        Err(_) => {
+            return oauth_error_response(&OAuthAsError::new(
+                500,
+                "server_error",
+                "handle_revoke",
+                "PDS state lock is poisoned",
+            ));
+        }
+    };
+    let store = match core.metadata_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return oauth_error_response(
+                &OAuthAsError::new(
+                    500,
+                    "server_error",
+                    "handle_revoke",
+                    "metadata store access failed",
+                )
+                .with_source(err),
+            );
+        }
+    };
     let now = crate::api::pds_current_timestamp();
 
-    match revoke_token(store.as_ref(), token, now) {
+    let result = revoke_token(store.as_ref(), token, now);
+    drop(core);
+
+    match result {
         Ok(nonce) => {
             let mut resp = json_response(StatusCode::OK, &json!({}));
             resp = attach_header(resp, "dpop-nonce", &nonce);

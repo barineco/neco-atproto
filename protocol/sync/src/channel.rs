@@ -45,7 +45,7 @@ where
         let mut subscribers = self
             .subscribers
             .lock()
-            .expect("event channel subscribers poisoned");
+            .map_err(|_| EventChannelError::Poisoned)?;
         subscribers.retain_mut(|sender: &mut UnboundedSender<T>| {
             sender.unbounded_send(value.clone()).is_ok()
         });
@@ -54,17 +54,41 @@ where
 
     fn subscribe(&self) -> Self::Receiver {
         let (sender, receiver) = unbounded();
-        self.subscribers
-            .lock()
-            .expect("event channel subscribers poisoned")
-            .push(sender);
+        if let Ok(mut subscribers) = self.subscribers.lock() {
+            subscribers.push(sender);
+        }
         UnboundedEventReceiver { inner: receiver }
     }
 
     fn subscriber_count(&self) -> usize {
         self.subscribers
             .lock()
-            .expect("event channel subscribers poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_subscribers_returns_error_on_send_and_recovers_on_reads() {
+        use futures_util::FutureExt;
+
+        let channel = UnboundedEventChannel::<u64>::new();
+        let _rx = channel.subscribe();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = channel.subscribers.lock().unwrap();
+            panic!("poison subscribers");
+        });
+        assert_eq!(channel.send(1), Err(EventChannelError::Poisoned));
+        assert_eq!(channel.subscriber_count(), 1);
+        let mut rx2 = channel.subscribe();
+        assert_eq!(channel.subscriber_count(), 1);
+        assert_eq!(
+            rx2.recv().now_or_never(),
+            Some(Err(EventChannelError::Closed))
+        );
     }
 }
