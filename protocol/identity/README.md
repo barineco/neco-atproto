@@ -41,7 +41,7 @@ fn resolve<T: IdentityTransport>(
 | `fixture::FixtureIdentityTransport` | Deterministic offline fixture transport |
 | `ResolutionEnvironment` | Public mode vs development mode permitting `.test` handles and localhost |
 | `DidDocument`, `HandleStatus` | Validated DID document (arbitrary-precision JSON) and handle verification state |
-| `did_key::ParsedDidKey` | On-curve validated compressed secp256k1 and P-256 key conversion |
+| `did_key::ParsedDidKey` | On-curve validated compressed secp256k1 and P-256 key conversion and `verify_prehash` signature verification |
 | `plc::PlcOperationBuilder` | PLC operation building and signature checks |
 | `plc::AuditLog` | Audit log verification including the 72-hour fork recovery rule |
 | `plc_directory::HttpPlcDirectoryTransport` | PLC directory submission transport and receipt handling |

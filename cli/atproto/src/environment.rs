@@ -23,14 +23,16 @@ pub fn select(endpoint: &Url) -> (ResolutionEnvironment, OAuthNetwork) {
 pub fn configured() -> Result<(ResolutionEnvironment, OAuthNetwork), CliFailure> {
     let pds = config::get("pds-endpoint")?;
     let endpoint = Url::parse(&pds).map_err(|failure| {
-        IdentityFailure::new(
-            IdentityFailureKind::InvalidSyntax,
-            "select_environment",
-            &pds,
-            "pds-endpoint",
-            "invalid endpoint URL",
+        CliFailure::Identity(
+            IdentityFailure::new(
+                IdentityFailureKind::InvalidSyntax,
+                "select_environment",
+                &pds,
+                "pds-endpoint",
+                "invalid endpoint URL",
+            )
+            .with_source(failure),
         )
-        .with_witness(failure.to_string())
     })?;
     Ok(select(&endpoint))
 }

@@ -10,11 +10,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tungstenite::{
-    client::{client_with_config, IntoClientRequest},
-    stream::MaybeTlsStream,
-    Message, WebSocket,
-};
+use tungstenite::{client::client_with_config, client::IntoClientRequest, Message, WebSocket};
 
 const CONNECT_WAIT: Duration = Duration::from_millis(250);
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(5);
@@ -50,17 +46,14 @@ impl WebSocketCancellation {
         if self.is_cancelled() {
             return Ok(false);
         }
-        self.state
-            .connection_owned
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| {
-                WebSocketFailure::new(
-                    endpoint,
-                    WebSocketPhase::Connect,
-                    WebSocketCondition::AlreadyOwned,
-                    deadline,
-                )
-            })?;
+        if self.state.connection_owned.swap(true, Ordering::AcqRel) {
+            return Err(WebSocketFailure::new(
+                endpoint,
+                WebSocketPhase::Connect,
+                WebSocketCondition::AlreadyOwned,
+                deadline,
+            ));
+        }
         Ok(true)
     }
     fn register(&self, socket: &TcpStream) -> io::Result<bool> {
@@ -225,16 +218,41 @@ fn tls_configuration() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
         .with_no_client_auth(),
     ))
 }
-fn controlled(stream: &mut MaybeTlsStream<ControlledTcpStream>) -> &mut ControlledTcpStream {
+enum ClientTransport {
+    Plain(ControlledTcpStream),
+    Rustls(Box<rustls::StreamOwned<rustls::ClientConnection, ControlledTcpStream>>),
+}
+impl Read for ClientTransport {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(bytes),
+            Self::Rustls(stream) => stream.read(bytes),
+        }
+    }
+}
+impl Write for ClientTransport {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(bytes),
+            Self::Rustls(stream) => stream.write(bytes),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Rustls(stream) => stream.flush(),
+        }
+    }
+}
+fn controlled(stream: &mut ClientTransport) -> &mut ControlledTcpStream {
     match stream {
-        MaybeTlsStream::Plain(stream) => stream,
-        MaybeTlsStream::Rustls(stream) => &mut stream.sock,
-        _ => unreachable!("configured rustls/plain transport"),
+        ClientTransport::Plain(stream) => stream,
+        ClientTransport::Rustls(stream) => &mut stream.sock,
     }
 }
 
 pub struct WebSocketFrameSource {
-    socket: Option<WebSocket<MaybeTlsStream<ControlledTcpStream>>>,
+    socket: Option<WebSocket<ClientTransport>>,
     control: WebSocketControl,
     endpoint: String,
     end: Option<RawWebSocketEnd>,
@@ -429,15 +447,8 @@ impl WebSocketFrameSource {
             let mut stream = if request.uri().scheme_str() == Some("wss") {
                 let config = tls_configuration()
                     .map_err(|cause| WebSocketFailure::tls(url, cause, control.deadline))?;
-                let name =
-                    rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| {
-                        WebSocketFailure::new(
-                            url,
-                            WebSocketPhase::Tls,
-                            WebSocketCondition::Endpoint,
-                            control.deadline,
-                        )
-                    })?;
+                let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+                    .map_err(|cause| WebSocketFailure::server_name(url, cause, control.deadline))?;
                 let connection = rustls::ClientConnection::new(config, name)
                     .map_err(|cause| WebSocketFailure::tls(url, cause, control.deadline))?;
                 let mut tls = rustls::StreamOwned::new(connection, stream);
@@ -461,9 +472,9 @@ impl WebSocketFrameSource {
                         )
                     })?;
                 }
-                MaybeTlsStream::Rustls(tls)
+                ClientTransport::Rustls(Box::new(tls))
             } else {
-                MaybeTlsStream::Plain(stream)
+                ClientTransport::Plain(stream)
             };
             controlled(&mut stream).phase = WebSocketPhase::Upgrade;
             let (mut socket, _) = match client_with_config(request, stream, None) {
@@ -559,7 +570,12 @@ impl WebSocketFrameSource {
         if let Err(cause) = self.control.check() {
             return Err(self.io_failure(phase, cause));
         }
-        let socket = self.socket.as_mut().expect("active socket");
+        let Some(socket) = self.socket.as_mut() else {
+            return Err(self.io_failure(
+                phase,
+                io::Error::new(io::ErrorKind::NotConnected, "websocket closed"),
+            ));
+        };
         controlled(socket.get_mut()).phase = phase;
         let result = socket.flush();
         if let Err(cause) = result {
@@ -582,7 +598,11 @@ impl WebSocketFrameSource {
         if let Err(cause) = self.control.check() {
             return Err(self.io_failure(WebSocketPhase::Read, cause));
         }
-        let socket = self.socket.as_mut().expect("active socket");
+        let Some(socket) = self.socket.as_mut() else {
+            return Ok(RawWebSocketReceive::End(
+                self.settle(RawWebSocketEnd::Closed),
+            ));
+        };
         controlled(socket.get_mut()).phase = WebSocketPhase::Read;
         let result = socket.read();
         self.receive_result(result)
@@ -663,7 +683,9 @@ impl WebSocketFrameSource {
         if let Err(cause) = self.control.check() {
             return Err(self.io_failure(WebSocketPhase::Close, cause));
         }
-        let socket = self.socket.as_mut().expect("active socket");
+        let Some(socket) = self.socket.as_mut() else {
+            return Ok(self.settle(RawWebSocketEnd::Closed));
+        };
         controlled(socket.get_mut()).phase = WebSocketPhase::Close;
         let result = socket.close(Some(tungstenite::protocol::CloseFrame {
             code: tungstenite::protocol::frame::coding::CloseCode::Normal,

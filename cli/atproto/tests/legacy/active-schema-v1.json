@@ -1,0 +1,1 @@
+{"schema":1,"did":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa","resource":"http://127.0.0.1:2583","credential":{"kind":"Bearer","access":"legacy-access","refresh":"legacy-refresh"}}

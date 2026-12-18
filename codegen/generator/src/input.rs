@@ -73,14 +73,16 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
             path.display().to_string(),
             Condition::Read,
             "readable file",
-            error.to_string(),
+            "read error",
         )
+        .with_source(error)
     })
 }
 
 pub fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8], identity: &str) -> Result<T> {
-    serde_json::from_slice(bytes)
-        .map_err(|error| Failure::new(identity, Condition::Json, "valid JSON", error.to_string()))
+    serde_json::from_slice(bytes).map_err(|error| {
+        Failure::new(identity, Condition::Json, "valid JSON", "invalid JSON").with_source(error)
+    })
 }
 
 pub fn digest(bytes: &[u8], blob: bool) -> String {
@@ -109,11 +111,11 @@ pub fn safe_path(root: &Path, relative: &str, identity: &str) -> Result<std::pat
         ));
     }
     let root = fs::canonicalize(root).map_err(|error| {
-        Failure::new(identity, Condition::Read, "input root", error.to_string())
+        Failure::new(identity, Condition::Read, "input root", "read error").with_source(error)
     })?;
     let candidate = root.join(path);
     let resolved = fs::canonicalize(&candidate).map_err(|error| {
-        Failure::new(identity, Condition::Read, "cached file", error.to_string())
+        Failure::new(identity, Condition::Read, "cached file", "read error").with_source(error)
     })?;
     if !resolved.starts_with(&root) {
         return Err(Failure::new(
@@ -212,10 +214,11 @@ fn validate_manifest(
         checked.push(json!({"identity":row.identity,"kind":row.kind,"repository":row.repository,"revision":row.revision,"path":row.path,"cache":row.cache,"bytes":row.bytes,"sha256":row.sha256,"git_blob_sha1":row.git_blob_sha1}));
         if row.kind == "lexicon" {
             let value: Value = parse(&payload, &row.identity)?;
-            if value["id"].as_str() != Some(&row.identity)
-                || value["lexicon"] != 1
-                || !value["defs"]
-                    .as_object()
+            if value.get("id").and_then(Value::as_str) != Some(&row.identity)
+                || value.get("lexicon").is_none_or(|v| *v != 1)
+                || !value
+                    .get("defs")
+                    .and_then(Value::as_object)
                     .is_some_and(|defs| !defs.is_empty())
             {
                 return Err(Failure::new(
@@ -230,8 +233,9 @@ fn validate_manifest(
                     &row.identity,
                     Condition::Json,
                     "UTF-8 declaration",
-                    error.to_string(),
+                    "invalid UTF-8",
                 )
+                .with_source(error)
             })?;
             documents.insert(
                 row.identity.clone(),
@@ -320,19 +324,22 @@ pub fn verify(
         "SDK selection",
         Condition::Schema,
         "atproto-sdk-selection@1",
-        sdk["schema"].as_str().unwrap_or(""),
+        sdk.get("schema").and_then(Value::as_str).unwrap_or(""),
     )?;
-    let selected = sdk["operations"].as_array().ok_or_else(|| {
-        Failure::new(
-            "SDK selection",
-            Condition::Schema,
-            "operations array",
-            "absent",
-        )
-    })?;
+    let selected = sdk
+        .get("operations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Failure::new(
+                "SDK selection",
+                Condition::Schema,
+                "operations array",
+                "absent",
+            )
+        })?;
     let selected_identities: std::collections::BTreeSet<_> = selected
         .iter()
-        .filter_map(|row| row["identity"].as_str())
+        .filter_map(|row| row.get("identity").and_then(Value::as_str))
         .collect();
     if selected_identities.len() != selected.len() {
         return Err(Failure::new(
@@ -345,14 +352,17 @@ pub fn verify(
     for operation in operations.values_mut() {
         operation.sdk_selected = selected_identities
             .contains(operation.operation_identity.as_str())
-            || sdk["subscription"]["identity"].as_str()
+            || sdk
+                .get("subscription")
+                .and_then(|sub| sub.get("identity"))
+                .and_then(Value::as_str)
                 == Some(operation.operation_identity.as_str());
         if operation.sdk_selected {
             operation.disposition = "selected".into();
         }
     }
     for row in selected {
-        let identity = row["identity"].as_str().ok_or_else(|| {
+        let identity = row.get("identity").and_then(Value::as_str).ok_or_else(|| {
             Failure::new("SDK selection", Condition::Schema, "identity", "absent")
         })?;
         let document = documents.get(identity).ok_or_else(|| {
@@ -373,7 +383,10 @@ pub fn verify(
                 identity,
                 Condition::DocumentIdentity,
                 expected,
-                row["source"][key].as_str().unwrap_or(""),
+                row.get("source")
+                    .and_then(|src| src.get(key))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
             )?;
         }
         if !operations.contains_key(identity) {
@@ -385,32 +398,49 @@ pub fn verify(
             ));
         }
     }
-    for extension in sdk["extensions"].as_array().ok_or_else(|| {
-        Failure::new(
-            "SDK selection",
-            Condition::Schema,
-            "extensions array",
-            "absent",
-        )
-    })? {
-        let identity = extension["identity"].as_str().ok_or_else(|| {
-            Failure::new("SDK extension", Condition::Schema, "identity", "absent")
-        })?;
-        let source = &extension["source"];
-        let file: FileIdentity = parse(&serde_json::to_vec(&json!({
-            "identity": identity, "kind": "lexicon", "repository": source["repository"],
-            "revision": source["revision"], "path": source["path"], "cache": source["path"],
-            "bytes": source["bytes"], "sha256": source["sha256"], "git_blob_sha1": source["git_blob_sha1"]
-        })).map_err(|error| Failure::new(identity, Condition::Json, "source identity", error.to_string()))?, identity)?;
-        let utf8 = extension["utf8"]
-            .as_str()
+    for extension in sdk
+        .get("extensions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Failure::new(
+                "SDK selection",
+                Condition::Schema,
+                "extensions array",
+                "absent",
+            )
+        })?
+    {
+        let identity = extension
+            .get("identity")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Failure::new("SDK extension", Condition::Schema, "identity", "absent")
+            })?;
+        let source = extension.get("source").unwrap_or(&Value::Null);
+        let file: FileIdentity = parse(
+            &serde_json::to_vec(&json!({
+                "identity": identity, "kind": "lexicon", "repository": source.get("repository"),
+                "revision": source.get("revision"), "path": source.get("path"), "cache": source.get("path"),
+                "bytes": source.get("bytes"), "sha256": source.get("sha256"), "git_blob_sha1": source.get("git_blob_sha1")
+            }))
+            .map_err(|error| {
+                Failure::new(identity, Condition::Json, "source identity", "invalid JSON")
+                    .with_source(error)
+            })?,
+            identity,
+        )?;
+        let utf8 = extension
+            .get("utf8")
+            .and_then(Value::as_str)
             .ok_or_else(|| {
                 Failure::new(identity, Condition::Schema, "exact source bytes", "absent")
             })?
             .to_owned();
         validate_payload(identity, source, utf8.as_bytes(), true)?;
         let value: Value = parse(utf8.as_bytes(), identity)?;
-        if value["id"].as_str() != Some(identity) || value["lexicon"] != 1 {
+        if value.get("id").and_then(Value::as_str) != Some(identity)
+            || value.get("lexicon").is_none_or(|v| *v != 1)
+        {
             return Err(Failure::new(
                 identity,
                 Condition::DocumentIdentity,
@@ -439,13 +469,13 @@ pub fn verify(
     }
     let report = json!({
         "status":"verified","selection_sha256":pins.selection_sha256,
-        "sdk_selection_sha256":digest(&sdk_bytes,false),"source_extensions":sdk["extensions"].as_array().map(|rows| rows.iter().map(|row| json!({"identity":row["identity"],"source":row["source"]})).collect::<Vec<_>>()),
+        "sdk_selection_sha256":digest(&sdk_bytes,false),"source_extensions":sdk.get("extensions").and_then(Value::as_array).map(|rows| rows.iter().map(|row| json!({"identity":row.get("identity"),"source":row.get("source")})).collect::<Vec<_>>()),
         "source":source_report,"protocol_source":protocol_report,"lexicon_documents":documents.len(),
         "signature_source_manifest_sha256":digest(&read(&permission_source.join("source-manifest.json"))?,false),
-        "permission_source":product_manifest["files"].as_array().and_then(|rows|rows.iter().find(|row|row["id"]=="website:permission")),
-        "corpus_manifest":product_manifest["corpus_manifest"],
-        "document_policy":product_manifest["document_policy"],
-        "external_condition_policy":product_manifest["external_condition_policy"]
+        "permission_source":product_manifest.get("files").and_then(Value::as_array).and_then(|rows|rows.iter().find(|row|row.get("id").and_then(Value::as_str)==Some("website:permission"))),
+        "corpus_manifest":product_manifest.get("corpus_manifest"),
+        "document_policy":product_manifest.get("document_policy"),
+        "external_condition_policy":product_manifest.get("external_condition_policy")
     });
     Ok(VerifiedInput {
         documents,
@@ -470,38 +500,43 @@ pub fn verify_product_manifest(root: &Path) -> Result<Value> {
         "signature source manifest",
         Condition::Schema,
         "atproto-031-source-manifest@1",
-        manifest["schema"].as_str().unwrap_or(""),
+        manifest.get("schema").and_then(Value::as_str).unwrap_or(""),
     )?;
-    let rows = manifest["files"].as_array().ok_or_else(|| {
+    let files_value = manifest.get("files").unwrap_or(&Value::Null);
+    let rows = files_value.as_array().ok_or_else(|| {
         Failure::new(
             "files",
             Condition::Schema,
             "source rows",
-            manifest["files"].clone(),
+            files_value.clone(),
         )
     })?;
     let permissions: Vec<_> = rows
         .iter()
-        .filter(|row| row["id"] == "website:permission")
+        .filter(|row| row.get("id").and_then(Value::as_str) == Some("website:permission"))
         .collect();
-    if permissions.len() != 1 {
+    let [permission] = permissions.as_slice() else {
         return Err(Failure::new(
             "permission",
             Condition::MissingIdentity,
             "one source row",
             json!(permissions.len()),
         ));
-    }
-    validate_cached(root, permissions[0], true)?;
-    validate_cached(root, &manifest["corpus_manifest"], false)?;
+    };
+    validate_cached(root, permission, true)?;
+    validate_cached(
+        root,
+        manifest.get("corpus_manifest").unwrap_or(&Value::Null),
+        false,
+    )?;
     for policy in ["document_policy", "external_condition_policy"] {
-        validate_cached(root, &manifest[policy], false)?;
+        validate_cached(root, manifest.get(policy).unwrap_or(&Value::Null), false)?;
     }
     Ok(manifest)
 }
 
 fn validate_cached(root: &Path, row: &Value, blob: bool) -> Result<()> {
-    let cache = row["cache"].as_str().ok_or_else(|| {
+    let cache = row.get("cache").and_then(Value::as_str).ok_or_else(|| {
         Failure::new(
             "cache",
             Condition::Schema,
@@ -514,25 +549,28 @@ fn validate_cached(root: &Path, row: &Value, blob: bool) -> Result<()> {
 }
 
 fn validate_payload(identity: &str, row: &Value, bytes: &[u8], blob: bool) -> Result<()> {
-    if row["bytes"].as_u64() != Some(bytes.len() as u64) {
+    let expected_bytes = row.get("bytes").unwrap_or(&Value::Null);
+    if expected_bytes.as_u64() != Some(bytes.len() as u64) {
         return Err(Failure::new(
             identity,
             Condition::BytesMismatch,
-            row["bytes"].clone(),
+            expected_bytes.clone(),
             json!(bytes.len()),
         ));
     }
     require(
         identity,
         Condition::Sha256Mismatch,
-        row["sha256"].as_str().unwrap_or(""),
+        row.get("sha256").and_then(Value::as_str).unwrap_or(""),
         &digest(bytes, false),
     )?;
     if blob {
         require(
             identity,
             Condition::GitBlobMismatch,
-            row["git_blob_sha1"].as_str().unwrap_or(""),
+            row.get("git_blob_sha1")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
             &digest(bytes, true),
         )?;
     }
@@ -545,12 +583,13 @@ pub fn inherited_source(
 ) -> Result<necoherence::semantic_types::SourceIdentity> {
     let row = inherited_row(manifest, identity)?;
     let string = |key: &str| {
-        row[key].as_str().map(str::to_owned).ok_or_else(|| {
+        let field = row.get(key).unwrap_or(&Value::Null);
+        field.as_str().map(str::to_owned).ok_or_else(|| {
             Failure::new(
                 identity,
                 Condition::Schema,
                 format!("string {key}"),
-                row[key].clone(),
+                field.clone(),
             )
         })
     };
@@ -565,12 +604,13 @@ pub fn inherited_source(
 pub fn inherited_path(manifest: &Value, identity: &str) -> Result<Value> {
     let row = inherited_row(manifest, identity)?;
     let string = |key: &str| {
-        row[key].as_str().ok_or_else(|| {
+        let field = row.get(key).unwrap_or(&Value::Null);
+        field.as_str().ok_or_else(|| {
             Failure::new(
                 identity,
                 Condition::Schema,
                 format!("string {key}"),
-                row[key].clone(),
+                field.clone(),
             )
         })
     };
@@ -578,27 +618,54 @@ pub fn inherited_path(manifest: &Value, identity: &str) -> Result<Value> {
 }
 
 fn inherited_row<'a>(manifest: &'a Value, identity: &str) -> Result<&'a Value> {
-    let rows = manifest["inherited_inputs"].as_array().ok_or_else(|| {
-        Failure::new(
-            identity,
-            Condition::Schema,
-            "inherited inputs",
-            manifest.clone(),
-        )
-    })?;
-    let found: Vec<_> = rows.iter().filter(|row| row["id"] == identity).collect();
-    if found.len() != 1 {
+    let rows = manifest
+        .get("inherited_inputs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Failure::new(
+                identity,
+                Condition::Schema,
+                "inherited inputs",
+                manifest.clone(),
+            )
+        })?;
+    let found: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get("id").and_then(Value::as_str) == Some(identity))
+        .collect();
+    let [row] = found.as_slice() else {
         return Err(Failure::new(
             identity,
             Condition::MissingIdentity,
             "one inherited row",
             json!(found.len()),
         ));
-    }
-    Ok(found[0])
+    };
+    Ok(row)
 }
 
 pub fn validate_inherited(manifest: &Value, identity: &str, bytes: &[u8]) -> Result<()> {
     let row = inherited_row(manifest, identity)?;
-    validate_payload(identity, row, bytes, row["repository"].is_string())
+    validate_payload(
+        identity,
+        row,
+        bytes,
+        row.get("repository").is_some_and(Value::is_string),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn generator_json_failure_keeps_serde_source() {
+        let failure = parse::<Value>(b"{not valid json", "test input").unwrap_err();
+        assert!(matches!(failure.condition, Condition::Json));
+        assert!(failure
+            .source()
+            .and_then(|source| source.downcast_ref::<serde_json::Error>())
+            .is_some());
+    }
 }

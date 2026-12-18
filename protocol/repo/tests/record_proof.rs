@@ -76,7 +76,11 @@ fn limits() -> RecordProofLimits {
 #[test]
 fn inclusion_and_exclusion_proofs_roundtrip() {
     let (store, commit, record, public) = repository();
-    let key = SigningKey::K256(public);
+    let key = SigningKey::new(
+        neco_atproto_identity::KeyAlgorithm::Secp256k1,
+        &public.to_sec1_bytes(),
+    )
+    .unwrap();
     let snapshot = snapshot(&store, &commit);
     let inclusion_path = "app.bsky.feed.post/3k7c4o5j7z2";
     let exclusion_path = "app.bsky.feed.post/3k7c4o5j7z9";
@@ -123,7 +127,11 @@ fn path_and_signature_substitution_are_rejected() {
         &snapshot,
         "app.bsky.feed.post/3k7c4o5j7z9",
         RecordProofOutcome::Inclusion(record.clone()),
-        &SigningKey::K256(public),
+        &SigningKey::new(
+            neco_atproto_identity::KeyAlgorithm::Secp256k1,
+            &public.to_sec1_bytes(),
+        )
+        .unwrap(),
         limits(),
     )
     .unwrap_err();
@@ -141,7 +149,11 @@ fn path_and_signature_substitution_are_rejected() {
         &snapshot,
         path,
         RecordProofOutcome::Inclusion(record),
-        &SigningKey::K256(wrong_public),
+        &SigningKey::new(
+            neco_atproto_identity::KeyAlgorithm::Secp256k1,
+            &wrong_public.to_sec1_bytes(),
+        )
+        .unwrap(),
         limits(),
     )
     .unwrap_err();
@@ -181,7 +193,11 @@ fn missing_and_corrupt_covering_nodes_are_rejected() {
         &snapshot,
         path,
         RecordProofOutcome::Inclusion(record.clone()),
-        &SigningKey::K256(public),
+        &SigningKey::new(
+            neco_atproto_identity::KeyAlgorithm::Secp256k1,
+            &public.to_sec1_bytes(),
+        )
+        .unwrap(),
         limits(),
     )
     .is_err());
@@ -210,7 +226,11 @@ fn missing_and_corrupt_covering_nodes_are_rejected() {
             &snapshot,
             path,
             RecordProofOutcome::Inclusion(record),
-            &SigningKey::K256(public),
+            &SigningKey::new(
+                neco_atproto_identity::KeyAlgorithm::Secp256k1,
+                &public.to_sec1_bytes(),
+            )
+            .unwrap(),
             limits(),
         ),
         Err(RecordProofError::CarDecode(
@@ -239,7 +259,11 @@ fn stale_snapshot_and_each_limit_are_rejected() {
             &stale,
             path,
             RecordProofOutcome::Inclusion(record.clone()),
-            &SigningKey::K256(public),
+            &SigningKey::new(
+                neco_atproto_identity::KeyAlgorithm::Secp256k1,
+                &public.to_sec1_bytes(),
+            )
+            .unwrap(),
             limits(),
         ),
         Err(RecordProofError::StaleHeadSnapshot)
@@ -298,7 +322,11 @@ fn stale_snapshot_and_each_limit_are_rejected() {
                 &snapshot,
                 path,
                 RecordProofOutcome::Inclusion(record.clone()),
-                &SigningKey::K256(public),
+                &SigningKey::new(
+                    neco_atproto_identity::KeyAlgorithm::Secp256k1,
+                    &public.to_sec1_bytes(),
+                )
+                .unwrap(),
                 constrained,
             ),
             Err(RecordProofError::LimitExceeded)
@@ -329,7 +357,11 @@ fn root_and_did_substitution_are_rejected_independently() {
             &snapshot,
             path,
             RecordProofOutcome::Inclusion(record.clone()),
-            &SigningKey::K256(public),
+            &SigningKey::new(
+                neco_atproto_identity::KeyAlgorithm::Secp256k1,
+                &public.to_sec1_bytes(),
+            )
+            .unwrap(),
             limits(),
         ),
         Err(RecordProofError::RootCidMismatch)

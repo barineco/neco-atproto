@@ -15,11 +15,9 @@ impl AtUri {
         let value = value.into();
         let input = value.clone();
         (|| {
-            if !value.starts_with("at://") {
+            let Some(rest) = value.strip_prefix("at://") else {
                 return Err(AtUriCondition::MissingPrefix);
-            }
-
-            let rest = &value[5..];
+            };
             if rest.is_empty() {
                 return Err(AtUriCondition::MissingAuthority);
             }
@@ -28,7 +26,9 @@ impl AtUri {
             }
 
             let mut segments = rest.split('/');
-            let authority_source = segments.next().unwrap_or_default();
+            let Some(authority_source) = segments.next() else {
+                return Err(AtUriCondition::MissingAuthority);
+            };
             if authority_source.is_empty() {
                 return Err(AtUriCondition::MissingAuthority);
             }
@@ -36,9 +36,6 @@ impl AtUri {
             let authority =
                 AtIdentifier::new(authority_source).map_err(AtUriCondition::InvalidAuthority)?;
             let tail: Vec<&str> = segments.collect();
-            if tail.len() > 2 {
-                return Err(AtUriCondition::TooManySegments);
-            }
 
             let (collection, record_key) = match tail.as_slice() {
                 [] => (None, None),
@@ -57,26 +54,39 @@ impl AtUri {
                         RecordKey::new(*record_key).map_err(AtUriCondition::InvalidRecordKey)?;
                     (Some(collection), Some(record_key))
                 }
-                _ => unreachable!("tail length already validated"),
+                _ => return Err(AtUriCondition::TooManySegments),
             };
 
-            let mut raw = format!("at://{}", authority.as_str());
-            if let Some(collection) = &collection {
-                raw.push('/');
-                raw.push_str(collection.as_str());
-            }
-            if let Some(record_key) = &record_key {
-                raw.push('/');
-                raw.push_str(record_key.as_str());
-            }
-            Ok(Self {
-                raw,
-                authority,
-                collection,
-                record_key,
-            })
+            let path = match (collection, record_key) {
+                (Some(collection), record_key) => Some((collection, record_key)),
+                (None, None) => None,
+                (None, Some(_)) => return Err(AtUriCondition::MissingCollection),
+            };
+            Ok(Self::from_parts(authority, path))
         })()
         .map_err(|condition| AtUriError { input, condition })
+    }
+
+    pub fn from_parts(authority: AtIdentifier, path: Option<(Nsid, Option<RecordKey>)>) -> Self {
+        let mut raw = format!("at://{}", authority.as_str());
+        let (collection, record_key) = match path {
+            Some((collection, record_key)) => {
+                raw.push('/');
+                raw.push_str(collection.as_str());
+                if let Some(record_key) = &record_key {
+                    raw.push('/');
+                    raw.push_str(record_key.as_str());
+                }
+                (Some(collection), record_key)
+            }
+            None => (None, None),
+        };
+        Self {
+            raw,
+            authority,
+            collection,
+            record_key,
+        }
     }
 
     /// 構文解析前の AT URI 文字列を返す。

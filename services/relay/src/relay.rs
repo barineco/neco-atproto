@@ -2,14 +2,54 @@ use std::sync::Arc;
 
 use neco_atproto_server_core::http_host::{WebSocket, WebSocketMessage};
 use neco_atproto_sync::decode::RawFrameKind;
+use neco_atproto_sync::error::SyncError;
 use neco_atproto_sync::{
-    build_error_frame, build_raw_frame, EventChannelError, EventReceiver, ReplayClassification,
-    SubscribeReposFrame,
+    build_error_frame, build_raw_frame, EventBusError, EventChannelError, EventReceiver,
+    ReplayClassification, SubscribeReposFrame,
 };
 
+use crate::error::RelayFailure;
 use crate::state::BgsEventBus;
 
-pub async fn run(mut socket: WebSocket, bus: Arc<BgsEventBus>, cursor: Option<u64>) {
+pub(crate) fn outdated_info_frame_with<F>(encode: F) -> Result<SubscribeReposFrame, RelayFailure>
+where
+    F: FnOnce(&str, Option<&str>) -> Result<Vec<u8>, SyncError>,
+{
+    let payload = encode(
+        "OutdatedCursor",
+        Some("Requested cursor exceeded limit. Possibly missing events"),
+    )
+    .map_err(|source| RelayFailure::Frame { source })?;
+    Ok(SubscribeReposFrame {
+        seq: 0,
+        kind: neco_atproto_sync::helper::SubscribeReposKind::Info,
+        payload,
+    })
+}
+
+fn outdated_info_frame() -> Result<SubscribeReposFrame, RelayFailure> {
+    outdated_info_frame_with(neco_atproto_sync::encode::encode_info)
+}
+
+pub(crate) fn replay_failure(
+    source: EventBusError,
+    error_frame: Option<RelayFailure>,
+) -> RelayFailure {
+    RelayFailure::Replay {
+        source,
+        error_frame: error_frame.map(Box::new),
+    }
+}
+
+pub(crate) fn channel_failure(source: EventChannelError) -> RelayFailure {
+    RelayFailure::Channel { source }
+}
+
+pub async fn run(
+    mut socket: WebSocket,
+    bus: Arc<BgsEventBus>,
+    cursor: Option<u64>,
+) -> Result<(), RelayFailure> {
     let mut rx = bus.subscribe();
 
     let mut delivered = cursor.unwrap_or(0);
@@ -17,43 +57,32 @@ pub async fn run(mut socket: WebSocket, bus: Arc<BgsEventBus>, cursor: Option<u6
         let frames = match bus.classify_replay(cursor) {
             Ok(ReplayClassification::Within(frames)) => frames,
             Ok(ReplayClassification::Outdated(frames)) => {
-                let payload = match neco_atproto_sync::encode::encode_info(
-                    "OutdatedCursor",
-                    Some("Requested cursor exceeded limit. Possibly missing events"),
-                ) {
-                    Ok(payload) => payload,
-                    Err(_) => return,
-                };
-                let info = SubscribeReposFrame {
-                    seq: 0,
-                    kind: neco_atproto_sync::helper::SubscribeReposKind::Info,
-                    payload,
-                };
-                if send_frame(&mut socket, &info).await.is_err() {
-                    return;
-                }
+                let info = outdated_info_frame()?;
+                send_frame(&mut socket, &info).await?;
                 frames
             }
             Ok(ReplayClassification::Future) => {
-                let _ = send_error_frame(
+                send_error_frame(
                     &mut socket,
                     "FutureCursor",
                     Some("cursor is ahead of the event log"),
                 )
-                .await;
-                return;
+                .await?;
+                return Ok(());
             }
             Err(error) => {
-                let _ =
-                    send_error_frame(&mut socket, "InternalError", Some(&error.to_string())).await;
-                return;
+                let mut error_frame = None;
+                if let Err(frame_error) =
+                    send_error_frame(&mut socket, "InternalError", Some(&error.to_string())).await
+                {
+                    error_frame = Some(frame_error);
+                }
+                return Err(replay_failure(error, error_frame));
             }
         };
         for frame in frames {
             delivered = delivered.max(frame.seq);
-            if send_frame(&mut socket, &frame).await.is_err() {
-                return;
-            }
+            send_frame(&mut socket, &frame).await?;
         }
     }
 
@@ -64,51 +93,72 @@ pub async fn run(mut socket: WebSocket, bus: Arc<BgsEventBus>, cursor: Option<u6
                     continue;
                 }
                 delivered = frame.seq;
-                if send_frame(&mut socket, &frame).await.is_err() {
-                    return;
-                }
+                send_frame(&mut socket, &frame).await?;
             }
-            Err(EventChannelError::Closed) => return,
-            Err(EventChannelError::Lagged(_)) => {
-                let _ = send_error_frame(
+            Err(EventChannelError::Closed) => return Ok(()),
+            Err(error @ EventChannelError::Lagged(_)) => {
+                send_error_frame(
                     &mut socket,
                     "ConsumerTooSlow",
                     Some("subscriber lagged behind ringbuffer"),
                 )
-                .await;
-                return;
+                .await?;
+                return Err(channel_failure(error));
             }
-            Err(EventChannelError::SequenceMismatch { .. } | EventChannelError::Poisoned) => return,
+            Err(
+                error @ (EventChannelError::SequenceMismatch { .. } | EventChannelError::Poisoned),
+            ) => return Err(channel_failure(error)),
         }
     }
 }
 
-async fn send_frame(socket: &mut WebSocket, frame: &SubscribeReposFrame) -> Result<(), ()> {
-    let bytes = match build_raw_frame(RawFrameKind::Message(frame.kind), frame.payload.clone()) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(()),
-    };
+pub(crate) async fn send_frame_with<F>(
+    socket: &mut WebSocket,
+    frame: &SubscribeReposFrame,
+    encode: F,
+) -> Result<(), RelayFailure>
+where
+    F: FnOnce(RawFrameKind, Vec<u8>) -> Result<Vec<u8>, SyncError>,
+{
+    let bytes = encode(RawFrameKind::Message(frame.kind), frame.payload.clone())
+        .map_err(|source| RelayFailure::Frame { source })?;
 
     socket
         .send(WebSocketMessage::binary(bytes))
         .await
-        .map_err(|_| ())
+        .map_err(|source| RelayFailure::Send { source })
+}
+
+async fn send_frame(
+    socket: &mut WebSocket,
+    frame: &SubscribeReposFrame,
+) -> Result<(), RelayFailure> {
+    send_frame_with(socket, frame, build_raw_frame).await
+}
+
+pub(crate) async fn send_error_frame_with<F>(
+    socket: &mut WebSocket,
+    name: &str,
+    message: Option<&str>,
+    encode: F,
+) -> Result<(), RelayFailure>
+where
+    F: FnOnce(&str, Option<&str>) -> Result<Vec<u8>, SyncError>,
+{
+    let bytes = encode(name, message).map_err(|source| RelayFailure::Frame { source })?;
+
+    socket
+        .send(WebSocketMessage::binary(bytes))
+        .await
+        .map_err(|source| RelayFailure::Send { source })
 }
 
 async fn send_error_frame(
     socket: &mut WebSocket,
     name: &str,
     message: Option<&str>,
-) -> Result<(), ()> {
-    let bytes = match build_error_frame(name, message) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(()),
-    };
-
-    socket
-        .send(WebSocketMessage::binary(bytes))
-        .await
-        .map_err(|_| ())
+) -> Result<(), RelayFailure> {
+    send_error_frame_with(socket, name, message, build_error_frame).await
 }
 
 #[cfg(test)]
@@ -137,7 +187,7 @@ mod tests {
         drop(listener);
 
         let task = std::thread::spawn(move || {
-            let _ = app.serve(addr);
+            let _ = app.serve(addr, crate::stderr_connection_failure_sink());
         });
 
         let client = reqwest::Client::new();
@@ -300,5 +350,197 @@ mod tests {
             SyncEvent::Identity(event) => event.seq().as_u64(),
             other => panic!("expected identity event, got {other:?}"),
         }
+    }
+
+    async fn closed_websocket() -> neco_atproto_server_core::http_host::WebSocket {
+        use neco_atproto_server_core::http_host::{
+            any, serve_until_stopped, App, Request, WebSocketMessage, WebSocketUpgrade,
+        };
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ws test listener");
+        let addr = listener.local_addr().expect("ws test addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = App::new(()).route(
+            "/ws",
+            any(move |req: Request, _state: ()| {
+                let tx = tx.clone();
+                async move {
+                    let ws = WebSocketUpgrade::from_request(&req).expect("ws upgrade");
+                    ws.on_upgrade(move |socket| async move {
+                        let _ = tx.send(socket);
+                        Ok::<(), std::convert::Infallible>(())
+                    })
+                }
+            }),
+        );
+        let handle = std::thread::spawn(move || {
+            serve_until_stopped(
+                listener,
+                app,
+                server_stop,
+                crate::stderr_connection_failure_sink(),
+            )
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).expect("connect ws test");
+        write!(
+            client,
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .expect("write upgrade");
+        let mut response = [0u8; 256];
+        let _ = client.read(&mut response).expect("read 101");
+        let mut socket = rx.recv_timeout(Duration::from_secs(3)).expect("ws socket");
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+        for _ in 0..32 {
+            if socket.send(WebSocketMessage::binary(vec![])).await.is_err() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        socket
+    }
+
+    #[tokio::test]
+    async fn send_frame_failure_keeps_io_source() {
+        use std::error::Error;
+        let mut socket = closed_websocket().await;
+        let frame = SubscribeReposFrame {
+            seq: 1,
+            kind: SubscribeReposKind::Identity,
+            payload: encode_identity_payload(1),
+        };
+        let error = super::send_frame(&mut socket, &frame)
+            .await
+            .expect_err("closed socket must fail send_frame");
+        assert!(matches!(error, crate::error::RelayFailure::Send { .. }));
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn send_error_frame_failure_keeps_io_source() {
+        use std::error::Error;
+        let mut socket = closed_websocket().await;
+        let error = super::send_error_frame(&mut socket, "InternalError", Some("boom"))
+            .await
+            .expect_err("closed socket must fail send_error_frame");
+        assert!(matches!(error, crate::error::RelayFailure::Send { .. }));
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn send_frame_build_failure_keeps_sync_source() {
+        use std::error::Error;
+        let mut socket = closed_websocket().await;
+        let frame = SubscribeReposFrame {
+            seq: 1,
+            kind: SubscribeReposKind::Identity,
+            payload: encode_identity_payload(1),
+        };
+        let error = super::send_frame_with(&mut socket, &frame, |_kind, _payload| {
+            Err(neco_atproto_sync::error::SyncError::Decode(
+                "frame build failed",
+            ))
+        })
+        .await
+        .expect_err("injected encoder failure must fail");
+        assert!(matches!(error, crate::error::RelayFailure::Frame { .. }));
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<neco_atproto_sync::error::SyncError>())
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn send_error_frame_build_failure_keeps_sync_source() {
+        use std::error::Error;
+        let mut socket = closed_websocket().await;
+        let error = super::send_error_frame_with(
+            &mut socket,
+            "InternalError",
+            Some("msg"),
+            |_name, _msg| {
+                Err(neco_atproto_sync::error::SyncError::Decode(
+                    "error frame build failed",
+                ))
+            },
+        )
+        .await
+        .expect_err("injected error frame encoder failure must fail");
+        assert!(matches!(error, crate::error::RelayFailure::Frame { .. }));
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<neco_atproto_sync::error::SyncError>())
+            .is_some());
+    }
+
+    #[test]
+    fn outdated_info_encode_failure_keeps_sync_source() {
+        use std::error::Error;
+        let error = super::outdated_info_frame_with(|_name, _msg| {
+            Err(neco_atproto_sync::error::SyncError::Decode(
+                "info encode failed",
+            ))
+        })
+        .expect_err("injected encode_info failure must fail");
+        assert!(matches!(error, crate::error::RelayFailure::Frame { .. }));
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<neco_atproto_sync::error::SyncError>())
+            .is_some());
+    }
+
+    #[test]
+    fn replay_failure_keeps_bus_source() {
+        use std::error::Error;
+        let error = super::replay_failure(neco_atproto_sync::EventBusError::HistoryPoisoned, None);
+        assert!(matches!(
+            error,
+            crate::error::RelayFailure::Replay {
+                error_frame: None,
+                ..
+            }
+        ));
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<neco_atproto_sync::EventBusError>())
+            .is_some_and(|bus_err| matches!(
+                bus_err,
+                neco_atproto_sync::EventBusError::HistoryPoisoned
+            )));
+    }
+
+    #[test]
+    fn channel_end_failure_keeps_channel_source() {
+        use std::error::Error;
+        let error =
+            super::channel_failure(neco_atproto_sync::EventChannelError::SequenceMismatch {
+                expected: 1,
+                actual: 2,
+            });
+        assert!(matches!(error, crate::error::RelayFailure::Channel { .. }));
+        assert!(error
+            .source()
+            .and_then(|source| source.downcast_ref::<neco_atproto_sync::EventChannelError>())
+            .is_some_and(|chan_err| matches!(
+                chan_err,
+                neco_atproto_sync::EventChannelError::SequenceMismatch {
+                    expected: 1,
+                    actual: 2
+                }
+            )));
     }
 }

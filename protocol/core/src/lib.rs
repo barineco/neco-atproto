@@ -274,4 +274,53 @@ mod tests {
         let error = AtUri::new("at://did:plc:z72i7hdynmk6r22z27h6tvur//3jqfcqzm3fo2j").unwrap_err();
         assert_eq!(error.condition(), &AtUriCondition::MissingCollection);
     }
+
+    #[test]
+    fn datetime_invalid_date_names_condition() {
+        let error = Datetime::new("2026-1-1T00:00:00Z").unwrap_err();
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(error.condition(), &DatetimeCondition::InvalidDate);
+    }
+
+    #[test]
+    fn datetime_month_out_of_range_names_condition() {
+        let error = Datetime::new("2026-13-01T00:00:00Z").unwrap_err();
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(error.condition(), &DatetimeCondition::InvalidDate);
+    }
+
+    #[test]
+    fn tid_invalid_character_names_condition() {
+        let error = Tid::new("222222222222!").unwrap_err();
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(error.condition(), &TidCondition::InvalidCharacter);
+    }
+
+    #[test]
+    fn handle_not_enough_segments_names_condition() {
+        let error = Handle::new("localhost").unwrap_err();
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(error.condition(), &HandleCondition::NotEnoughSegments);
+    }
+
+    #[test]
+    fn nsid_not_enough_segments_names_condition() {
+        let error = Nsid::new("com").unwrap_err();
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(error.condition(), &NsidCondition::NotEnoughSegments);
+    }
+
+    #[test]
+    fn at_uri_missing_authority_names_condition() {
+        let error = AtUri::new("at:///x").unwrap_err();
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(error.condition(), &AtUriCondition::MissingAuthority);
+    }
+
+    #[test]
+    fn at_uri_missing_prefix_names_condition() {
+        let error = AtUri::new("https://example.com").unwrap_err();
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(error.condition(), &AtUriCondition::MissingPrefix);
+    }
 }

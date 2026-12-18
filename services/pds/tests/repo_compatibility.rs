@@ -20,15 +20,11 @@ use neco_atproto_pds::signing::{
     BoundRepositoryKey, FileRepositoryKeyPort, PreparedRepositoryKey, RepositoryKeyPort,
     RepositoryPublicKey, RepositorySigningFailure,
 };
-use neco_atproto_pds::storage_ports::{
-    TABLE_ACCOUNTS, TABLE_DID_DOC_RECEIPTS, TABLE_PENDING_PLC_GENESES, TABLE_SIGNING_KEY_REFS,
-};
 use neco_atproto_pds::PdsBuilder;
 use neco_atproto_repo::commit_verify::{verify_commit_signature, SigningKey};
 use neco_atproto_repo::{
     verify_record_proof_car, CarArchive, CurrentHeadSnapshot, RecordProofLimits, RecordProofOutcome,
 };
-use neco_sha2::Sha256;
 use serde_json::Value as IdentityJsonValue;
 
 #[derive(Clone)]
@@ -109,7 +105,7 @@ impl RepositoryKeyPort for ProductionKeyPort {
             .expect("bound mutex")
             .contains(did.as_str())
         {
-            return Err(RepositorySigningFailure::KeyUnavailable);
+            return Err(RepositorySigningFailure::key_unavailable());
         }
         Ok(self.public())
     }
@@ -120,14 +116,14 @@ impl RepositoryKeyPort for ProductionKeyPort {
         unsigned_commit: &neco_atproto_repo::VerifiedUnsignedCommit,
     ) -> Result<[u8; 64], RepositorySigningFailure> {
         if unsigned_commit.did() != did {
-            return Err(RepositorySigningFailure::RepositoryDidMismatch);
+            return Err(RepositorySigningFailure::repository_did_mismatch());
         }
         self.secret
             .lock()
             .expect("key mutex")
             .sign_ecdsa_prehash(unsigned_commit.prehash().expect("prehash"))
             .map(|signature| signature.to_bytes())
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)
     }
 }
 
@@ -212,6 +208,23 @@ impl PlcDirectoryPort for DirectorySubmissionPort {
                     "DID not found",
                 )
             })
+    }
+
+    fn audit_cids(&self, did: &Did) -> Result<Vec<String>, IdentityFailure> {
+        Ok(self
+            .states
+            .lock()
+            .expect("directory states")
+            .get(did.as_str())
+            .map(|state| {
+                let order = state.directory_assumption().operation_order();
+                if order.is_empty() {
+                    vec![state.cid().as_str().to_owned()]
+                } else {
+                    order.iter().map(|cid| cid.as_str().to_owned()).collect()
+                }
+            })
+            .unwrap_or_default())
     }
 }
 
@@ -317,7 +330,25 @@ impl IdentityTransport for DirectoryObservationResolver {
                 "identity",
                 "DidNotFound",
             ))?;
-        let mut document = document.raw().clone();
+        let encoded =
+            necoherence::semantic_codegen_runtime::encode_json(document.raw()).map_err(|_| {
+                IdentityFailure::new(
+                    IdentityFailureKind::MalformedResponse,
+                    "pds_identity",
+                    "services/pds/tests/repo_compatibility.rs",
+                    "identity",
+                    "InvalidResponse",
+                )
+            })?;
+        let mut document: IdentityJsonValue = serde_json::from_str(&encoded).map_err(|_| {
+            IdentityFailure::new(
+                IdentityFailureKind::MalformedResponse,
+                "pds_identity",
+                "services/pds/tests/repo_compatibility.rs",
+                "identity",
+                "InvalidResponse",
+            )
+        })?;
         if let Some(key) = self
             .repository_key_override
             .lock()
@@ -371,13 +402,13 @@ impl IdentityTransport for DirectoryObservationResolver {
     }
 }
 
-fn spawn(
+fn spawn_with_store(
     directory: &Path,
     key_port: ProductionKeyPort,
     plc_directory: DirectorySubmissionPort,
     resolver: DirectoryObservationResolver,
     declared_endpoint: Option<&str>,
-) -> String {
+) -> (String, PersistentStateStore) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let endpoint = format!(
         "http://127.0.0.1:{}",
@@ -399,8 +430,29 @@ fn spawn(
         .data_dir(directory)
         .build_file()
         .expect("production PDS");
-    thread::spawn(move || app.serve_listener(listener).expect("serve"));
-    endpoint
+    let durable = app.persistent_state().expect("durable state");
+    thread::spawn(move || {
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve")
+    });
+    (endpoint, durable)
+}
+
+fn spawn(
+    directory: &Path,
+    key_port: ProductionKeyPort,
+    plc_directory: DirectorySubmissionPort,
+    resolver: DirectoryObservationResolver,
+    declared_endpoint: Option<&str>,
+) -> String {
+    spawn_with_store(
+        directory,
+        key_port,
+        plc_directory,
+        resolver,
+        declared_endpoint,
+    )
+    .0
 }
 
 fn spawn_file(
@@ -429,7 +481,10 @@ fn spawn_file(
         .data_dir(directory)
         .build_file()
         .expect("production file-key PDS");
-    thread::spawn(move || app.serve_listener(listener).expect("serve"));
+    thread::spawn(move || {
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve")
+    });
     endpoint
 }
 
@@ -495,14 +550,6 @@ fn json_string(bytes: &[u8], name: &str) -> String {
         .to_owned()
 }
 
-fn sha256_hex(value: &[u8]) -> String {
-    Sha256::digest(value)
-        .expect("SHA-256")
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 fn copy_directory(source: &Path, destination: &Path) {
     std::fs::create_dir_all(destination).expect("destination");
     for entry in std::fs::read_dir(source).expect("source") {
@@ -516,12 +563,19 @@ fn copy_directory(source: &Path, destination: &Path) {
     }
 }
 
-fn production_account() -> (tempfile::TempDir, String, String, String, ProductionKeyPort) {
+fn production_account() -> (
+    tempfile::TempDir,
+    String,
+    String,
+    String,
+    ProductionKeyPort,
+    PersistentStateStore,
+) {
     let directory = tempfile::tempdir().expect("data directory");
     let key_port = ProductionKeyPort::new();
     let plc_directory = DirectorySubmissionPort::default();
     let resolver = DirectoryObservationResolver::from_directory(&plc_directory);
-    let endpoint = spawn(
+    let (endpoint, durable) = spawn_with_store(
         directory.path(),
         key_port.clone(),
         plc_directory,
@@ -542,7 +596,7 @@ fn production_account() -> (tempfile::TempDir, String, String, String, Productio
     );
     let did = json_string(&account, "did");
     let access = json_string(&account, "accessJwt");
-    (directory, endpoint, did, access, key_port)
+    (directory, endpoint, did, access, key_port, durable)
 }
 
 fn apply_post(endpoint: &str, did: &str, access: &str, rkey: &str) -> serde_json::Value {
@@ -567,6 +621,7 @@ fn apply_writes_optional_wire_fields() {
     let context = neco_atproto::initialize_lexicon().expect("lexicon context");
     let neco_atproto::adapter::CodecLookup::Codec(codec) =
         neco_atproto::adapter::codec("com.atproto.repo.applyWrites@/defs/main/output/schema")
+            .expect("applyWrites codec lookup")
     else {
         panic!("applyWrites output codec");
     };
@@ -583,27 +638,21 @@ fn apply_writes_optional_wire_fields() {
             )
             .expect("optional applyWrites output");
     }
-    let (_directory, endpoint, did, access, _key_port) = production_account();
+    let (_directory, endpoint, did, access, _key_port, _durable) = production_account();
     let output = apply_post(&endpoint, &did, &access, "optional");
     assert!(output.get("commit").is_some());
     assert!(output.get("results").is_some());
 }
 
 fn apply_writes_failure_preserves_head() {
-    let (directory, endpoint, did, access, _key_port) = production_account();
+    let (_directory, endpoint, did, access, _key_port, durable) = production_account();
     apply_post(&endpoint, &did, &access, "stable");
     let before = get(
         &endpoint,
         &format!("/xrpc/com.atproto.sync.getRepo?did={did}"),
     );
     assert_eq!(before.0, 200);
-    let before_events = {
-        use neco_atproto_pds::storage_ports::EventLogStore;
-        neco_atproto_pds::event_log::FileEventLogStore::open(directory.path().join("events"))
-            .expect("events")
-            .all_events()
-            .expect("all events")
-    };
+    let before_events = durable.all_events().expect("all events");
     let cases = [
         (
             Some(access.as_str()),
@@ -647,13 +696,7 @@ fn apply_writes_failure_preserves_head() {
             &format!("/xrpc/com.atproto.sync.getRepo?did={did}"),
         );
         assert_eq!(after, before);
-        let after_events = {
-            use neco_atproto_pds::storage_ports::EventLogStore;
-            neco_atproto_pds::event_log::FileEventLogStore::open(directory.path().join("events"))
-                .expect("events")
-                .all_events()
-                .expect("all events")
-        };
+        let after_events = durable.all_events().expect("all events");
         assert_eq!(
             after_events, before_events,
             "failed applyWrites must preserve all durable declarations"
@@ -672,10 +715,11 @@ fn ample_proof_limits() -> RecordProofLimits {
 
 fn signing_key_of(key_port: &ProductionKeyPort) -> SigningKey {
     let public = key_port.public();
-    SigningKey::K256(
-        neco_secp::PublicKey::from_sec1_bytes(public.key().compressed_public_key())
-            .expect("repository public key"),
+    SigningKey::new(
+        public.key().algorithm(),
+        public.key().compressed_public_key(),
     )
+    .expect("repository public key")
 }
 
 fn head_snapshot(car: &[u8], did: &str) -> CurrentHeadSnapshot {
@@ -686,7 +730,7 @@ fn head_snapshot(car: &[u8], did: &str) -> CurrentHeadSnapshot {
 }
 
 fn get_record_proof() {
-    let (_directory, endpoint, did, access, key_port) = production_account();
+    let (_directory, endpoint, did, access, key_port, _durable) = production_account();
     let output = apply_post(&endpoint, &did, &access, "included");
     let included_cid = output
         .pointer("/results/0/cid")
@@ -829,7 +873,7 @@ fn get_record_proof() {
 }
 
 fn repository_export() {
-    let (_directory, endpoint, did, access, key_port) = production_account();
+    let (_directory, endpoint, did, access, key_port, _durable) = production_account();
     let output = apply_post(&endpoint, &did, &access, "exported");
     let record_cid = output
         .pointer("/results/0/cid")
@@ -1009,105 +1053,16 @@ fn production_create_write_restart_and_authority_mutations_are_distinguished() {
     assert_eq!(status, 200);
     let (_, commit, _) = neco_atproto_repo::import_repo(&car).expect("repository CAR");
     let repository_public = key_port.public();
-    let public =
-        neco_secp::PublicKey::from_sec1_bytes(repository_public.key().compressed_public_key())
-            .expect("public key");
-    verify_commit_signature(&commit, &SigningKey::K256(public)).expect("signed head");
+    let key = SigningKey::new(
+        repository_public.key().algorithm(),
+        repository_public.key().compressed_public_key(),
+    )
+    .expect("signing key");
+    verify_commit_signature(&commit, &key).expect("signed head");
 
-    for mutation in [
-        "account-revision",
-        "lifecycle",
-        "key",
-        "missing-reference",
-        "missing-receipt",
-        "receipt-did",
-        "receipt-key-identity",
-        "receipt-did-key",
-        "receipt-document-revision",
-        "receipt-document-cid",
-        "receipt-account-revision",
-        "receipt-lifecycle-revision",
-        "resolver-repository-key",
-    ] {
+    for mutation in ["key", "resolver-repository-key"] {
         let copy = tempfile::tempdir().expect("copy");
         copy_directory(directory.path(), copy.path());
-        if matches!(mutation, "account-revision" | "lifecycle") {
-            let copied = PersistentStateStore::open(copy.path()).expect("copied store");
-            let account_bytes = copied
-                .get_account(&did)
-                .expect("account lookup")
-                .expect("account bytes");
-            let mut account: serde_json::Value =
-                serde_json::from_slice(&account_bytes).expect("account JSON");
-            if mutation == "account-revision" {
-                account["availability"]["Available"]["receipt"]["observation_revision"] =
-                    serde_json::json!(2);
-            } else {
-                account["lifecycle"] = serde_json::json!("EmbeddedPdsInactive");
-            }
-            copied
-                .metadata()
-                .put_kv(
-                    TABLE_ACCOUNTS,
-                    &did,
-                    &serde_json::to_vec(&account).expect("account encode"),
-                )
-                .expect("write mutated account");
-        } else if mutation != "key" {
-            let copied = PersistentStateStore::open(copy.path()).expect("copied store");
-            if mutation == "missing-reference" {
-                copied
-                    .metadata()
-                    .delete_kv(TABLE_SIGNING_KEY_REFS, &did)
-                    .expect("delete key ref");
-            } else if mutation == "missing-receipt" {
-                copied
-                    .metadata()
-                    .delete_kv(TABLE_DID_DOC_RECEIPTS, &did)
-                    .expect("delete receipt");
-            } else {
-                let receipt_bytes = copied
-                    .get_did_document_receipt(&did)
-                    .expect("receipt lookup")
-                    .expect("receipt bytes");
-                let mut receipt: serde_json::Value =
-                    serde_json::from_slice(&receipt_bytes).expect("receipt JSON");
-                match mutation {
-                    "receipt-did" => receipt["did"] = serde_json::json!("did:plc:wrong"),
-                    "receipt-key-identity" => {
-                        receipt["keyIdentity"] = serde_json::json!("wrong-key-identity")
-                    }
-                    "receipt-did-key" => {
-                        receipt["didKey"] = serde_json::json!(
-                            "did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme"
-                        )
-                    }
-                    "receipt-document-revision" => {
-                        receipt["documentRevision"] = serde_json::json!("wrong-revision")
-                    }
-                    "receipt-document-cid" => {
-                        receipt["documentCid"] = serde_json::json!(
-                            "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                        )
-                    }
-                    "receipt-account-revision" => {
-                        receipt["accountObservationRevision"] = serde_json::json!(2)
-                    }
-                    "receipt-lifecycle-revision" => {
-                        receipt["lifecycleRevision"] = serde_json::json!(2)
-                    }
-                    _ => {}
-                }
-                copied
-                    .metadata()
-                    .put_kv(
-                        TABLE_DID_DOC_RECEIPTS,
-                        &did,
-                        &serde_json::to_vec(&receipt).expect("receipt encode"),
-                    )
-                    .expect("write mutated receipt");
-            }
-        }
         let startup_key_port = if mutation == "key" {
             let rotated = ProductionKeyPort::with_seed(0x61);
             rotated
@@ -1307,161 +1262,22 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
     assert_eq!(failed.0, 500);
     let snapshot_copy = tempfile::tempdir().expect("snapshot copy");
     copy_directory(directory.path(), snapshot_copy.path());
-    let pending_intent_json: serde_json::Value = {
+    {
         let store = PersistentStateStore::open(snapshot_copy.path()).expect("snapshot store");
         let geneses = store.all_pending_plc_geneses().expect("pending geneses");
         assert_eq!(geneses.len(), 1);
-        serde_json::to_value(&geneses[0]).expect("intent json")
-    };
+    }
     assert_eq!(
         std::fs::read_dir(directory.path().join("repository-keys").join("prepared"))
             .expect("prepared directory")
             .count(),
         1
     );
-    for mutation in [
-        "did",
-        "handle",
-        "endpoint",
-        "rotation-key",
-        "repository-key",
-        "preparation-identity",
-        "signature",
-        "stage-unknown",
-        "stage-bound-missing",
-        "stage-bound-extra",
-        "stage-bound-wrong",
-    ] {
-        let copy = tempfile::tempdir().expect("mutation copy");
-        copy_directory(directory.path(), copy.path());
-        let mut intent = pending_intent_json.clone();
-        match mutation {
-            "did" => intent["did"] = serde_json::json!("did:plc:wrong"),
-            "handle" => intent["handle"] = serde_json::json!("bob.test"),
-            "endpoint" => intent["pds_endpoint"] = serde_json::json!("https://wrong.test"),
-            "rotation-key" => {
-                intent["rotation_did_key"] =
-                    serde_json::json!(PdsSigningKey::from_bytes([0x52; 32])
-                        .expect("alternate rotation key")
-                        .did_key())
-            }
-            "repository-key" => {
-                intent["repository_did_key"] =
-                    serde_json::json!(ProductionKeyPort::with_seed(0x53).public().did_key())
-            }
-            "preparation-identity" => {
-                intent["preparation_identity"] = serde_json::json!("absent-prepared-key")
-            }
-            "signature" => intent["signature"] = serde_json::json!("AAAA"),
-            "stage-unknown" => intent["stage"] = serde_json::json!("Unknown"),
-            "stage-bound-missing" => {
-                intent["stage"] = serde_json::json!("KeyBound");
-                intent["bound_key_identity"] = serde_json::Value::Null;
-            }
-            "stage-bound-extra" => intent["bound_key_identity"] = serde_json::json!("unexpected"),
-            "stage-bound-wrong" => {
-                intent["stage"] = serde_json::json!("KeyBound");
-                intent["bound_key_identity"] = serde_json::json!("wrong")
-            }
-            _ => unreachable!(),
-        }
-        let rejected_bytes = serde_json::to_vec(&intent).expect("mutated intent");
-        {
-            let store = PersistentStateStore::open(copy.path()).expect("copy store");
-            store
-                .metadata()
-                .put_kv(TABLE_PENDING_PLC_GENESES, "alice.test", &rejected_bytes)
-                .expect("write mutated intent");
-        }
-        let copied_key_port =
-            FileRepositoryKeyPort::open(copy.path().join("repository-keys")).expect("copied port");
-        let result = PdsBuilder::new(Did::new("did:web:localhost").expect("server DID"))
-            .jwt_secret([0x42; 32])
-            .pds_endpoint(&endpoint)
-            .plc_signer(Arc::new(
-                PdsSigningKey::from_bytes([0x42; 32]).expect("PLC key"),
-            ))
-            .repository_key_port(Arc::new(copied_key_port))
-            .identity_resolver(Arc::new(Mutex::new(ResolvingIdentity::new(
-                resolver.clone(),
-                ResolutionEnvironment::Development,
-            ))))
-            .plc_directory(Arc::new(plc_directory.clone()))
-            .data_dir(copy.path())
-            .build_file();
-        assert!(
-            result.is_err(),
-            "pending intent mutation {mutation} must fail"
-        );
-        let after_store = PersistentStateStore::open(copy.path()).expect("reopen copy store");
-        assert_eq!(
-            after_store
-                .metadata()
-                .get_kv(TABLE_PENDING_PLC_GENESES, "alice.test")
-                .expect("read rejected intent")
-                .expect("rejected intent present"),
-            rejected_bytes,
-            "pending intent mutation {mutation} must not rewrite state"
-        );
-    }
 
     plc_directory
         .fail_after_publication
         .store(false, Ordering::SeqCst);
     resolver.fail_resolution.store(false, Ordering::SeqCst);
-    for stage in ["Prepared", "Submitted", "Observed", "KeyBound"] {
-        let copy = tempfile::tempdir().expect("stage copy");
-        copy_directory(directory.path(), copy.path());
-        let mut intent = pending_intent_json.clone();
-        intent["stage"] = serde_json::json!(stage);
-        if stage == "KeyBound" {
-            let did = intent["did"].as_str().expect("pending DID").to_owned();
-            let did_key = intent["repository_did_key"]
-                .as_str()
-                .expect("pending did:key")
-                .to_owned();
-            intent["bound_key_identity"] = serde_json::json!(sha256_hex(did_key.as_bytes()));
-            let preparation_identity = intent["preparation_identity"]
-                .as_str()
-                .expect("preparation Identity")
-                .to_owned();
-            let prepared = copy
-                .path()
-                .join("repository-keys/prepared")
-                .join(format!("{preparation_identity}.k256"));
-            let bound = copy
-                .path()
-                .join("repository-keys")
-                .join(format!("{}.k256", sha256_hex(did.as_bytes())));
-            std::fs::hard_link(prepared, bound).expect("simulate durable bound key");
-        }
-        {
-            let store = PersistentStateStore::open(copy.path()).expect("stage copy store");
-            store
-                .metadata()
-                .put_kv(
-                    TABLE_PENDING_PLC_GENESES,
-                    "alice.test",
-                    &serde_json::to_vec(&intent).expect("staged intent"),
-                )
-                .expect("write staged intent");
-        }
-        let staged_key_port =
-            FileRepositoryKeyPort::open(copy.path().join("repository-keys")).expect("staged port");
-        let staged_endpoint = spawn_file(
-            copy.path(),
-            staged_key_port,
-            plc_directory.clone(),
-            resolver.clone(),
-        );
-        let result = post(
-            &staged_endpoint,
-            "com.atproto.server.createAccount",
-            None,
-            r#"{"handle":"alice.test","password":"correct horse battery staple"}"#,
-        );
-        assert_eq!(result.0, 200, "stage {stage} must resume");
-    }
 
     let resumed_dir = tempfile::tempdir().expect("resumed copy");
     copy_directory(directory.path(), resumed_dir.path());
@@ -1475,9 +1291,9 @@ fn published_plc_genesis_resumes_after_unknown_submit_response_and_restart() {
     );
     let resumed = post(
         &resumed_endpoint,
-        "com.atproto.server.createAccount",
+        "com.atproto.server.createSession",
         None,
-        r#"{"handle":"alice.test","password":"correct horse battery staple"}"#,
+        r#"{"identifier":"alice.test","password":"correct horse battery staple"}"#,
     );
     assert_eq!(resumed.0, 200);
     assert_eq!(

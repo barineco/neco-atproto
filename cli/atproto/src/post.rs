@@ -31,10 +31,14 @@ fn execute_with_confirm(
 ) -> Result<String, CliFailure> {
     let mut store = FileSessionStore::from_environment()?;
     let network = environment::configured()?.1;
-    let _ = store.active_session("post", network)?;
+    let _record = store
+        .active_session("post", network)
+        .map_err(CliFailure::Session)?;
     if !yes && config::confirm_post()? {
         let _ = writeln!(io::stderr().lock(), "Post text:\n  {text}");
-        match confirm("Publish this post? [y/N]: ").map_err(SessionFailure::Input)? {
+        match confirm("Publish this post? [y/N]: ")
+            .map_err(|failure| CliFailure::Session(SessionFailure::Input(failure)))?
+        {
             Confirmation::Confirmed => {}
             Confirmation::Interrupted => {
                 return Err(CliFailure::Cancelled("post cancelled by Ctrl-C".into()));
@@ -51,7 +55,7 @@ fn execute_with_confirm(
         RouteRole::PdsRepository,
         |context, did| {
             let response = sdk::create_record(
-                &Client::new()?,
+                &Client::new().map_err(CliFailure::Sdk)?,
                 context,
                 lexicon::com_atproto_repo_createRecord__defs_main_input_schema {
                     collection: "app.bsky.feed.post".into(),
@@ -62,7 +66,8 @@ fn execute_with_confirm(
                     validate: None,
                     extras: vec![],
                 },
-            )?
+            )
+            .map_err(CliFailure::Sdk)?
             .output;
             Ok(format!(
                 "posted uri={} cid={}\n",

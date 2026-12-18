@@ -19,22 +19,22 @@ pub fn authorize_bearer_header(
     let header_str = match header {
         Some(value) => value,
         None => {
-            return Err(XrpcErrorResponse {
-                status: 401,
-                error: Some("AuthenticationRequired".into()),
-                message: Some("Authorization header missing".into()),
-            });
+            return Err(XrpcErrorResponse::new(
+                401,
+                Some("AuthenticationRequired".into()),
+                Some("Authorization header missing".into()),
+            ));
         }
     };
 
     let token = match header_str.strip_prefix("Bearer ") {
         Some(token) => token,
         None => {
-            return Err(XrpcErrorResponse {
-                status: 401,
-                error: Some("AuthenticationRequired".into()),
-                message: Some("Expected Bearer token".into()),
-            });
+            return Err(XrpcErrorResponse::new(
+                401,
+                Some("AuthenticationRequired".into()),
+                Some("Expected Bearer token".into()),
+            ));
         }
     };
 
@@ -56,11 +56,11 @@ mod tests {
                     scope: AuthScope::Full,
                 })
             } else {
-                Err(XrpcErrorResponse {
-                    status: 401,
-                    error: Some("InvalidToken".into()),
-                    message: Some("Token verification failed".into()),
-                })
+                Err(XrpcErrorResponse::new(
+                    401,
+                    Some("InvalidToken".into()),
+                    Some("Token verification failed".into()),
+                ))
             }
         }
     }

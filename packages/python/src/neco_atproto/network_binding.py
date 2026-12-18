@@ -2,9 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-import json
 import time
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 from necoherence import network_effect as ne
 from necoherence_http_adapter import HttpHostAdapter
@@ -201,7 +200,9 @@ class BinaryOutput:
 
 @dataclass(frozen=True, slots=True)
 class NetworkOperationResult:
-    value: Any
+    status: int
+    content_type: str | None
+    body: bytes
     execution: OperationExecution
 
 
@@ -281,6 +282,10 @@ def retry_permission(
     )
 
 
+def _has_input(decl: adapter.Operation | adapter.Subscription) -> TypeGuard[adapter.Operation]:
+    return "input" in decl
+
+
 def execute_network_operation(
     descriptor: dict[str, Any],
     params: Any,
@@ -297,7 +302,7 @@ def execute_network_operation(
         params_codec = adapter.codec(op.declaration["params"])
         if isinstance(params_codec, adapter.ValueCodec):
             params = params_codec.decoder(params)
-    if isinstance(body, dict) and op.declaration.get("input") is not None:
+    if isinstance(body, dict) and _has_input(op.declaration):
         body_codec = adapter.codec(op.declaration["input"]["type_id"])
         if isinstance(body_codec, adapter.ValueCodec):
             body = body_codec.decoder(body)
@@ -327,23 +332,20 @@ def execute_network_operation(
     response_body = bytes(response.body)
     if not (200 <= response.status < 300):
         raise NetworkOperationFailure("status", execution, response.status)
-    encoding = output_decl.get("encoding") if isinstance(output_decl, dict) else None
-    if encoding is not None and encoding != "application/json":
-        media_type = next(
-            (bytes(header.value).decode("utf-8") for header in response.headers if header.name.lower() == "content-type"),
-            None,
-        )
-        if media_type is None or encoding not in ("*/*", media_type):
-            raise NetworkOperationFailure("decode", execution, media_type)
-        value: Any = BinaryOutput(media_type, response_body)
-    elif not response_body and encoding is None:
-        value = None
-    else:
-        try:
-            value = json.loads(response_body)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise NetworkOperationFailure("decode", execution, error) from error
-    return NetworkOperationResult(value, execution)
+    response_content_type = next(
+        (
+            bytes(header.value).decode("utf-8", errors="replace")
+            for header in response.headers
+            if header.name.lower() == "content-type"
+        ),
+        None,
+    )
+    return NetworkOperationResult(
+        response.status,
+        response_content_type,
+        response_body,
+        execution,
+    )
 
 
 operationDescriptor = operation_descriptor

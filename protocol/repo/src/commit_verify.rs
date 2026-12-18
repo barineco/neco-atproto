@@ -1,22 +1,30 @@
 use crate::cid_bridge::CidBridgeError;
 use crate::commit_data::{encode_unsigned_commit, CommitData, CommitEncodeError};
 use core::fmt;
+use neco_atproto_identity::{
+    DidKeyVerifyFailure, IdentityFailure, KeyAlgorithm, ParsedDidKey, SRule,
+};
 use neco_sha2::{Sha256, Sha256Error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SigningKey {
-    K256(neco_secp::PublicKey),
-    P256(neco_p256::PublicKey),
+pub struct SigningKey(ParsedDidKey);
+
+impl SigningKey {
+    pub fn new(algorithm: KeyAlgorithm, key: &[u8; 33]) -> Result<Self, IdentityFailure> {
+        ParsedDidKey::new(algorithm, key).map(Self)
+    }
+
+    pub fn algorithm(&self) -> KeyAlgorithm {
+        self.0.algorithm()
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum CommitVerifyError {
-    InvalidSignatureLength,
-    SignatureMismatch,
-    K256Error(neco_secp::SecpError),
-    P256Error(neco_p256::P256Error),
+    Verification(DidKeyVerifyFailure),
+    Key(IdentityFailure),
     CidBridge(CidBridgeError),
-    Prehash(Sha256Error),
+    PrehashBackend(Sha256Error),
     EncodeFailed,
     Encode(CommitEncodeError),
 }
@@ -24,12 +32,10 @@ pub enum CommitVerifyError {
 impl fmt::Display for CommitVerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSignatureLength => f.write_str("invalid signature length"),
-            Self::SignatureMismatch => f.write_str("signature mismatch"),
-            Self::K256Error(error) => write!(f, "k256 verify error: {error}"),
-            Self::P256Error(error) => write!(f, "p256 verify error: {error}"),
+            Self::Verification(cause) => write!(f, "commit signature verification failed: {cause}"),
+            Self::Key(cause) => write!(f, "invalid signing key: {cause}"),
             Self::CidBridge(error) => write!(f, "CID bridge error: {error}"),
-            Self::Prehash(cause) => write!(f, "verify commit prehash: {cause}"),
+            Self::PrehashBackend(cause) => write!(f, "verify commit prehash: {cause}"),
             Self::EncodeFailed => f.write_str("failed to encode unsigned commit"),
             Self::Encode(cause) => write!(f, "verify commit encoding: {cause}"),
         }
@@ -39,12 +45,12 @@ impl fmt::Display for CommitVerifyError {
 impl std::error::Error for CommitVerifyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::K256Error(cause) => Some(cause),
-            Self::P256Error(cause) => Some(cause),
+            Self::Verification(cause) => Some(cause),
+            Self::Key(cause) => Some(cause),
             Self::CidBridge(cause) => Some(cause),
-            Self::Prehash(cause) => Some(cause),
+            Self::PrehashBackend(cause) => Some(cause),
             Self::Encode(cause) => Some(cause),
-            _ => None,
+            Self::EncodeFailed => None,
         }
     }
 }
@@ -53,55 +59,26 @@ pub fn verify_commit_signature(
     commit: &CommitData,
     key: &SigningKey,
 ) -> Result<(), CommitVerifyError> {
-    let sig_bytes: [u8; 64] = commit
-        .sig()
-        .try_into()
-        .map_err(|_| CommitVerifyError::InvalidSignatureLength)?;
-    let unsigned_bytes = encode_unsigned_commit(commit)?;
-    let digest: [u8; 32] = Sha256::digest(&unsigned_bytes).map_err(CommitVerifyError::Prehash)?;
+    let unsigned_bytes = encode_unsigned_commit(commit).map_err(CommitVerifyError::Encode)?;
+    let digest: [u8; 32] =
+        Sha256::digest(&unsigned_bytes).map_err(CommitVerifyError::PrehashBackend)?;
 
-    match key {
-        SigningKey::K256(public_key) => {
-            let signature = neco_secp::EcdsaSignature::from_bytes(sig_bytes);
-            public_key
-                .verify_ecdsa_prehash(digest, &signature)
-                .map_err(map_k256_verify_error)
-        }
-        SigningKey::P256(public_key) => {
-            let signature = neco_p256::EcdsaSignature::from_bytes(sig_bytes);
-            public_key
-                .verify_ecdsa_prehash(digest, &signature)
-                .map_err(map_p256_verify_error)
-        }
-    }
-}
-
-fn map_k256_verify_error(error: neco_secp::SecpError) -> CommitVerifyError {
-    match error {
-        neco_secp::SecpError::InvalidSignature => CommitVerifyError::SignatureMismatch,
-        other => CommitVerifyError::K256Error(other),
-    }
-}
-
-fn map_p256_verify_error(error: neco_p256::P256Error) -> CommitVerifyError {
-    match error {
-        neco_p256::P256Error::InvalidSignature => CommitVerifyError::SignatureMismatch,
-        other => CommitVerifyError::P256Error(other),
-    }
-}
-
-impl From<CommitEncodeError> for CommitVerifyError {
-    fn from(value: CommitEncodeError) -> Self {
-        Self::Encode(value)
-    }
+    key.0
+        .verify_prehash(&digest, commit.sig(), SRule::LowSRequired)
+        .map_err(CommitVerifyError::Verification)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::CommitVerifyError;
+    use super::{CommitVerifyError, SigningKey};
     use crate::commit_data::{encode_unsigned_commit, CommitData};
+    use neco_atproto_identity::{
+        DidKeyVerifyFailure, IdentityFailure, IdentityFailureKind, KeyAlgorithm,
+    };
     use neco_cbor::{encode_dag, CborValue};
     use neco_cid::{Base, Codec};
+    use neco_sha2::Sha256Error;
+    use std::error::Error;
 
     fn valid_cid(seed: &[u8]) -> String {
         neco_cid::Cid::compute(Codec::DagCbor, seed)
@@ -146,20 +123,48 @@ mod tests {
     }
 
     #[test]
-    fn verify_rejects_non_64_byte_signature() {
-        let commit = decode_commit(vec![1; 64]).with_sig(vec![1, 2, 3]);
+    fn commit_tamper_maps_to_verification() {
+        let secret = neco_secp::SecretKey::from_bytes([7; 32]).expect("secret");
+        let pub_bytes = secret.public_key().expect("public").to_sec1_bytes();
+        let key = SigningKey::new(KeyAlgorithm::Secp256k1, &pub_bytes).expect("signing key");
+        let commit = decode_commit(vec![1; 64]);
+        let unsigned_bytes = encode_unsigned_commit(&commit).expect("unsigned bytes");
+        let digest = neco_sha2::Sha256::digest(&unsigned_bytes).expect("digest");
+        let mut sig = secret.sign_ecdsa_prehash(digest).expect("sign").to_bytes();
+        sig[0] ^= 0xff;
+        let tampered = decode_commit(sig.to_vec());
 
-        let error = super::verify_commit_signature(
-            &commit,
-            &super::SigningKey::K256(
-                neco_secp::SecretKey::from_bytes([7; 32])
-                    .expect("secret")
-                    .public_key()
-                    .expect("public"),
-            ),
-        )
-        .expect_err("must reject invalid signature length");
+        let err = super::verify_commit_signature(&tampered, &key).expect_err("tampered must fail");
+        assert!(matches!(
+            err,
+            CommitVerifyError::Verification(DidKeyVerifyFailure::SignatureMismatch {
+                algorithm: KeyAlgorithm::Secp256k1
+            })
+        ));
+    }
 
-        assert_eq!(error, CommitVerifyError::InvalidSignatureLength);
+    #[test]
+    fn commit_verify_error_preserves_sources() {
+        let prehash_err = CommitVerifyError::PrehashBackend(Sha256Error::MessageTooLong {
+            processed: 0,
+            appended: 1,
+            maximum: 0,
+        });
+        assert!(prehash_err
+            .source()
+            .and_then(|e| e.downcast_ref::<Sha256Error>())
+            .is_some());
+
+        let key_err = CommitVerifyError::Key(IdentityFailure::new(
+            IdentityFailureKind::InvalidSyntax,
+            "construct_public_key",
+            "test",
+            "curve point",
+            "invalid point",
+        ));
+        assert!(key_err
+            .source()
+            .and_then(|e| e.downcast_ref::<IdentityFailure>())
+            .is_some());
     }
 }

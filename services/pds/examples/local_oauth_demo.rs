@@ -4,10 +4,14 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use neco_atproto::oauth::{
-    oauth_begin, oauth_complete, oauth_refresh, oauth_resource, OAuthClient, OAuthExecutionControl,
-    OAuthHttpClient, OAuthLoginSubject, OAuthNetwork, OAuthPendingHandle, OAuthResourceRequest,
-    OAuthSessionStore, OAuthStoreFailure, OAuthStoreKey, OAuthStoredBytes,
+    oauth_begin, oauth_complete, oauth_refresh, oauth_resource,
+    slot::{Occupant, RefreshLockGuard, SessionRevision, Versioned},
+    store::{NonceKey, PendingKey},
+    DpopNonce, OAuthClient, OAuthExecutionControl, OAuthHttpClient, OAuthLoginSubject,
+    OAuthNetwork, OAuthPendingHandle, OAuthResourceRequest, OAuthSessionStore, OAuthStoreFailure,
+    OAuthStoredBytes,
 };
+use neco_atproto::refresh_exchange::{ExchangeReport, RefreshExchange};
 use neco_atproto_core::{AtIdentifier, Did, Handle};
 use neco_atproto_identity::failure::{IdentityFailure, IdentityFailureKind};
 use neco_atproto_identity::resolver::{
@@ -22,28 +26,95 @@ use url::Url;
 
 const DEMO_HANDLE: &str = "demo.test";
 const DEMO_PASSWORD: &str = "demo-password";
+const ADMIN_HANDLE: &str = "admin.test";
+const ADMIN_ACCOUNT_PASSWORD: &str = "admin-password";
+const DEFAULT_ADMIN_PASSWORD: &str = "demo-admin-password";
 
-#[derive(Default)]
 struct DemoOAuthStore {
-    entries: BTreeMap<OAuthStoreKey, OAuthStoredBytes>,
+    pending: BTreeMap<PendingKey, OAuthStoredBytes>,
+    active: Versioned<Occupant>,
+    nonces: BTreeMap<NonceKey, DpopNonce>,
+}
+
+impl Default for DemoOAuthStore {
+    fn default() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            active: Versioned::new(SessionRevision::new(1, 1), Occupant::Vacant),
+            nonces: BTreeMap::new(),
+        }
+    }
 }
 
 impl OAuthSessionStore for DemoOAuthStore {
-    fn load(&mut self, key: &OAuthStoreKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
-        Ok(self.entries.get(key).cloned())
+    fn load(&mut self, key: &PendingKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
+        Ok(self.pending.get(key).cloned())
     }
 
     fn save(
         &mut self,
-        key: &OAuthStoreKey,
+        key: &PendingKey,
         bytes: &OAuthStoredBytes,
     ) -> Result<(), OAuthStoreFailure> {
-        self.entries.insert(key.clone(), bytes.clone());
+        self.pending.insert(key.clone(), bytes.clone());
         Ok(())
     }
 
-    fn remove(&mut self, key: &OAuthStoreKey) -> Result<(), OAuthStoreFailure> {
-        self.entries.remove(key);
+    fn remove(&mut self, key: &PendingKey) -> Result<(), OAuthStoreFailure> {
+        self.pending.remove(key);
+        Ok(())
+    }
+
+    fn read_active(&mut self) -> Result<Versioned<Occupant>, OAuthStoreFailure> {
+        Ok(self.active.clone())
+    }
+
+    fn replace_active(
+        &mut self,
+        expected: SessionRevision,
+        next: Occupant,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        let next_rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+        self.active = Versioned::new(next_rev, next);
+        Ok(next_rev)
+    }
+
+    fn clear_active(
+        &mut self,
+        expected: SessionRevision,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        match self.active.value {
+            Occupant::Vacant => Ok(expected),
+            Occupant::Session(_) => {
+                let next_rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+                self.active = Versioned::new(next_rev, Occupant::Vacant);
+                Ok(next_rev)
+            }
+        }
+    }
+
+    fn lock_refresh(&mut self, _: Duration) -> Result<RefreshLockGuard, OAuthStoreFailure> {
+        Ok(RefreshLockGuard::new(|| {}))
+    }
+
+    fn read_nonce(&mut self, key: &NonceKey) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+        Ok(self.nonces.get(key).cloned())
+    }
+
+    fn write_nonce(&mut self, key: &NonceKey, nonce: &DpopNonce) -> Result<(), OAuthStoreFailure> {
+        self.nonces.insert(key.clone(), nonce.clone());
         Ok(())
     }
 }
@@ -208,16 +279,26 @@ fn read_request_target(stream: &mut TcpStream) -> Option<(String, String)> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let admin_password =
+        std::env::var("PDS_ADMIN_PASSWORD").unwrap_or_else(|_| DEFAULT_ADMIN_PASSWORD.to_owned());
     let pds_bind: SocketAddr = "127.0.0.1:2583".parse()?;
-    let pds = match LocalPdsRuntime::start(LocalPdsLaunch {
-        bind: pds_bind,
-        storage: LocalPdsStorage::Memory,
-    }) {
-        Ok(running) => running,
-        Err(_) => LocalPdsRuntime::start(LocalPdsLaunch {
-            bind: "127.0.0.1:0".parse()?,
+    let pds = match LocalPdsRuntime::start_with_admin_password(
+        LocalPdsLaunch {
+            bind: pds_bind,
             storage: LocalPdsStorage::Memory,
-        })?,
+        },
+        admin_password.clone(),
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    ) {
+        Ok(running) => running,
+        Err(_) => LocalPdsRuntime::start_with_admin_password(
+            LocalPdsLaunch {
+                bind: "127.0.0.1:0".parse()?,
+                storage: LocalPdsStorage::Memory,
+            },
+            admin_password.clone(),
+            neco_atproto_pds::stderr_connection_failure_sink(),
+        )?,
     };
     let pds_endpoint = pds.endpoint().to_owned();
     wait_pds_ready(&pds_endpoint)?;
@@ -246,6 +327,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("createAccount response missing did")?
         .to_owned();
 
+    let create_admin_payload = serde_json::to_vec(&json!({
+        "handle": ADMIN_HANDLE,
+        "email": "admin@example.test",
+        "password": ADMIN_ACCOUNT_PASSWORD,
+    }))?;
+    let (admin_status, create_admin_body) = http_call(
+        "POST",
+        &format!("{pds_endpoint}/xrpc/com.atproto.server.createAccount"),
+        Some("application/json"),
+        &create_admin_payload,
+    )?;
+    if admin_status != 200 {
+        return Err(format!(
+            "failed to create admin account: status={admin_status} body={}",
+            String::from_utf8_lossy(&create_admin_body)
+        )
+        .into());
+    }
+    let created_admin: Value = serde_json::from_slice(&create_admin_body)?;
+    let admin_did = created_admin["did"]
+        .as_str()
+        .ok_or("admin createAccount response missing did")?
+        .to_owned();
+    pds.grant_admin_did(Did::new(&admin_did)?)?;
+
     let (doc_status, doc_bytes) =
         http_call("GET", &format!("{pds_endpoint}/{demo_did}"), None, &[])?;
     if doc_status != 200 {
@@ -258,7 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let demo_addr = listener.local_addr()?;
     let demo_origin = format!("http://{demo_addr}");
-    let callback_url = Url::parse(&format!("{demo_origin}/callback"))?;
+    let callback_url = neco_atproto::HttpUrl::parse(&format!("{demo_origin}/callback"))?;
 
     let mut oauth_http = OAuthHttpClient::new(
         OAuthNetwork::Development,
@@ -280,6 +386,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     writeln!(out, "Demo Handle     : {DEMO_HANDLE}")?;
     writeln!(out, "Demo DID        : {demo_did}")?;
     writeln!(out, "Demo Password   : {DEMO_PASSWORD}")?;
+    writeln!(out, "Admin Handle    : {ADMIN_HANDLE}")?;
+    writeln!(out, "Admin DID       : {admin_did}")?;
+    writeln!(out, "Admin Acct Pass : {ADMIN_ACCOUNT_PASSWORD}")?;
+    writeln!(out, "Admin Password  : {admin_password}")?;
     writeln!(out, "Press Ctrl+C to stop.")?;
     out.flush()?;
     drop(out);
@@ -450,7 +560,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 };
-                let target_url = match Url::parse(&format!(
+                let target_url = match neco_atproto::HttpUrl::parse(&format!(
                     "{pds_endpoint}/xrpc/com.atproto.repo.createRecord"
                 )) {
                     Ok(url) => url,
@@ -516,20 +626,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut oauth_store,
                     OAuthExecutionControl::default(),
                 ) {
-                    Ok(refreshed) => {
+                    Ok(
+                        ExchangeReport::NotChallenged(RefreshExchange::Accepted(refreshed))
+                        | ExchangeReport::Retried(RefreshExchange::Accepted(refreshed)),
+                    ) => {
                         let html = format!(
                             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <title>Refresh Rotation Success</title></head>\
 <body style=\"font-family:system-ui,sans-serif;max-width:640px;margin:48px auto;padding:0 16px;line-height:1.6;\">\
 <h1>Refresh Token Rotated</h1>\
 <p><strong>DID:</strong> <code>{}</code></p>\
-<p><strong>Token Generation:</strong> <code>{:?}</code></p>\
+<p><strong>Refresh State:</strong> <code>{:?}</code></p>\
 <p><a href=\"/refresh\">Rotate Again</a> | <a href=\"/\">Back to Home</a></p>\
 </body></html>",
                             html_escape(refreshed.binding().did().as_str()),
-                            refreshed.token_generation(),
+                            refreshed.refresh_state(),
                         );
                         write_html(&mut stream, 200, "OK", &html);
+                    }
+                    Ok(other) => {
+                        write_html(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &format!(
+                                "<h1>oauth_refresh failed</h1><pre>{}</pre><p><a href=\"/\">Back to Home</a></p>",
+                                html_escape(&format!("{other:?}"))
+                            ),
+                        );
                     }
                     Err(err) => {
                         write_html(

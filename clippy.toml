@@ -1,0 +1,8 @@
+disallowed-macros = [
+  { path = "std::assert", reason = "本番の失敗は値で返す" },
+  { path = "std::assert_eq", reason = "本番の失敗は値で返す" },
+  { path = "std::assert_ne", reason = "本番の失敗は値で返す" },
+  { path = "std::debug_assert", reason = "本番の失敗は値で返す" },
+  { path = "std::debug_assert_eq", reason = "本番の失敗は値で返す" },
+  { path = "std::debug_assert_ne", reason = "本番の失敗は値で返す" },
+]

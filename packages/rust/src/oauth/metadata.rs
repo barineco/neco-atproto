@@ -8,7 +8,13 @@ pub(crate) struct ServerOrigin(Url);
 
 impl ServerOrigin {
     pub(crate) fn parse(network: OAuthNetwork, value: &str) -> Result<Self, MetadataFailure> {
-        let url = Url::parse(value).map_err(|_| MetadataFailure::invalid("server_origin"))?;
+        let url = match Url::parse(value) {
+            Ok(url) => url,
+            Err(err) => {
+                let _err = err;
+                return Err(MetadataFailure::invalid("server_origin"));
+            }
+        };
         if !network.permits_url(&url)
             || url.host().is_none()
             || !url.username().is_empty()
@@ -40,8 +46,13 @@ impl ResourceMetadata {
         value: &Value,
     ) -> Result<Self, MetadataFailure> {
         let object = object(value)?;
-        let resource = ServerOrigin::parse(network, string(object, "resource")?)
-            .map_err(|_| MetadataFailure::invalid("resource"))?;
+        let resource = match ServerOrigin::parse(network, string(object, "resource")?) {
+            Ok(origin) => origin,
+            Err(err) => {
+                let _err = err;
+                return Err(MetadataFailure::invalid("resource"));
+            }
+        };
         if resource != *fetched_resource {
             return Err(MetadataFailure::invalid("resource"));
         }
@@ -49,8 +60,17 @@ impl ResourceMetadata {
         if servers.len() != 1 {
             return Err(MetadataFailure::invalid("authorization_servers"));
         }
-        let authorization_server = ServerOrigin::parse(network, servers[0])
-            .map_err(|_| MetadataFailure::invalid("authorization_servers"))?;
+        let server = servers
+            .first()
+            .copied()
+            .ok_or_else(|| MetadataFailure::invalid("authorization_servers"))?;
+        let authorization_server = match ServerOrigin::parse(network, server) {
+            Ok(origin) => origin,
+            Err(err) => {
+                let _err = err;
+                return Err(MetadataFailure::invalid("authorization_servers"));
+            }
+        };
         Ok(Self {
             resource,
             authorization_server,
@@ -91,8 +111,13 @@ impl AuthorizationAuthority {
         value: &Value,
     ) -> Result<Self, MetadataFailure> {
         let object = object(value)?;
-        let issuer = ServerOrigin::parse(network, string(object, "issuer")?)
-            .map_err(|_| MetadataFailure::invalid("issuer"))?;
+        let issuer = match ServerOrigin::parse(network, string(object, "issuer")?) {
+            Ok(origin) => origin,
+            Err(err) => {
+                let _err = err;
+                return Err(MetadataFailure::invalid("issuer"));
+            }
+        };
         if issuer != *fetched_issuer {
             return Err(MetadataFailure::invalid("issuer"));
         }
@@ -339,7 +364,13 @@ fn https_url(
     object: &Map<String, Value>,
     field: &'static str,
 ) -> Result<Url, MetadataFailure> {
-    let url = Url::parse(string(object, field)?).map_err(|_| MetadataFailure::invalid(field))?;
+    let url = match Url::parse(string(object, field)?) {
+        Ok(url) => url,
+        Err(err) => {
+            let _err = err;
+            return Err(MetadataFailure::invalid(field));
+        }
+    };
     if network.permits_url(&url) {
         Ok(url)
     } else {

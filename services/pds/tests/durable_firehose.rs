@@ -99,7 +99,7 @@ impl RepositoryKeyPort for ProductionKeyPort {
             .expect("bound mutex")
             .contains(did.as_str())
         {
-            return Err(RepositorySigningFailure::KeyUnavailable);
+            return Err(RepositorySigningFailure::key_unavailable());
         }
         Ok(self.public())
     }
@@ -110,14 +110,14 @@ impl RepositoryKeyPort for ProductionKeyPort {
         unsigned_commit: &neco_atproto_repo::VerifiedUnsignedCommit,
     ) -> Result<[u8; 64], RepositorySigningFailure> {
         if unsigned_commit.did() != did {
-            return Err(RepositorySigningFailure::RepositoryDidMismatch);
+            return Err(RepositorySigningFailure::repository_did_mismatch());
         }
         self.secret
             .lock()
             .expect("key mutex")
             .sign_ecdsa_prehash(unsigned_commit.prehash().expect("prehash"))
             .map(|signature| signature.to_bytes())
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)
     }
 }
 
@@ -180,6 +180,23 @@ impl PlcDirectoryPort for DirectorySubmissionPort {
                 )
             })
     }
+
+    fn audit_cids(&self, did: &Did) -> Result<Vec<String>, IdentityFailure> {
+        Ok(self
+            .states
+            .lock()
+            .expect("directory states")
+            .get(did.as_str())
+            .map(|state| {
+                let order = state.directory_assumption().operation_order();
+                if order.is_empty() {
+                    vec![state.cid().as_str().to_owned()]
+                } else {
+                    order.iter().map(|cid| cid.as_str().to_owned()).collect()
+                }
+            })
+            .unwrap_or_default())
+    }
 }
 
 #[derive(Clone)]
@@ -224,12 +241,22 @@ impl IdentityTransport for DirectoryObservationResolver {
     }
     fn resolve_did(&mut self, did: &Did) -> Result<ResolutionObservation, IdentityFailure> {
         fn observe_document(
-            raw: &serde_json::Value,
+            raw: &necoherence::exact_json::JsonValue,
         ) -> Result<ResolutionObservation, IdentityFailure> {
+            let encoded =
+                necoherence::semantic_codegen_runtime::encode_json(raw).map_err(|_| {
+                    IdentityFailure::new(
+                        IdentityFailureKind::MalformedResponse,
+                        "pds_identity",
+                        "services/pds/tests/durable_firehose.rs",
+                        "identity",
+                        "MalformedResponse",
+                    )
+                })?;
             Ok(ResolutionObservation::new(
                 "resolve_did",
                 "fixture-directory",
-                raw.to_string().into_bytes(),
+                encoded.into_bytes(),
                 SourceKind::Fixture,
             ))
         }
@@ -259,7 +286,13 @@ impl IdentityTransport for DirectoryObservationResolver {
     }
 }
 
-fn spawn(directory: &Path) -> (String, u16) {
+fn spawn(
+    directory: &Path,
+) -> (
+    String,
+    u16,
+    neco_atproto_pds::persistent_state::PersistentStateStore,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("address").port();
     let endpoint = format!("http://127.0.0.1:{port}");
@@ -283,8 +316,12 @@ fn spawn(directory: &Path) -> (String, u16) {
         .enable_firehose()
         .build_file()
         .expect("production PDS");
-    thread::spawn(move || app.serve_listener(listener).expect("serve"));
-    (endpoint, port)
+    let durable = app.persistent_state().expect("durable state");
+    thread::spawn(move || {
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve")
+    });
+    (endpoint, port, durable)
 }
 
 fn post_json(endpoint: &str, nsid: &str, bearer: Option<&str>, body: &str) -> (u16, Vec<u8>) {
@@ -350,11 +387,10 @@ struct DurableState {
     last_cursor: u64,
 }
 
-fn read_durable_state(directory: &Path) -> DurableState {
-    use neco_atproto_pds::storage_ports::EventLogStore;
-    let log = neco_atproto_pds::event_log::FileEventLogStore::open(directory.join("events"))
-        .expect("event log");
-    let last_cursor = log.last_seq().expect("last seq");
+fn read_durable_state(
+    durable: &neco_atproto_pds::persistent_state::PersistentStateStore,
+) -> DurableState {
+    let last_cursor = durable.last_event_seq().expect("last seq");
     assert!(last_cursor > 0, "at least one durable event");
     DurableState { last_cursor }
 }
@@ -428,7 +464,7 @@ fn send_close(stream: &mut TcpStream) {
 #[test]
 fn durable_events_replay_from_cursor_then_continue_live_and_reject_future_cursor() {
     let directory = tempfile::tempdir().expect("data directory");
-    let (endpoint, port) = spawn(directory.path());
+    let (endpoint, port, durable) = spawn(directory.path());
 
     let (status, account) = post_json(
         &endpoint,
@@ -453,11 +489,11 @@ fn durable_events_replay_from_cursor_then_continue_live_and_reject_future_cursor
         assert_eq!(frame_cursor(&frame), Some(index as u64 + 1));
         assert!(contains(&frame, kind.as_bytes()), "expected {kind}");
     }
-    assert_eq!(read_durable_state(directory.path()).last_cursor, 4);
+    assert_eq!(read_durable_state(&durable).last_cursor, 4);
     send_close(&mut creation);
 
     create_record(&endpoint, &did, &access, "one");
-    let baseline = read_durable_state(directory.path());
+    let baseline = read_durable_state(&durable);
 
     let mut live = connect_subscribe(
         port,
@@ -472,7 +508,7 @@ fn durable_events_replay_from_cursor_then_continue_live_and_reject_future_cursor
         "the live event must continue at the next cursor without a gap or duplicate"
     );
     send_close(&mut live);
-    let advanced = read_durable_state(directory.path());
+    let advanced = read_durable_state(&durable);
     assert_eq!(advanced.last_cursor, baseline.last_cursor + 1);
 
     let mut replay = connect_subscribe(port, "?cursor=0", Duration::from_millis(800));

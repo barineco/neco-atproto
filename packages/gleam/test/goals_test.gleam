@@ -1,18 +1,18 @@
-import gleam/bit_array
 import gleam/list
 import gleam/option.{Some}
 import neco_atproto/adapter
+import neco_atproto/drisl
 import neco_atproto/goals
 import neco_atproto/lexicon
 import necoherence/exact_json as json
+import necoherence/semantic_generation_native as native
 import necoherence/semantic_signatures as signatures
 
 pub fn catalog_lists_64_goals_and_66_recipes_test() {
   let assert 64 = list.length(goals.goal_ids())
   let assert 66 = list.length(goals.recipe_ids())
   let profile_recipes = goals.recipes_for_goal("profile.current")
-  let assert True =
-    list.contains(profile_recipes, "profile.current.with-login")
+  let assert True = list.contains(profile_recipes, "profile.current.with-login")
   let assert True =
     list.contains(profile_recipes, "profile.current.with-session")
   let assert ["video.upload.status"] = goals.recipes_for_goal("video.status")
@@ -35,13 +35,14 @@ pub fn single_site_resolve_handle_goal_test() {
         let assert Ok(json.JsonValueStr("alice.test")) =
           list.key_find(members, "handle")
         goals.site_success(
-          Some(json.JsonValueObj([#("did", json.JsonValueStr("did:plc:alice"))])),
+          Some(
+            json.JsonValueObj([#("did", json.JsonValueStr("did:plc:alice"))]),
+          ),
         )
       },
     )
   let assert goals.GoalSuccess(Some(json.JsonValueObj(out)), _) = result
-  let assert Ok(json.JsonValueStr("did:plc:alice")) =
-    list.key_find(out, "did")
+  let assert Ok(json.JsonValueStr("did:plc:alice")) = list.key_find(out, "did")
 }
 
 pub fn multi_site_profile_current_with_login_goal_test() {
@@ -92,7 +93,11 @@ pub fn multi_site_profile_current_with_login_goal_test() {
 }
 
 pub fn four_site_video_upload_status_goal_test() {
-  let b64 = bit_array.base64_encode(<<"video-bytes":utf8>>, True)
+  let assert Ok(b64) =
+    native.encode_bytes_with_policy(
+      drisl.atproto_bytes_policy(),
+      drisl.bit_array_to_bytes(<<"video-bytes":utf8>>),
+    )
   let result =
     goals.execute_recipe(
       "video.upload.status",
@@ -112,7 +117,10 @@ pub fn four_site_video_upload_status_goal_test() {
             #("exp", json.JsonValueNum(1_700_000_000)),
           ]),
         ),
-        #("upload.input", json.JsonValueObj([#("$bytes", json.JsonValueStr(b64))])),
+        #(
+          "upload.input",
+          json.JsonValueObj([#("$bytes", json.JsonValueStr(b64))]),
+        ),
       ],
       fn(call) {
         case call.site_id {
@@ -130,7 +138,9 @@ pub fn four_site_video_upload_status_goal_test() {
           "service-auth" ->
             goals.site_success(
               Some(
-                json.JsonValueObj([#("token", json.JsonValueStr("service-token"))]),
+                json.JsonValueObj([
+                  #("token", json.JsonValueStr("service-token")),
+                ]),
               ),
             )
           "upload" ->
@@ -245,10 +255,7 @@ pub fn materialization_lookup_distinguishes_states_test() {
   let manifest = adapter.materialization_manifest()
   let assert 340 = list.length(manifest.public_types)
   let assert signatures.Materialized(_) =
-    adapter.lookup_type(
-      ctx,
-      "app.bsky.actor.getProfile@/defs/main/parameters",
-    )
+    adapter.lookup_type(ctx, "app.bsky.actor.getProfile@/defs/main/parameters")
   let unmat_id =
     "app.bsky.actor.defs#bskyAppProgressGuide@/defs/bskyAppProgressGuide/properties/guide"
   let assert signatures.NotMaterialized(target_ref, scope_digest) =

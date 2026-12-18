@@ -46,13 +46,26 @@ pub enum Condition {
     UnusedPolicy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterFailure {
     pub phase: Phase,
     pub path: String,
     pub condition: Condition,
     pub detail: String,
+    #[serde(skip)]
+    source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>>,
 }
+
+impl PartialEq for AdapterFailure {
+    fn eq(&self, other: &Self) -> bool {
+        self.phase == other.phase
+            && self.path == other.path
+            && self.condition == other.condition
+            && self.detail == other.detail
+    }
+}
+
+impl Eq for AdapterFailure {}
 
 impl AdapterFailure {
     pub fn new(
@@ -66,7 +79,13 @@ impl AdapterFailure {
             path: path.into(),
             condition,
             detail: detail.into(),
+            source: None,
         }
+    }
+
+    pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        self.source = Some(std::sync::Arc::new(source));
+        self
     }
 }
 impl std::fmt::Display for AdapterFailure {
@@ -78,5 +97,11 @@ impl std::fmt::Display for AdapterFailure {
         )
     }
 }
-impl std::error::Error for AdapterFailure {}
+impl std::error::Error for AdapterFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
 pub type Result<T> = std::result::Result<T, AdapterFailure>;

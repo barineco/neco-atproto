@@ -1,5 +1,4 @@
 use neco_atproto_repo::mst::MstError;
-use neco_cid::CidError;
 use neco_ecc::RsError;
 use std::fmt;
 
@@ -26,6 +25,22 @@ pub enum DatumError {
         cid: neco_atproto_core::Cid,
         cause: Box<DatumError>,
     },
+}
+
+impl DatumError {
+    pub(crate) fn block_store_cause(error: neco_atproto_repo::blockstore::BlockStoreError) -> Self {
+        Self::BlockStoreCause(Box::new(error))
+    }
+
+    pub(crate) fn reed_solomon(error: RsError) -> Self {
+        Self::ReedSolomon(match error {
+            RsError::InvalidParameters => "invalid Reed-Solomon parameters".to_owned(),
+            RsError::TooManyErrors => "too many Reed-Solomon errors to correct".to_owned(),
+            RsError::DataTooLong => {
+                "Reed-Solomon data length exceeds the configured limit".to_owned()
+            }
+        })
+    }
 }
 
 impl fmt::Display for DatumError {
@@ -74,36 +89,6 @@ impl std::error::Error for DatumError {
     }
 }
 
-impl From<MstError> for DatumError {
-    fn from(e: MstError) -> Self {
-        Self::Mst(e)
-    }
-}
-
-impl From<neco_atproto_repo::blockstore::BlockStoreError> for DatumError {
-    fn from(error: neco_atproto_repo::blockstore::BlockStoreError) -> Self {
-        Self::BlockStoreCause(Box::new(error))
-    }
-}
-
-impl From<CidError> for DatumError {
-    fn from(error: CidError) -> Self {
-        Self::Cid(error.to_string())
-    }
-}
-
-impl From<RsError> for DatumError {
-    fn from(error: RsError) -> Self {
-        Self::ReedSolomon(match error {
-            RsError::InvalidParameters => "invalid Reed-Solomon parameters".to_owned(),
-            RsError::TooManyErrors => "too many Reed-Solomon errors to correct".to_owned(),
-            RsError::DataTooLong => {
-                "Reed-Solomon data length exceeds the configured limit".to_owned()
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::DatumError;
@@ -145,7 +130,7 @@ mod tests {
         assert!(
             matches!(&cause, BlockStoreError::Content { operation: "memory write", cid: target, .. } if target == &cid)
         );
-        let failure = DatumError::from(cause.clone());
+        let failure = DatumError::BlockStoreCause(Box::new(cause.clone()));
         assert_eq!(
             std::error::Error::source(&failure)
                 .unwrap()

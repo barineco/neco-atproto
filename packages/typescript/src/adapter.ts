@@ -186,6 +186,7 @@ export const permissionSets = new Map(library.permission_sets.map(item => [item.
 export const groups = new Map(signatureDocument.groups.map(item => [item.id, item]));
 export const annotations = signatureDocument.annotations;
 export const authBasis = new Map([...library.operations, ...library.subscriptions].map(item => [item.identity, item.auth_basis]));
+export const refreshAuthOperations: ReadonlySet<string> = new Set(["com.atproto.server.deleteSession", "com.atproto.server.refreshSession"]);
 export const externalCatalog = library.external;
 export const unsupportedAttributes = library.unsupported_attributes;
 export const semanticIssues = library.semantic_issues;

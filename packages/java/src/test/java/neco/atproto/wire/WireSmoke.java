@@ -8,6 +8,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import neco.atproto.adapter.Adapter;
+import neco.atproto.lexicon.Lexicon;
 import necoherence.semantic.SemanticValues;
 import necoherence.semantic.SemanticValues.*;
 
@@ -121,19 +122,91 @@ public final class WireSmoke {
         equal(record.decodeError(502, "application/json", HexFormat.of().parseHex("ff")) instanceof Wire.NonJsonFailure, true);
         Wire.Operation blob = success(Wire.operation("com.atproto.sync.getBlob"));
         equal(record.decodeError(502, "application/json", new byte[0]) instanceof Wire.NonJsonFailure, true);
-        equal(HexFormat.of().formatHex(((Bytes) success(blob.decodeOutput(opaque))).value()), "000180ff0a");
+        equal(HexFormat.of().formatHex(((Bytes) success(blob.decodeOutput("application/octet-stream", opaque))).value()), "000180ff0a");
         Wire.Operation resolve = success(Wire.operation("com.atproto.identity.resolveHandle"));
-        Object output = success(resolve.decodeOutput(utf8("{\"did\":\"did:plc:abcdefghijklmnopqrstuvwx\"}")));
+        byte[] resolveBytes = utf8("{\"did\":\"did:plc:abcdefghijklmnopqrstuvwx\"}");
+        ObjectValue genericOutput = (ObjectValue) success(resolve.decodeOutput("application/json", resolveBytes));
+        equal(text(genericOutput.get("did")), "did:plc:abcdefghijklmnopqrstuvwx");
+        Lexicon.TypeComAtprotoIdentityResolveHandleDefsMainOutputSchema typedOutput = success(
+                resolve.decodeOutput(
+                        "Application/JSON; Charset=\"UTF-8\"",
+                        resolveBytes,
+                        Lexicon.TypeComAtprotoIdentityResolveHandleDefsMainOutputSchema::fromWire));
         String outputType = resolve.output().orElseThrow().typeId();
-        equal(text(((ObjectValue) Json.parse(success(Wire.encode(outputType, output)))).get("did")), "did:plc:abcdefghijklmnopqrstuvwx");
+        equal(text(((ObjectValue) Json.parse(success(Wire.encode(outputType, typedOutput)))).get("did")), "did:plc:abcdefghijklmnopqrstuvwx");
         byte[] preferences = utf8("{\"preferences\":[]}");
         Wire.Operation preferencesOperation = success(Wire.operation("app.bsky.actor.getPreferences"));
-        equal(success(Wire.encode(preferencesOperation.output().orElseThrow().typeId(), success(preferencesOperation.decodeOutput(preferences)))), "{\"preferences\":[]}");
+        Lexicon.TypeAppBskyActorGetPreferencesDefsMainOutputSchema typedPreferences = success(
+                preferencesOperation.decodeOutput(
+                        "application/json",
+                        preferences,
+                        Lexicon.TypeAppBskyActorGetPreferencesDefsMainOutputSchema::fromWire));
+        equal(success(Wire.encode(preferencesOperation.output().orElseThrow().typeId(), typedPreferences)), "{\"preferences\":[]}");
         Wire.Operation getSession = success(Wire.operation("com.atproto.server.getSession"));
-        Wire.Failure<?> wrongOutput = (Wire.Failure<?>) getSession.decodeOutput(preferences);
+        Wire.Failure<?> wrongOutput = (Wire.Failure<?>) getSession.decodeOutput("application/json", preferences);
         equal(wrongOutput.phase(), "output");
         equal(wrongOutput.path(), List.of("did"));
         equal(wrongOutput.condition(), "MissingRequired");
+        equal(wrongOutput.responseShape().operation(), "com.atproto.server.getSession");
+        equal(wrongOutput.responseShape().kind(), "schema");
+        equal(wrongOutput.responseShape().source() instanceof Wire.DecodeCause.SchemaRejection, true);
+
+        for (String badCt : new String[]{null, "", "text/html", "application/json; charset=latin1", "application/json; charset"}) {
+            Wire.Failure<?> ctFailure = (Wire.Failure<?>) resolve.decodeOutput(badCt, resolveBytes);
+            equal(ctFailure.responseShape().kind(), "content_type");
+            equal(ctFailure.responseShape().source() instanceof Wire.DecodeCause.ContentTypeMismatch, true);
+        }
+        for (byte[] badSyntax : new byte[][]{new byte[0], utf8("{\"did\":"), utf8("{\"did\":\"did:plc:a\",\"did\":\"did:plc:b\"}")}) {
+            Wire.Failure<?> syntaxFailure = (Wire.Failure<?>) resolve.decodeOutput("application/json", badSyntax);
+            equal(syntaxFailure.responseShape().kind(), "syntax");
+            equal(syntaxFailure.responseShape().source() instanceof Wire.DecodeCause.JsonSyntax, true);
+        }
+        Wire.Failure<?> utf8Failure = (Wire.Failure<?>) resolve.decodeOutput("application/json", new byte[]{(byte) 0xff, (byte) 0xfe, 0});
+        equal(utf8Failure.responseShape().kind(), "utf8");
+        equal(utf8Failure.responseShape().source() instanceof Wire.DecodeCause.InvalidUtf8, true);
+
+        final class UnlistedWireDecoderException extends RuntimeException {
+            UnlistedWireDecoderException(String msg) { super(msg); }
+        }
+        boolean unlistedPropagated = false;
+        try {
+            resolve.decodeOutput("application/json", resolveBytes, (rt, wireVal) -> {
+                throw new UnlistedWireDecoderException("wire-boom");
+            });
+        } catch (UnlistedWireDecoderException expected) {
+            unlistedPropagated = expected.getMessage().equals("wire-boom");
+        }
+        equal(unlistedPropagated, true);
+
+        Wire.Operation deleteSession = success(Wire.operation("com.atproto.server.deleteSession"));
+        equal(success(deleteSession.decodeOutput("application/json", new byte[0])), Unit.VALUE);
+        Wire.Failure<?> deleteNonEmpty = (Wire.Failure<?>) deleteSession.decodeOutput("application/json", utf8("{}"));
+        equal(deleteNonEmpty.responseShape().kind(), "schema");
+        equal(deleteNonEmpty.responseShape().source() instanceof Wire.DecodeCause.UnexpectedBody, true);
+        Wire.Operation getRepo = success(Wire.operation("com.atproto.sync.getRepo"));
+        equal(HexFormat.of().formatHex(((Bytes) success(getRepo.decodeOutput("Application/Vnd.Ipld.Car", opaque))).value()), "000180ff0a");
+        for (String badRepoCt : new String[]{null, "", "text/plain", "application/json"}) {
+            Wire.Failure<?> repoCtFail = (Wire.Failure<?>) getRepo.decodeOutput(badRepoCt, opaque);
+            equal(repoCtFail.responseShape().kind(), "content_type");
+        }
+
+        Wire.Failure<?> prefMissingAdult = (Wire.Failure<?>) preferencesOperation.decodeOutput(
+                "application/json",
+                utf8("{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#adultContentPref\"}]}"));
+        equal(prefMissingAdult.responseShape().kind(), "schema");
+        Wire.Failure<?> prefMissingNux = (Wire.Failure<?>) preferencesOperation.decodeOutput(
+                "application/json",
+                utf8("{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#bskyAppStatePref\",\"nuxs\":[{\"id\":\"n1\"}]}]}"));
+        equal(prefMissingNux.responseShape().kind(), "schema");
+        ObjectValue strictPrefs = (ObjectValue) success(preferencesOperation.decodeOutput(
+                "application/json",
+                utf8("{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#feedViewPref\",\"feed\":\"home\"},{\"$type\":\"app.bsky.actor.defs#mutedWordsPref\",\"items\":[{\"id\":\"m1\",\"value\":\"w\",\"targets\":[\"content\"]}]},{\"$type\":\"app.bsky.actor.defs#verificationPrefs\"},{\"$type\":\"app.bsky.actor.defs#liveEventPreferences\"}]}")));
+        ArrayValue prefItems = (ArrayValue) strictPrefs.get("preferences");
+        equal(((ObjectValue) prefItems.items().get(0)).get("hideRepliesByUnfollowed"), null);
+        ObjectValue mutedItem = (ObjectValue) ((ArrayValue) ((ObjectValue) prefItems.items().get(1)).get("items")).items().get(0);
+        equal(mutedItem.get("actorTarget"), null);
+        equal(((ObjectValue) prefItems.items().get(2)).get("hideBadges"), null);
+        equal(((ObjectValue) prefItems.items().get(3)).get("hideAllFeeds"), null);
         for (String contentType : new String[]{"text/plain", "", null}) {
             equal(record.decodeError(400, contentType, utf8("{\"error\":\"RecordNotFound\"}")) instanceof Wire.DeclaredError, true);
             equal(record.decodeError(503, contentType, utf8("{\"error\":\"FutureError\"}")) instanceof Wire.UnknownError, true);

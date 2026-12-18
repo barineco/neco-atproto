@@ -1,4 +1,7 @@
+#![cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
+
 use neco_atproto_server_core::json::JsonValueExt;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,19 +10,17 @@ use std::sync::{Arc, Mutex};
 
 use crate::blob_store::FsBlobStore;
 use crate::content_hash::{cid_multibase, sha256_hex, ContentHashFailure};
-use crate::event_log::FileEventLogStore;
 use crate::redb_store::RedbMetadataStore;
 use crate::retention::RepositoryRetention;
 use crate::storage_ports::{
-    BlobMeta, BlobStore, EventLogStore, MemoryBlobStore, MemoryEventLogStore, MemoryMetadataStore,
-    MetadataBatchOp, MetadataTableStats, PdsMetadataStore, StorageError, StorageErrorKind,
-    StorageReadMetrics, PDS_STORAGE_SCHEMA_VERSION, TABLE_ACCOUNTS, TABLE_ACCOUNT_DELETION_TOKENS,
+    BlobRead, BlobWrite, MemoryBlobStore, MemoryMetadataStore, MetadataTableStats, PdsMetadataRead,
+    PdsMetadataWrite, StorageError, StorageErrorKind, StorageReadMetrics,
+    PDS_STORAGE_SCHEMA_VERSION, TABLE_ACCOUNTS, TABLE_ACCOUNT_DELETION_TOKENS,
     TABLE_ACCOUNT_PREFERENCES, TABLE_ACCOUNT_TRANSITION_RECEIPTS, TABLE_ACTIVATION_EVENT_RECEIPTS,
-    TABLE_BLOB_META, TABLE_DID_DOC_RECEIPTS, TABLE_HOSTING_ACTION_RECEIPTS,
-    TABLE_INACTIVE_IMPORT_CANDIDATES, TABLE_JOURNALS, TABLE_MISSING_BLOB_SNAPSHOTS,
-    TABLE_NOTIFICATIONS, TABLE_OAUTH_AUTH_CODES, TABLE_OAUTH_TOKENS, TABLE_PENDING_PLC_GENESES,
-    TABLE_PENDING_PLC_UPDATES, TABLE_PLC_OPERATION_TOKENS, TABLE_REPO_HEADS, TABLE_REPO_RETENTION,
-    TABLE_SESSIONS, TABLE_SIGNING_KEY_REFS,
+    TABLE_DID_DOC_RECEIPTS, TABLE_HOSTING_ACTION_RECEIPTS, TABLE_INACTIVE_IMPORT_CANDIDATES,
+    TABLE_JOURNALS, TABLE_MISSING_BLOB_SNAPSHOTS, TABLE_NOTIFICATIONS, TABLE_PENDING_PLC_GENESES,
+    TABLE_PENDING_PLC_UPDATES, TABLE_PLC_GENESIS_REJECTIONS, TABLE_PLC_OPERATION_TOKENS,
+    TABLE_REPO_HEADS, TABLE_REPO_RETENTION, TABLE_SESSIONS, TABLE_SIGNING_KEY_REFS,
 };
 use neco_atproto_core::Cid;
 use neco_atproto_repo::blockstore::{
@@ -67,13 +68,57 @@ pub enum PersistenceFailure {
         detail: String,
         source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
     },
-    InconsistentHead(String),
-    InconsistentJournal(String),
+    InconsistentHead {
+        detail: String,
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
+    InconsistentJournal {
+        detail: String,
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     Hash(ContentHashFailure),
     EventIdentity(neco_atproto_sync::PdsEventFailure),
+    Storage(StorageError),
 }
 
 impl PersistenceFailure {
+    pub(crate) fn storage(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+
+    pub fn inconsistent_head(detail: impl Into<String>) -> Self {
+        Self::InconsistentHead {
+            detail: detail.into(),
+            source: None,
+        }
+    }
+
+    pub fn inconsistent_head_with_source(
+        detail: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::InconsistentHead {
+            detail: detail.into(),
+            source: Some(Box::new(source)),
+        }
+    }
+
+    pub fn inconsistent_journal(detail: impl Into<String>) -> Self {
+        Self::InconsistentJournal {
+            detail: detail.into(),
+            source: None,
+        }
+    }
+
+    pub fn inconsistent_journal_with_source(
+        detail: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::InconsistentJournal {
+            detail: detail.into(),
+            source: Some(Box::new(source)),
+        }
+    }
     pub fn io(
         operation: &'static str,
         subject: impl Into<String>,
@@ -147,10 +192,11 @@ impl PersistenceFailure {
             | Self::CidMismatch { operation, .. } => operation,
             Self::UnsupportedSchemaVersion(_) => "verify schema version",
             Self::LimitExceeded(_) => "check size limit",
-            Self::InconsistentHead(_) => "verify repository head",
-            Self::InconsistentJournal(_) => "verify transaction journal",
+            Self::InconsistentHead { .. } => "verify repository head",
+            Self::InconsistentJournal { .. } => "verify transaction journal",
             Self::Hash(_) => "compute content hash",
             Self::EventIdentity(_) => "compute event identity",
+            Self::Storage(err) => err.operation,
         }
     }
 
@@ -162,16 +208,15 @@ impl PersistenceFailure {
             | Self::CidMismatch { subject, .. } => subject,
             Self::UnsupportedSchemaVersion(_) => "schema_version",
             Self::LimitExceeded(subject) => subject,
-            Self::InconsistentHead(_) => "repo_head",
-            Self::InconsistentJournal(_) => "journal",
+            Self::InconsistentHead { .. } => "repo_head",
+            Self::InconsistentJournal { .. } => "journal",
             Self::Hash(_) => "content_hash",
             Self::EventIdentity(_) => "event_identity",
+            Self::Storage(err) => &err.subject,
         }
     }
-}
 
-impl From<StorageError> for PersistenceFailure {
-    fn from(mut err: StorageError) -> Self {
+    pub fn from_storage(mut err: StorageError) -> Self {
         let source = err.take_source();
         match err.kind {
             StorageErrorKind::Io => Self::Io {
@@ -251,14 +296,39 @@ impl core::fmt::Display for PersistenceFailure {
                 formatter,
                 "PDS content CID mismatch during {operation} for {subject}: {detail}"
             ),
-            Self::InconsistentHead(cause) => {
-                write!(formatter, "PDS repository head is inconsistent: {cause}")
+            Self::InconsistentHead {
+                detail,
+                source: Some(source),
+            } => {
+                write!(
+                    formatter,
+                    "PDS repository head is inconsistent: {detail}: {source}"
+                )
             }
-            Self::InconsistentJournal(cause) => {
-                write!(formatter, "PDS publication journal is inconsistent: {cause}")
+            Self::InconsistentHead {
+                detail,
+                source: None,
+            } => {
+                write!(formatter, "PDS repository head is inconsistent: {detail}")
+            }
+            Self::InconsistentJournal {
+                detail,
+                source: Some(source),
+            } => {
+                write!(
+                    formatter,
+                    "PDS publication journal is inconsistent: {detail}: {source}"
+                )
+            }
+            Self::InconsistentJournal {
+                detail,
+                source: None,
+            } => {
+                write!(formatter, "PDS publication journal is inconsistent: {detail}")
             }
             Self::Hash(cause) => write!(formatter, "PDS content hash failed: {cause}"),
             Self::EventIdentity(cause) => write!(formatter, "PDS event Identity failed: {cause}"),
+            Self::Storage(cause) => write!(formatter, "{cause}"),
         }
     }
 }
@@ -269,33 +339,69 @@ impl std::error::Error for PersistenceFailure {
             Self::Io { source, .. }
             | Self::Database { source, .. }
             | Self::DecodeFailure { source, .. }
-            | Self::CidMismatch { source, .. } => source
+            | Self::CidMismatch { source, .. }
+            | Self::InconsistentHead { source, .. }
+            | Self::InconsistentJournal { source, .. } => source
                 .as_deref()
                 .map(|err| err as &(dyn std::error::Error + 'static)),
             Self::Hash(cause) => Some(cause),
             Self::EventIdentity(cause) => Some(cause),
+            Self::Storage(cause) => Some(cause),
             _ => None,
         }
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct BlockReader {
+    inner: SharedBlockStore,
+}
+
+impl BlockReader {
+    pub(crate) fn new(inner: SharedBlockStore) -> Self {
+        Self { inner }
+    }
+
+    pub fn read_block(&self, cid: &Cid) -> Result<Option<Vec<u8>>, PersistenceFailure> {
+        self.inner
+            .read_block(cid)
+            .map_err(|err| PersistenceFailure::io_with_source("read block", cid.as_str(), err))
+    }
+
+    pub(crate) fn as_read_only_store(&self) -> impl BlockStore + '_ {
+        ReadOnlyBlockStore(&self.inner)
+    }
+}
+
+struct ReadOnlyBlockStore<'a>(&'a SharedBlockStore);
+
+impl BlockStore for ReadOnlyBlockStore<'_> {
+    fn read_block(&self, cid: &Cid) -> Result<Option<Vec<u8>>, BlockStoreError> {
+        self.0.read_block(cid)
+    }
+
+    fn write_block(&mut self, _cid: Cid, _data: Vec<u8>) -> Result<(), BlockStoreError> {
+        Err(BlockStoreError::Io("block view is read-only".to_owned()))
+    }
+}
+
 #[derive(Clone)]
-pub struct SharedBlockStore {
+pub(crate) struct SharedBlockStore {
     inner: Arc<Mutex<Box<dyn BlockStore + Send + Sync>>>,
 }
 
 impl SharedBlockStore {
-    pub fn new(store: impl BlockStore + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(store: impl BlockStore + Send + Sync + 'static) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Box::new(store))),
         }
     }
 
-    pub fn in_memory() -> Self {
+    pub(crate) fn in_memory() -> Self {
         Self::new(MemoryBlockStore::new())
     }
 
-    pub fn open_file(directory: impl AsRef<Path>) -> Result<Self, PersistenceFailure> {
+    pub(crate) fn open_file(directory: impl AsRef<Path>) -> Result<Self, PersistenceFailure> {
         let dir = directory.as_ref();
         let store = FileBlockStore::new(dir).map_err(|err| {
             PersistenceFailure::io_with_source("open block store", dir.display().to_string(), err)
@@ -312,18 +418,28 @@ impl std::fmt::Debug for SharedBlockStore {
 
 impl BlockStore for SharedBlockStore {
     fn read_block(&self, cid: &Cid) -> Result<Option<Vec<u8>>, BlockStoreError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| BlockStoreError::Io("shared block store mutex poisoned".to_owned()))?;
+        let guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(BlockStoreError::Io(
+                    "shared block store mutex poisoned".to_owned(),
+                ));
+            }
+        };
         guard.read_block(cid)
     }
 
     fn write_block(&mut self, cid: Cid, data: Vec<u8>) -> Result<(), BlockStoreError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| BlockStoreError::Io("shared block store mutex poisoned".to_owned()))?;
+        let mut guard = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(BlockStoreError::Io(
+                    "shared block store mutex poisoned".to_owned(),
+                ));
+            }
+        };
         guard.write_block(cid, data)
     }
 }
@@ -446,19 +562,27 @@ impl StoredNotification {
     }
 
     pub fn validate(&self) -> Result<(), PersistenceFailure> {
-        if neco_atproto_core::Did::new(&self.recipient_did).is_err()
-            || neco_atproto_core::Did::new(&self.actor_did).is_err()
-            || neco_atproto_core::AtUri::new(&self.uri).is_err()
-            || Cid::new(&self.cid).is_err()
-            || self.actor_handle.is_empty()
+        neco_atproto_core::Did::new(&self.recipient_did).map_err(|err| {
+            PersistenceFailure::decode_with_source("validate notification", &self.uri, err)
+        })?;
+        neco_atproto_core::Did::new(&self.actor_did).map_err(|err| {
+            PersistenceFailure::decode_with_source("validate notification", &self.uri, err)
+        })?;
+        neco_atproto_core::AtUri::new(&self.uri).map_err(|err| {
+            PersistenceFailure::decode_with_source("validate notification", &self.uri, err)
+        })?;
+        Cid::new(&self.cid).map_err(|err| {
+            PersistenceFailure::decode_with_source("validate notification", &self.uri, err)
+        })?;
+        if let Some(value) = &self.reason_subject {
+            neco_atproto_core::AtUri::new(value).map_err(|err| {
+                PersistenceFailure::decode_with_source("validate notification", &self.uri, err)
+            })?;
+        }
+        if self.actor_handle.is_empty()
             || self.reason != "reply"
             || self.indexed_at.is_empty()
-            || self
-                .reason_subject
-                .as_ref()
-                .is_some_and(|value| neco_atproto_core::AtUri::new(value).is_err())
             || self.record.is_empty()
-            || crate::contracts::parse_exact_json_bytes(&self.record).is_err()
         {
             return Err(PersistenceFailure::decode(
                 "validate notification",
@@ -466,6 +590,9 @@ impl StoredNotification {
                 "stored notification is invalid",
             ));
         }
+        crate::contracts::parse_exact_json_bytes(&self.record).map_err(|err| {
+            PersistenceFailure::decode_with_source("validate notification", &self.uri, err)
+        })?;
         Ok(())
     }
 }
@@ -480,16 +607,54 @@ pub struct DurableEvent {
     kind: String,
     subject_revision: String,
     payload: Vec<u8>,
-    #[serde(default)]
     ops: Vec<DurableRepoOp>,
     proof: DurableEventProof,
     event_witness: PdsEventWitness,
     coverage: PdsEventCoverage,
     auth_scope: PdsEventAuthScope,
     capability_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_intent_id: Option<String>,
+}
+
+pub(crate) struct LegacyDurableEventFields {
+    pub(crate) binding_identity: String,
+    pub(crate) identity: PdsEventIdentity,
+    pub(crate) generation: PdsSourceGeneration,
+    pub(crate) cursor: PdsEventCursor,
+    pub(crate) sequenced_at: String,
+    pub(crate) kind: String,
+    pub(crate) subject_revision: String,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) ops: Vec<DurableRepoOp>,
+    pub(crate) proof: DurableEventProof,
+    pub(crate) event_witness: PdsEventWitness,
+    pub(crate) coverage: PdsEventCoverage,
+    pub(crate) auth_scope: PdsEventAuthScope,
+    pub(crate) capability_identity: String,
 }
 
 impl DurableEvent {
+    pub(crate) fn from_legacy_fields(fields: LegacyDurableEventFields) -> Self {
+        Self {
+            binding_identity: fields.binding_identity,
+            identity: fields.identity,
+            generation: fields.generation,
+            cursor: fields.cursor,
+            sequenced_at: fields.sequenced_at,
+            kind: fields.kind,
+            subject_revision: fields.subject_revision,
+            payload: fields.payload,
+            ops: fields.ops,
+            proof: fields.proof,
+            event_witness: fields.event_witness,
+            coverage: fields.coverage,
+            auth_scope: fields.auth_scope,
+            capability_identity: fields.capability_identity,
+            creation_intent_id: None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         identity: PdsEventIdentity,
@@ -521,6 +686,7 @@ impl DurableEvent {
             coverage,
             auth_scope,
             capability_identity,
+            creation_intent_id: None,
         };
         event.binding_identity = event.compute_binding_identity()?;
         event.validate()?;
@@ -556,6 +722,7 @@ impl DurableEvent {
             coverage,
             auth_scope,
             capability_identity,
+            creation_intent_id: None,
         };
         event.binding_identity = event.compute_binding_identity()?;
         event.validate()?;
@@ -591,10 +758,20 @@ impl DurableEvent {
             coverage,
             auth_scope,
             capability_identity,
+            creation_intent_id: None,
         };
         event.binding_identity = event.compute_binding_identity()?;
         event.validate()?;
         Ok(event)
+    }
+
+    pub(crate) fn with_creation_intent_id(mut self, intent_id: String) -> Self {
+        self.creation_intent_id = Some(intent_id);
+        self
+    }
+
+    pub(crate) fn creation_intent_id(&self) -> Option<&str> {
+        self.creation_intent_id.as_deref()
     }
 
     pub fn identity(&self) -> Result<String, neco_atproto_sync::PdsEventFailure> {
@@ -640,6 +817,10 @@ impl DurableEvent {
         &self.payload
     }
 
+    pub fn coverage(&self) -> &PdsEventCoverage {
+        &self.coverage
+    }
+
     pub(crate) fn payload_cid(&self) -> &str {
         self.identity.provenance().payload_cid()
     }
@@ -666,8 +847,14 @@ impl DurableEvent {
         }
         let provenance = self.identity.provenance();
         validate_raw(provenance.payload_cid(), &self.payload)?;
+        neco_atproto_core::Datetime::new(&self.sequenced_at).map_err(|err| {
+            PersistenceFailure::decode_with_source(
+                "validate event",
+                self.cursor.sequence().to_string(),
+                err,
+            )
+        })?;
         if self.binding_identity != self.compute_binding_identity()?
-            || neco_atproto_core::Datetime::new(&self.sequenced_at).is_err()
             || provenance.source_generation_identity() != self.generation.generation_identity()
             || provenance.source_cursor() != self.cursor.sequence()
             || self.cursor.generation_identity() != self.generation.generation_identity()
@@ -689,10 +876,10 @@ impl DurableEvent {
         self.event_witness
             .verify_proof(&self.identity, &self.proof)
             .map_err(|error| {
-                PersistenceFailure::decode(
+                PersistenceFailure::decode_with_source(
                     "verify event witness",
                     self.cursor.sequence().to_string(),
-                    format!("event Witness failed: {error}"),
+                    error,
                 )
             })
     }
@@ -766,21 +953,30 @@ pub struct RepoTransactionJournal {
 }
 
 impl RepoTransactionJournal {
-    pub fn validate_with_stores(
+    pub(crate) fn validate_with_readers(
         &self,
         blocks: &dyn BlockStore,
-        blobs: &dyn BlobStore,
+        blobs: &dyn BlobRead,
+    ) -> Result<(), PersistenceFailure> {
+        self.validate_with_has_blob(blocks, |cid| blobs.has_blob(cid))
+    }
+
+    fn validate_with_has_blob(
+        &self,
+        blocks: &dyn BlockStore,
+        mut has_blob: impl FnMut(&str) -> Result<bool, StorageError>,
     ) -> Result<(), PersistenceFailure> {
         if self.did != self.new_head.did {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "journal DID differs from new head".to_owned(),
+            return Err(PersistenceFailure::inconsistent_journal(
+                "journal DID differs from new head",
             ));
         }
         for cid_str in &self.block_cids {
-            let cid = Cid::new(cid_str).map_err(|_| {
-                PersistenceFailure::InconsistentJournal(format!(
-                    "journal block CID is invalid: {cid_str}"
-                ))
+            let cid = Cid::new(cid_str).map_err(|err| {
+                PersistenceFailure::inconsistent_journal_with_source(
+                    format!("journal block CID is invalid: {cid_str}"),
+                    err,
+                )
             })?;
             let bytes = blocks
                 .read_block(&cid)
@@ -788,7 +984,7 @@ impl RepoTransactionJournal {
                     PersistenceFailure::io_with_source("read journal block", cid_str, err)
                 })?
                 .ok_or_else(|| {
-                    PersistenceFailure::InconsistentJournal(format!(
+                    PersistenceFailure::inconsistent_journal(format!(
                         "journal block is absent from block store: {cid_str}"
                     ))
                 })?;
@@ -801,32 +997,42 @@ impl RepoTransactionJournal {
             )?;
         }
         for cid_str in &self.blob_cids {
-            if !blobs.has_blob(cid_str)? {
-                return Err(PersistenceFailure::InconsistentJournal(format!(
+            if !has_blob(cid_str).map_err(PersistenceFailure::from_storage)? {
+                return Err(PersistenceFailure::inconsistent_journal(format!(
                     "journal blob is absent from blob store: {cid_str}"
                 )));
             }
         }
         for (recipient_did, notifications) in &self.notifications {
-            if neco_atproto_core::Did::new(recipient_did).is_err()
-                || notifications.iter().any(|notification| {
-                    notification.recipient_did != *recipient_did || notification.validate().is_err()
-                })
-            {
-                return Err(PersistenceFailure::InconsistentJournal(
-                    "journal notifications are invalid".to_owned(),
-                ));
+            neco_atproto_core::Did::new(recipient_did).map_err(|err| {
+                PersistenceFailure::inconsistent_journal_with_source(
+                    "journal notification recipient DID is invalid",
+                    err,
+                )
+            })?;
+            for notification in notifications {
+                if notification.recipient_did != *recipient_did {
+                    return Err(PersistenceFailure::inconsistent_journal(
+                        "journal notifications are invalid",
+                    ));
+                }
+                notification.validate().map_err(|err| {
+                    PersistenceFailure::inconsistent_journal_with_source(
+                        "journal notifications are invalid",
+                        err,
+                    )
+                })?;
             }
         }
         if let Some(old_head) = &self.old_head {
             if old_head.did != self.did {
-                return Err(PersistenceFailure::InconsistentJournal(
-                    "old head DID differs from journal".to_owned(),
+                return Err(PersistenceFailure::inconsistent_journal(
+                    "old head DID differs from journal",
                 ));
             }
         }
-        let commit_cid = Cid::new(&self.new_head.commit_cid).map_err(|_| {
-            PersistenceFailure::InconsistentJournal("new commit CID is invalid".to_owned())
+        let commit_cid = Cid::new(&self.new_head.commit_cid).map_err(|err| {
+            PersistenceFailure::inconsistent_journal_with_source("new commit CID is invalid", err)
         })?;
         let commit_bytes = blocks
             .read_block(&commit_cid)
@@ -838,17 +1044,17 @@ impl RepoTransactionJournal {
                 )
             })?
             .ok_or_else(|| {
-                PersistenceFailure::InconsistentJournal(
-                    "new commit block is absent from block store".to_owned(),
+                PersistenceFailure::inconsistent_journal(
+                    "new commit block is absent from block store",
                 )
             })?;
         let commit = CommitData::decode(&commit_bytes).map_err(|error| {
-            PersistenceFailure::InconsistentJournal(format!("new commit decode failed: {error}"))
+            PersistenceFailure::inconsistent_journal_with_source("new commit decode failed", error)
         })?;
         let expected_prev = self.old_head.as_ref().map(|head| head.commit_cid.as_str());
         if commit.prev().map(Cid::as_str) != expected_prev {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "new commit prev differs from old head".to_owned(),
+            return Err(PersistenceFailure::inconsistent_journal(
+                "new commit prev differs from old head",
             ));
         }
         self.event.validate()?;
@@ -881,21 +1087,26 @@ impl ActivationEventReceipt {
         authority_receipt: &[u8],
         events: &[DurableEvent],
     ) -> Result<Self, PersistenceFailure> {
-        if !matches!(
-            transition.action(),
-            crate::account::AccountTransitionAction::Activate
-        ) || events.len() != 3
-            || events
-                .iter()
+        let [identity_event, account_event, commit_event] = events else {
+            return Err(PersistenceFailure::inconsistent_journal(
+                "activation event sequence differs",
+            ));
+        };
+        if !transition.is_activating()
+            || [identity_event, account_event, commit_event]
+                .into_iter()
                 .map(DurableEvent::kind)
                 .ne(["#identity", "#account", "#commit"])
             || events.windows(2).any(|pair| {
-                pair[1].cursor() != pair[0].cursor() + 1
-                    || pair[1].generation_identity() != pair[0].generation_identity()
+                let [first, second] = pair else {
+                    return true;
+                };
+                second.cursor() != first.cursor() + 1
+                    || second.generation_identity() != first.generation_identity()
             })
         {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "activation event sequence differs".to_owned(),
+            return Err(PersistenceFailure::inconsistent_journal(
+                "activation event sequence differs",
             ));
         }
         let authority: serde_json::Value =
@@ -910,41 +1121,43 @@ impl ActivationEventReceipt {
             .get("documentRevision")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| {
-                PersistenceFailure::InconsistentJournal(
-                    "activation authority revision is absent".to_owned(),
-                )
+                PersistenceFailure::inconsistent_journal("activation authority revision is absent")
             })?;
         let did = transition.availability().receipt().did();
-        let commit = events[2].repository_receipt().ok_or_else(|| {
-            PersistenceFailure::InconsistentJournal(
-                "activation repository receipt is absent".to_owned(),
-            )
+        let commit = commit_event.repository_receipt().ok_or_else(|| {
+            PersistenceFailure::inconsistent_journal("activation repository receipt is absent")
         })?;
         transition
-            .verify_publication(&events[1])
-            .map_err(|error| PersistenceFailure::InconsistentJournal(error.to_string()))?;
-        if events[0].subject_revision() != authority_revision
-            || events[1].subject_revision() != transition.result_observation_revision().to_string()
+            .verify_publication(account_event)
+            .map_err(|error| {
+                PersistenceFailure::inconsistent_journal_with_source(
+                    "activation event verification failed",
+                    error,
+                )
+            })?;
+        if identity_event.subject_revision() != authority_revision
+            || account_event.subject_revision()
+                != transition.result_observation_revision().to_string()
             || transition.publication_authority_receipt() != Some(authority_receipt)
-            || match events[0].proof() {
+            || match identity_event.proof() {
                 DurableEventProof::Identity(receipt) => receipt.did() != did,
                 _ => true,
             }
-            || match events[1].proof() {
+            || match account_event.proof() {
                 DurableEventProof::Account(receipt) => receipt.did() != did,
                 _ => true,
             }
         {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "activation authority, account, or DID binding differs".to_owned(),
+            return Err(PersistenceFailure::inconsistent_journal(
+                "activation authority, account, or DID binding differs",
             ));
         }
         let mut receipt = Self {
             receipt_identity: String::new(),
             transition_request_identity: transition.request_identity().to_owned(),
             did: did.to_owned(),
-            generation_identity: events[0].generation_identity().to_owned(),
-            first_cursor: events[0].cursor(),
+            generation_identity: identity_event.generation_identity().to_owned(),
+            first_cursor: identity_event.cursor(),
             event_identities: events
                 .iter()
                 .map(|event| event.identity().map_err(PersistenceFailure::EventIdentity))
@@ -1001,7 +1214,7 @@ impl ActivationEventReceipt {
             ),
             (
                 "firstCursor".to_owned(),
-                JsonValue::Num((self.first_cursor).into()),
+                JsonValue::Int((self.first_cursor).into()),
             ),
             (
                 "eventIdentities".to_owned(),
@@ -1019,7 +1232,7 @@ impl ActivationEventReceipt {
             ),
             (
                 "accountAvailabilityRevision".to_owned(),
-                JsonValue::Num((self.account_availability_revision).into()),
+                JsonValue::Int((self.account_availability_revision).into()),
             ),
             (
                 "commitCid".to_owned(),
@@ -1041,10 +1254,13 @@ pub struct AccountTransitionJournal {
     revoked_oauth_tokens: Vec<String>,
     #[serde(default)]
     revoked_oauth_auth_codes: Vec<String>,
+    #[serde(default)]
+    revoked_oauth_par_requests: Vec<String>,
     stage: AccountJournalStage,
 }
 
 impl AccountTransitionJournal {
+    #[cfg(test)]
     pub(crate) fn new(
         mut receipt: crate::account::AccountTransitionReceipt,
         did: String,
@@ -1057,16 +1273,24 @@ impl AccountTransitionJournal {
             receipt.previous_availability(),
             receipt.availability(),
         )
-        .map_err(|error| PersistenceFailure::InconsistentJournal(error.to_string()))?
+        .map_err(|error| {
+            PersistenceFailure::inconsistent_journal_with_source(
+                "account event authorization failed",
+                error,
+            )
+        })?
         .identity()
-        .map_err(|error| PersistenceFailure::InconsistentJournal(error.to_string()))?;
+        .map_err(|error| {
+            PersistenceFailure::inconsistent_journal_with_source(
+                "account event grant identity failed",
+                error,
+            )
+        })?;
         let account_event = events
             .iter()
             .find(|event| event.kind() == "#account")
             .ok_or_else(|| {
-                PersistenceFailure::InconsistentJournal(
-                    "account journal event is absent".to_owned(),
-                )
+                PersistenceFailure::inconsistent_journal("account journal event is absent")
             })?;
         receipt
             .bind_publication(
@@ -1076,11 +1300,13 @@ impl AccountTransitionJournal {
                 capability_identity,
                 revoked_sessions,
             )
-            .map_err(|error| PersistenceFailure::InconsistentJournal(error.to_string()))?;
-        let activation_receipt = if matches!(
-            receipt.action(),
-            crate::account::AccountTransitionAction::Activate
-        ) {
+            .map_err(|error| {
+                PersistenceFailure::inconsistent_journal_with_source(
+                    "account transition publication binding failed",
+                    error,
+                )
+            })?;
+        let activation_receipt = if receipt.is_activating() {
             Some(ActivationEventReceipt::verify(
                 &receipt,
                 &authority_receipt,
@@ -1098,19 +1324,23 @@ impl AccountTransitionJournal {
             activation_receipt,
             revoked_oauth_tokens: Vec::new(),
             revoked_oauth_auth_codes: Vec::new(),
+            revoked_oauth_par_requests: Vec::new(),
             stage: AccountJournalStage::Prepared,
         };
         journal.validate()?;
         Ok(journal)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_revoked_oauth(
         mut self,
         revoked_oauth_tokens: Vec<String>,
         revoked_oauth_auth_codes: Vec<String>,
+        revoked_oauth_par_requests: Vec<String>,
     ) -> Result<Self, PersistenceFailure> {
         self.revoked_oauth_tokens = revoked_oauth_tokens;
         self.revoked_oauth_auth_codes = revoked_oauth_auth_codes;
+        self.revoked_oauth_par_requests = revoked_oauth_par_requests;
         self.validate()?;
         Ok(self)
     }
@@ -1147,6 +1377,10 @@ impl AccountTransitionJournal {
         &self.revoked_oauth_auth_codes
     }
 
+    pub(crate) fn revoked_oauth_par_requests(&self) -> &[String] {
+        &self.revoked_oauth_par_requests
+    }
+
     pub(crate) fn deletion_token_identity(&self) -> Option<&str> {
         self.receipt.deletion_token_identity()
     }
@@ -1159,28 +1393,87 @@ impl AccountTransitionJournal {
         self.stage
     }
 
+    #[cfg(test)]
     pub(crate) fn set_stage(&mut self, stage: AccountJournalStage) {
         self.stage = stage;
     }
 
     pub fn validate(&self) -> Result<(), PersistenceFailure> {
-        self.receipt
-            .validate()
-            .map_err(|error| PersistenceFailure::InconsistentJournal(error.to_string()))?;
-        if self.receipt.request_identity().is_empty() || self.authority_receipt.is_empty() {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "account request Identity is absent".to_owned(),
-            ));
-        }
+        self.validate_envelope()?;
         validate_account(&self.did, &self.account_bytes)?;
         validate_account_authority_receipt(
             &self.did,
             &self.account_bytes,
             &self.authority_receipt,
         )?;
+        let stored: serde_json::Value =
+            serde_json::from_slice(&self.account_bytes).map_err(|error| {
+                PersistenceFailure::decode_with_source("decode journal account", &self.did, error)
+            })?;
+        let stored_declaration: crate::account_lifecycle::AccountDeclaration =
+            serde_json::from_value(stored.get("stateDeclaration").cloned().ok_or_else(|| {
+                PersistenceFailure::inconsistent_journal(
+                    "account journal stateDeclaration is absent",
+                )
+            })?)
+            .map_err(|error| {
+                PersistenceFailure::decode_with_source(
+                    "decode journal stateDeclaration",
+                    &self.did,
+                    error,
+                )
+            })?;
+        let derived_availability = crate::account_lifecycle::derive_availability(
+            &stored_declaration,
+        )
+        .map_err(|error| {
+            PersistenceFailure::decode_with_source(
+                "validate journal stateDeclaration",
+                &self.did,
+                error,
+            )
+        })?;
+        if Some(&stored_declaration) != self.receipt.declaration()
+            || derived_availability != *self.receipt.availability()
+        {
+            return Err(PersistenceFailure::inconsistent_journal(
+                "account transition receipt, state, or event differs",
+            ));
+        }
+        let credentials_revoked = stored_declaration.deleted_at.is_some();
+        match self.receipt.action() {
+            crate::account_lifecycle::AccountAction::Delete => {
+                if !credentials_revoked {
+                    return Err(PersistenceFailure::inconsistent_journal(
+                        "account deletion does not revoke credentials and sessions",
+                    ));
+                }
+            }
+            _ if credentials_revoked => {
+                return Err(PersistenceFailure::inconsistent_journal(
+                    "non-delete transition revokes credentials or sessions",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_envelope(&self) -> Result<(), PersistenceFailure> {
+        self.receipt.validate().map_err(|error| {
+            PersistenceFailure::inconsistent_journal_with_source(
+                "account transition receipt is invalid",
+                error,
+            )
+        })?;
+        if self.receipt.request_identity().is_empty() || self.authority_receipt.is_empty() {
+            return Err(PersistenceFailure::inconsistent_journal(
+                "account request Identity is absent",
+            ));
+        }
         if self.events.is_empty() {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "account journal events are absent".to_owned(),
+            return Err(PersistenceFailure::inconsistent_journal(
+                "account journal events are absent",
             ));
         }
         for event in &self.events {
@@ -1195,15 +1488,12 @@ impl AccountTransitionJournal {
                 _ => false,
             };
             if !subject_matches {
-                return Err(PersistenceFailure::InconsistentJournal(
-                    "account journal event subject differs".to_owned(),
+                return Err(PersistenceFailure::inconsistent_journal(
+                    "account journal event subject differs",
                 ));
             }
         }
-        let expected_kinds: &[&str] = if matches!(
-            self.receipt.action(),
-            crate::account::AccountTransitionAction::Activate
-        ) {
+        let expected_kinds: &[&str] = if self.receipt.is_activating() {
             &["#identity", "#account", "#commit"]
         } else {
             &["#account"]
@@ -1215,64 +1505,59 @@ impl AccountTransitionJournal {
                 .map(DurableEvent::kind)
                 .ne(expected_kinds.iter().copied())
             || self.events.windows(2).any(|events| {
-                events[1].cursor() != events[0].cursor() + 1
-                    || events[1].generation_identity() != events[0].generation_identity()
+                let [first, second] = events else {
+                    return true;
+                };
+                second.cursor() != first.cursor() + 1
+                    || second.generation_identity() != first.generation_identity()
             })
         {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "account journal event sequence differs".to_owned(),
+            return Err(PersistenceFailure::inconsistent_journal(
+                "account journal event sequence differs",
             ));
         }
-        match (self.receipt.action(), self.activation_receipt.as_ref()) {
-            (crate::account::AccountTransitionAction::Activate, Some(receipt)) => {
+        match (
+            self.receipt.is_activating(),
+            self.activation_receipt.as_ref(),
+        ) {
+            (true, Some(receipt)) => {
                 let verified = ActivationEventReceipt::verify(
                     &self.receipt,
                     &self.authority_receipt,
                     &self.events,
                 )?;
                 if receipt != &verified {
-                    return Err(PersistenceFailure::InconsistentJournal(
-                        "activation event receipt differs".to_owned(),
+                    return Err(PersistenceFailure::inconsistent_journal(
+                        "activation event receipt differs",
                     ));
                 }
             }
-            (crate::account::AccountTransitionAction::Activate, None) | (_, Some(_)) => {
-                return Err(PersistenceFailure::InconsistentJournal(
-                    "activation event receipt presence differs".to_owned(),
+            (true, None) | (false, Some(_)) => {
+                return Err(PersistenceFailure::inconsistent_journal(
+                    "activation event receipt presence differs",
                 ));
             }
-            (_, None) => {}
+            (false, None) => {}
         }
         let account_event = self
             .events
             .iter()
             .find(|event| event.kind() == "#account")
-            .ok_or_else(|| {
-                PersistenceFailure::InconsistentJournal("account event is absent".to_owned())
-            })?;
+            .ok_or_else(|| PersistenceFailure::inconsistent_journal("account event is absent"))?;
         self.receipt
             .verify_publication(account_event)
-            .map_err(|error| PersistenceFailure::InconsistentJournal(error.to_string()))?;
-        let did = neco_atproto_core::Did::new(&self.did).map_err(|_| {
-            PersistenceFailure::InconsistentJournal("account journal DID is invalid".to_owned())
-        })?;
-        let stored: serde_json::Value =
-            serde_json::from_slice(&self.account_bytes).map_err(|error| {
-                PersistenceFailure::decode_with_source("decode journal account", &self.did, error)
-            })?;
-        let stored_availability: crate::account::AccountAvailability =
-            serde_json::from_value(stored.get("availability").cloned().ok_or_else(|| {
-                PersistenceFailure::InconsistentJournal(
-                    "account journal availability is absent".to_owned(),
-                )
-            })?)
             .map_err(|error| {
-                PersistenceFailure::decode_with_source(
-                    "decode journal availability",
-                    &self.did,
+                PersistenceFailure::inconsistent_journal_with_source(
+                    "account publication verification failed",
                     error,
                 )
             })?;
+        let did = neco_atproto_core::Did::new(&self.did).map_err(|err| {
+            PersistenceFailure::inconsistent_journal_with_source(
+                "account journal DID is invalid",
+                err,
+            )
+        })?;
         let expected_payload = neco_atproto_sync::encode_account_event(
             account_event.cursor(),
             &did,
@@ -1284,13 +1569,13 @@ impl AccountTransitionJournal {
                 .map(crate::account::PreservedAccountStatus::as_wire),
         )
         .map_err(|error| {
-            PersistenceFailure::InconsistentJournal(format!(
-                "account event encoding failed: {error:?}"
-            ))
+            PersistenceFailure::inconsistent_journal_with_source(
+                "account event encoding failed",
+                error,
+            )
         })?;
         if self.receipt.previous_availability().receipt().did() != self.did
             || self.receipt.availability().receipt().did() != self.did
-            || stored_availability != *self.receipt.availability()
             || account_event.subject_revision()
                 != self.receipt.result_observation_revision().to_string()
             || account_event.payload() != expected_payload
@@ -1299,29 +1584,20 @@ impl AccountTransitionJournal {
             || self.receipt.publication_authority_receipt()
                 != Some(self.authority_receipt.as_slice())
         {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "account transition receipt, state, or event differs".to_owned(),
+            return Err(PersistenceFailure::inconsistent_journal(
+                "account transition receipt, state, or event differs",
             ));
         }
-        let credentials_revoked = stored
-            .get("credentialsRevoked")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
         match self.receipt.action() {
-            crate::account::AccountTransitionAction::Delete { .. } => {
-                if !credentials_revoked {
-                    return Err(PersistenceFailure::InconsistentJournal(
-                        "account deletion does not revoke credentials and sessions".to_owned(),
-                    ));
-                }
+            crate::account_lifecycle::AccountAction::Delete => {
                 for (key, bytes) in self.revoked_sessions() {
                     validate_session(bytes)?;
                     let session =
                         crate::contracts::parse_exact_json_bytes(bytes).map_err(|error| {
-                            PersistenceFailure::decode(
+                            PersistenceFailure::decode_with_source(
                                 "decode revoked session",
                                 key,
-                                format!("session: {error:?}"),
+                                error,
                             )
                         })?;
                     if key.is_empty()
@@ -1330,27 +1606,26 @@ impl AccountTransitionJournal {
                             .and_then(necoherence::exact_json::JsonValue::as_str)
                             != Some(self.did())
                     {
-                        return Err(PersistenceFailure::InconsistentJournal(
-                            "account deletion session inventory differs from the account"
-                                .to_owned(),
+                        return Err(PersistenceFailure::inconsistent_journal(
+                            "account deletion session inventory differs from the account",
                         ));
                     }
                 }
             }
-            _ if credentials_revoked || self.revoked_sessions().next().is_some() => {
-                return Err(PersistenceFailure::InconsistentJournal(
-                    "non-delete transition revokes credentials or sessions".to_owned(),
+            _ if self.revoked_sessions().next().is_some() => {
+                return Err(PersistenceFailure::inconsistent_journal(
+                    "non-delete transition revokes credentials or sessions",
                 ));
             }
             _ => {}
         }
-        if matches!(
-            self.receipt.action(),
-            crate::account::AccountTransitionAction::Activate
-        ) && (!self.revoked_oauth_tokens.is_empty() || !self.revoked_oauth_auth_codes.is_empty())
+        if self.receipt.is_activating()
+            && (!self.revoked_oauth_tokens.is_empty()
+                || !self.revoked_oauth_auth_codes.is_empty()
+                || !self.revoked_oauth_par_requests.is_empty())
         {
-            return Err(PersistenceFailure::InconsistentJournal(
-                "activation transition revokes OAuth credentials".to_owned(),
+            return Err(PersistenceFailure::inconsistent_journal(
+                "activation transition revokes OAuth credentials",
             ));
         }
         Ok(())
@@ -1376,6 +1651,35 @@ pub struct PendingPlcGenesis {
     pub signature: String,
     pub stage: PlcGenesisStage,
     pub bound_key_identity: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub password_hash: String,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+    #[serde(default)]
+    pub intent_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlcGenesisRejection {
+    pub did: String,
+    pub handle: String,
+    pub directory_status: u16,
+    pub observed_at: String,
+}
+
+#[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) fn compute_plc_genesis_intent_id(
+    operation: &neco_atproto_identity::plc::SignedPlcOperation,
+) -> Result<String, PersistenceFailure> {
+    sha256_hex(operation.canonical_bytes()).map_err(PersistenceFailure::Hash)
+}
+
+#[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) fn intent_event_identity_key(intent_id: &str, did: &str, kind: &str) -> String {
+    format!("creation-intent:{intent_id}:{did}:{kind}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1392,28 +1696,63 @@ pub(crate) fn pending_genesis_operation(
     neco_atproto_identity::plc::SignedPlcOperation,
     neco_atproto_identity::failure::IdentityFailure,
 > {
-    neco_atproto_identity::plc::SignedPlcOperation::decode_genesis(
-        serde_json::json!({
-            "type": "plc_operation",
-            "rotationKeys": [intent.rotation_did_key],
-            "verificationMethods": {"atproto": intent.repository_did_key},
-            "alsoKnownAs": [format!("at://{}", intent.handle)],
-            "services": {"atproto_pds": {
-                "type": "AtprotoPersonalDataServer",
-                "endpoint": intent.pds_endpoint,
-            }},
-            "prev": null,
-            "sig": intent.signature,
-        }),
-        "pds-pending-genesis",
-    )
+    let exact = necoherence::exact_json::JsonValue::Obj(vec![
+        (
+            "type".to_owned(),
+            necoherence::exact_json::JsonValue::Str("plc_operation".to_owned()),
+        ),
+        (
+            "rotationKeys".to_owned(),
+            necoherence::exact_json::JsonValue::Arr(vec![necoherence::exact_json::JsonValue::Str(
+                intent.rotation_did_key.clone(),
+            )]),
+        ),
+        (
+            "verificationMethods".to_owned(),
+            necoherence::exact_json::JsonValue::Obj(vec![(
+                "atproto".to_owned(),
+                necoherence::exact_json::JsonValue::Str(intent.repository_did_key.clone()),
+            )]),
+        ),
+        (
+            "alsoKnownAs".to_owned(),
+            necoherence::exact_json::JsonValue::Arr(vec![necoherence::exact_json::JsonValue::Str(
+                format!("at://{}", intent.handle),
+            )]),
+        ),
+        (
+            "services".to_owned(),
+            necoherence::exact_json::JsonValue::Obj(vec![(
+                "atproto_pds".to_owned(),
+                necoherence::exact_json::JsonValue::Obj(vec![
+                    (
+                        "type".to_owned(),
+                        necoherence::exact_json::JsonValue::Str(
+                            "AtprotoPersonalDataServer".to_owned(),
+                        ),
+                    ),
+                    (
+                        "endpoint".to_owned(),
+                        necoherence::exact_json::JsonValue::Str(intent.pds_endpoint.clone()),
+                    ),
+                ]),
+            )]),
+        ),
+        ("prev".to_owned(), necoherence::exact_json::JsonValue::Null),
+        (
+            "sig".to_owned(),
+            necoherence::exact_json::JsonValue::Str(intent.signature.clone()),
+        ),
+    ]);
+    neco_atproto_identity::plc::SignedPlcOperation::decode_genesis(exact, "pds-pending-genesis")
 }
 
 #[derive(Clone)]
 pub struct PersistentStateStore {
-    metadata: Arc<dyn PdsMetadataStore>,
-    blobs: Arc<dyn BlobStore>,
-    events: Arc<dyn EventLogStore>,
+    metadata_read: Arc<dyn PdsMetadataRead>,
+    metadata_write: Arc<dyn PdsMetadataWrite>,
+    blobs_read: Arc<dyn BlobRead>,
+    blobs_write: Arc<dyn BlobWrite>,
     blocks: SharedBlockStore,
     directory: Option<PathBuf>,
 }
@@ -1428,93 +1767,132 @@ impl std::fmt::Debug for PersistentStateStore {
 
 impl PersistentStateStore {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, PersistenceFailure> {
-        let directory = directory.as_ref().to_path_buf();
-        fs::create_dir_all(&directory).map_err(|err| {
+        let directory = directory.as_ref();
+        fs::create_dir_all(directory).map_err(|err| {
             PersistenceFailure::io_with_source(
                 "create storage directory",
                 directory.display().to_string(),
                 err,
             )
         })?;
-        reject_symlink(&directory)?;
-        let metadata: Arc<dyn PdsMetadataStore> = Arc::new(RedbMetadataStore::open(&directory)?);
-        let blobs: Arc<dyn BlobStore> = Arc::new(FsBlobStore::open(directory.join("blobs"))?);
-        let events: Arc<dyn EventLogStore> =
-            Arc::new(FileEventLogStore::open(directory.join("events"))?);
-        let blocks = SharedBlockStore::open_file(directory.join("repository-blocks"))?;
-        let mut store = Self {
-            metadata,
-            blobs,
-            events,
-            blocks,
-            directory: Some(directory.clone()),
-        };
-        store.ensure_event_generation(&directory)?;
-        store.recover()?;
-        Ok(store)
+        reject_symlink(directory)?;
+        let redb =
+            Arc::new(RedbMetadataStore::open(directory).map_err(PersistenceFailure::from_storage)?);
+        Self::open_from_redb(directory, redb)
     }
 
-    pub fn in_memory() -> Self {
-        let generation = new_event_generation_identity(Path::new("memory"))
-            .unwrap_or_else(|_| "memory-generation-v1".to_owned());
-        let metadata: Arc<dyn PdsMetadataStore> =
-            Arc::new(MemoryMetadataStore::with_generation(generation));
-        let blobs: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
-        let events: Arc<dyn EventLogStore> = Arc::new(MemoryEventLogStore::new());
+    pub(crate) fn open_from_redb(
+        directory: impl AsRef<Path>,
+        redb: Arc<RedbMetadataStore>,
+    ) -> Result<Self, PersistenceFailure> {
+        let directory = directory.as_ref().to_path_buf();
+        let fs_blobs = Arc::new(
+            FsBlobStore::open(directory.join("blobs")).map_err(PersistenceFailure::from_storage)?,
+        );
+        let blocks = SharedBlockStore::open_file(directory.join("repository-blocks"))?;
+        let metadata_read: Arc<dyn PdsMetadataRead> = Arc::clone(&redb) as Arc<dyn PdsMetadataRead>;
+        let metadata_write: Arc<dyn PdsMetadataWrite> = redb;
+        let blobs_read: Arc<dyn BlobRead> = Arc::clone(&fs_blobs) as Arc<dyn BlobRead>;
+        let blobs_write: Arc<dyn BlobWrite> = fs_blobs;
+        Ok(Self {
+            metadata_read,
+            metadata_write,
+            blobs_read,
+            blobs_write,
+            blocks,
+            directory: Some(directory),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self, PersistenceFailure> {
+        let generation = new_event_generation_identity(Path::new("memory"))?;
+        let mem_meta = Arc::new(MemoryMetadataStore::with_generation(generation));
+        let mem_blobs = Arc::new(MemoryBlobStore::new());
         let blocks = SharedBlockStore::in_memory();
-        Self {
-            metadata,
-            blobs,
-            events,
+        let metadata_read: Arc<dyn PdsMetadataRead> =
+            Arc::clone(&mem_meta) as Arc<dyn PdsMetadataRead>;
+        let metadata_write: Arc<dyn PdsMetadataWrite> = mem_meta;
+        let blobs_read: Arc<dyn BlobRead> = Arc::clone(&mem_blobs) as Arc<dyn BlobRead>;
+        let blobs_write: Arc<dyn BlobWrite> = mem_blobs;
+        Ok(Self {
+            metadata_read,
+            metadata_write,
+            blobs_read,
+            blobs_write,
             blocks,
             directory: None,
-        }
+        })
     }
 
-    pub fn from_parts(
-        metadata: Arc<dyn PdsMetadataStore>,
-        blobs: Arc<dyn BlobStore>,
-        events: Arc<dyn EventLogStore>,
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        metadata_write: Arc<dyn PdsMetadataWrite>,
+        blobs_write: Arc<dyn BlobWrite>,
         blocks: SharedBlockStore,
     ) -> Result<Self, PersistenceFailure> {
-        let mut store = Self {
-            metadata,
-            blobs,
-            events,
+        let metadata_read: Arc<dyn PdsMetadataRead> =
+            Arc::clone(&metadata_write) as Arc<dyn PdsMetadataRead>;
+        let blobs_read: Arc<dyn BlobRead> = Arc::clone(&blobs_write) as Arc<dyn BlobRead>;
+        let store = Self {
+            metadata_read,
+            metadata_write,
+            blobs_read,
+            blobs_write,
             blocks,
             directory: None,
         };
         store.ensure_event_generation(Path::new("memory"))?;
-        store.recover()?;
         Ok(store)
     }
 
+    #[cfg(test)]
     fn ensure_event_generation(&self, label: &Path) -> Result<(), PersistenceFailure> {
-        let current = self.metadata.event_generation_identity()?;
+        let current = self
+            .metadata_read
+            .event_generation_identity()
+            .map_err(PersistenceFailure::from_storage)?;
         if current.is_empty() {
             let generation = match self.list_events_since(0, 1)?.into_iter().next() {
                 Some(event) => event.generation_identity().to_owned(),
                 None => new_event_generation_identity(label)?,
             };
-            self.metadata.set_event_generation_identity(&generation)?;
+            self.metadata_write
+                .set_event_generation_identity(&generation)
+                .map_err(PersistenceFailure::from_storage)?;
         }
         Ok(())
     }
 
-    pub fn metadata(&self) -> &Arc<dyn PdsMetadataStore> {
-        &self.metadata
+    pub fn metadata(&self) -> &Arc<dyn PdsMetadataRead> {
+        &self.metadata_read
     }
 
-    pub fn blobs(&self) -> &Arc<dyn BlobStore> {
-        &self.blobs
+    pub(crate) fn metadata_read(&self) -> &Arc<dyn PdsMetadataRead> {
+        &self.metadata_read
     }
 
-    pub fn events(&self) -> &Arc<dyn EventLogStore> {
-        &self.events
+    pub(crate) fn metadata_write(&self) -> &Arc<dyn PdsMetadataWrite> {
+        &self.metadata_write
     }
 
-    pub fn blocks(&self) -> &SharedBlockStore {
+    pub fn blobs(&self) -> &Arc<dyn BlobRead> {
+        &self.blobs_read
+    }
+
+    pub(crate) fn blobs_read(&self) -> &Arc<dyn BlobRead> {
+        &self.blobs_read
+    }
+
+    pub fn blocks(&self) -> BlockReader {
+        self.block_reader()
+    }
+
+    pub(crate) fn shared_blocks(&self) -> &SharedBlockStore {
         &self.blocks
+    }
+
+    pub fn block_reader(&self) -> BlockReader {
+        BlockReader::new(self.blocks.clone())
     }
 
     pub fn directory(&self) -> Option<&Path> {
@@ -1526,118 +1904,72 @@ impl PersistentStateStore {
     }
 
     pub fn schema_version(&self) -> Result<u32, PersistenceFailure> {
-        Ok(self.metadata.schema_version()?)
+        self.metadata_read
+            .schema_version()
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn event_generation_identity(&self) -> Result<String, PersistenceFailure> {
-        Ok(self.metadata.event_generation_identity()?)
+        self.metadata_read
+            .event_generation_identity()
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn read_metrics(&self) -> StorageReadMetrics {
-        self.metadata.read_metrics()
+        self.metadata_read.read_metrics()
     }
 
     pub fn inspect_stats(&self) -> Result<MetadataTableStats, PersistenceFailure> {
-        Ok(self.metadata.inspect_stats()?)
+        self.metadata_read
+            .inspect_stats()
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn get_account(&self, did: &str) -> Result<Option<Vec<u8>>, PersistenceFailure> {
-        Ok(self.metadata.get_kv(TABLE_ACCOUNTS, did)?)
-    }
-
-    pub fn put_account(
-        &self,
-        did: &str,
-        handle: &str,
-        bytes: &[u8],
-    ) -> Result<(), PersistenceFailure> {
-        self.metadata.put_account_with_handle(did, handle, bytes)?;
-        Ok(())
-    }
-
-    pub fn delete_account(&self, did: &str, handle: &str) -> Result<(), PersistenceFailure> {
-        self.metadata.delete_account_with_handle(did, handle)?;
-        Ok(())
+        self.metadata_read
+            .get_kv(TABLE_ACCOUNTS, did)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn all_accounts(&self) -> Result<Vec<(String, Vec<u8>)>, PersistenceFailure> {
-        Ok(self.metadata.list_kv(TABLE_ACCOUNTS)?)
+        self.metadata_read
+            .list_kv(TABLE_ACCOUNTS)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn resolve_handle(&self, handle: &str) -> Result<Option<String>, PersistenceFailure> {
-        Ok(self.metadata.resolve_handle(handle)?)
+        self.metadata_read
+            .resolve_handle(handle)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn get_session(&self, token_hash: &str) -> Result<Option<Vec<u8>>, PersistenceFailure> {
-        Ok(self.metadata.get_kv(TABLE_SESSIONS, token_hash)?)
-    }
-
-    pub fn put_session(&self, token_hash: &str, bytes: &[u8]) -> Result<(), PersistenceFailure> {
-        let did = extract_session_did(bytes);
-        if let Some(did) = did {
-            self.metadata.put_session_for_did(&did, token_hash, bytes)?;
-        } else {
-            self.metadata.put_kv(TABLE_SESSIONS, token_hash, bytes)?;
-        }
-        Ok(())
-    }
-
-    pub fn put_session_pair(
-        &self,
-        first_hash: &str,
-        first: &[u8],
-        second_hash: &str,
-        second: &[u8],
-    ) -> Result<(), PersistenceFailure> {
-        let mut ops = vec![
-            MetadataBatchOp::Put {
-                table: TABLE_SESSIONS,
-                key: first_hash.to_owned(),
-                value: first.to_vec(),
-            },
-            MetadataBatchOp::Put {
-                table: TABLE_SESSIONS,
-                key: second_hash.to_owned(),
-                value: second.to_vec(),
-            },
-        ];
-        if let Some(did) = extract_session_did(first) {
-            ops.push(MetadataBatchOp::PutSessionIndex {
-                did,
-                token_hash: first_hash.to_owned(),
-            });
-        }
-        if let Some(did) = extract_session_did(second) {
-            ops.push(MetadataBatchOp::PutSessionIndex {
-                did,
-                token_hash: second_hash.to_owned(),
-            });
-        }
-        self.metadata.apply_batch(&ops)?;
-        Ok(())
-    }
-
-    pub fn delete_session(&self, token_hash: &str) -> Result<(), PersistenceFailure> {
-        self.metadata.delete_session(token_hash)?;
-        Ok(())
-    }
-
-    pub fn delete_sessions_for_did(&self, did: &str) -> Result<usize, PersistenceFailure> {
-        Ok(self.metadata.delete_sessions_for_did(did)?)
+        self.metadata_read
+            .get_kv(TABLE_SESSIONS, token_hash)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn session_hashes_for_did(&self, did: &str) -> Result<Vec<String>, PersistenceFailure> {
-        Ok(self.metadata.list_session_hashes_for_did(did)?)
+        self.metadata_read
+            .list_session_hashes_for_did(did)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn sessions_for_did(
         &self,
         did: &str,
     ) -> Result<BTreeMap<String, Vec<u8>>, PersistenceFailure> {
-        let hashes = self.metadata.list_session_hashes_for_did(did)?;
+        let hashes = self
+            .metadata_read
+            .list_session_hashes_for_did(did)
+            .map_err(PersistenceFailure::from_storage)?;
         let mut out = BTreeMap::new();
         for hash in hashes {
-            if let Some(bytes) = self.metadata.get_kv(TABLE_SESSIONS, &hash)? {
+            if let Some(bytes) = self
+                .metadata_read
+                .get_kv(TABLE_SESSIONS, &hash)
+                .map_err(PersistenceFailure::from_storage)?
+            {
                 out.insert(hash, bytes);
             }
         }
@@ -1645,54 +1977,42 @@ impl PersistentStateStore {
     }
 
     pub fn get_preferences(&self, did: &str) -> Result<Option<Vec<u8>>, PersistenceFailure> {
-        Ok(self.metadata.get_kv(TABLE_ACCOUNT_PREFERENCES, did)?)
-    }
-
-    pub fn put_preferences(&self, did: &str, bytes: &[u8]) -> Result<(), PersistenceFailure> {
-        self.metadata
-            .put_kv(TABLE_ACCOUNT_PREFERENCES, did, bytes)?;
-        Ok(())
+        self.metadata_read
+            .get_kv(TABLE_ACCOUNT_PREFERENCES, did)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn get_repo_head(&self, did: &str) -> Result<Option<RepoHead>, PersistenceFailure> {
         self.get_json(TABLE_REPO_HEADS, did, "decode repo head")
     }
 
-    pub fn put_repo_head(&self, did: &str, head: &RepoHead) -> Result<(), PersistenceFailure> {
-        self.put_json(TABLE_REPO_HEADS, did, head, "encode repo head")
-    }
-
     pub fn all_repo_heads(&self) -> Result<BTreeMap<String, RepoHead>, PersistenceFailure> {
         self.list_json_map(TABLE_REPO_HEADS, "decode repo head")
     }
 
-    pub fn put_blob(
-        &self,
-        cid: &str,
-        data: &[u8],
-        mime: Option<&str>,
-    ) -> Result<(), PersistenceFailure> {
-        self.blobs.put_blob(cid, data)?;
-        let meta = BlobMeta {
-            cid: cid.to_owned(),
-            mime: mime.unwrap_or("application/octet-stream").to_owned(),
-            size: data.len() as u64,
-        };
-        self.put_json(TABLE_BLOB_META, cid, &meta, "encode blob meta")
+    pub(crate) fn put_blob(&self, cid: &str, data: &[u8]) -> Result<(), PersistenceFailure> {
+        self.blobs_write
+            .put_blob(cid, data)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn get_blob(&self, cid: &str) -> Result<Option<Vec<u8>>, PersistenceFailure> {
-        Ok(self.blobs.get_blob(cid)?)
+        self.blobs_read
+            .get_blob(cid)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn has_blob(&self, cid: &str) -> Result<bool, PersistenceFailure> {
-        Ok(self.blobs.has_blob(cid)?)
+        self.blobs_read
+            .has_blob(cid)
+            .map_err(PersistenceFailure::from_storage)
     }
 
-    pub fn delete_blob(&self, cid: &str) -> Result<(), PersistenceFailure> {
-        self.blobs.delete_blob(cid)?;
-        self.metadata.delete_kv(TABLE_BLOB_META, cid)?;
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn delete_blob(&self, cid: &str) -> Result<(), PersistenceFailure> {
+        self.blobs_write
+            .delete_blob(cid)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn get_notifications(
@@ -1704,24 +2024,6 @@ impl PersistentStateStore {
             .unwrap_or_default())
     }
 
-    pub fn append_notifications(
-        &self,
-        recipient_did: &str,
-        items: &[StoredNotification],
-    ) -> Result<(), PersistenceFailure> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let mut existing = self.get_notifications(recipient_did)?;
-        existing.extend_from_slice(items);
-        self.put_json(
-            TABLE_NOTIFICATIONS,
-            recipient_did,
-            &existing,
-            "encode notifications",
-        )
-    }
-
     pub fn get_inactive_import_candidate(
         &self,
         did: &str,
@@ -1730,19 +2032,6 @@ impl PersistentStateStore {
             TABLE_INACTIVE_IMPORT_CANDIDATES,
             did,
             "decode inactive import candidate",
-        )
-    }
-
-    pub fn put_inactive_import_candidate(
-        &self,
-        did: &str,
-        candidate: &crate::inactive_import::InactiveImportCandidate,
-    ) -> Result<(), PersistenceFailure> {
-        self.put_json(
-            TABLE_INACTIVE_IMPORT_CANDIDATES,
-            did,
-            candidate,
-            "encode inactive import candidate",
         )
     }
 
@@ -1758,24 +2047,15 @@ impl PersistentStateStore {
         )
     }
 
-    pub fn put_missing_blob_snapshot(
-        &self,
-        did: &str,
-        snapshot: &crate::inactive_import::MissingBlobInventorySnapshot,
-    ) -> Result<(), PersistenceFailure> {
-        self.put_json(
-            TABLE_MISSING_BLOB_SNAPSHOTS,
-            did,
-            snapshot,
-            "encode missing blob snapshot",
-        )
-    }
-
     pub fn get_signing_key_reference(
         &self,
         did: &str,
     ) -> Result<Option<String>, PersistenceFailure> {
-        let Some(bytes) = self.metadata.get_kv(TABLE_SIGNING_KEY_REFS, did)? else {
+        let Some(bytes) = self
+            .metadata_read
+            .get_kv(TABLE_SIGNING_KEY_REFS, did)
+            .map_err(PersistenceFailure::from_storage)?
+        else {
             return Ok(None);
         };
         String::from_utf8(bytes).map(Some).map_err(|err| {
@@ -1783,21 +2063,15 @@ impl PersistentStateStore {
         })
     }
 
-    pub fn put_signing_key_reference(
-        &self,
-        did: &str,
-        key_ref: &str,
-    ) -> Result<(), PersistenceFailure> {
-        self.metadata
-            .put_kv(TABLE_SIGNING_KEY_REFS, did, key_ref.as_bytes())?;
-        Ok(())
-    }
-
     pub fn all_signing_key_references(
         &self,
     ) -> Result<BTreeMap<String, String>, PersistenceFailure> {
         let mut out = BTreeMap::new();
-        for (k, v) in self.metadata.list_kv(TABLE_SIGNING_KEY_REFS)? {
+        for (k, v) in self
+            .metadata_read
+            .list_kv(TABLE_SIGNING_KEY_REFS)
+            .map_err(PersistenceFailure::from_storage)?
+        {
             let s = String::from_utf8(v).map_err(|err| {
                 PersistenceFailure::decode_with_source("decode signing key ref", &k, err)
             })?;
@@ -1810,24 +2084,18 @@ impl PersistentStateStore {
         &self,
         did: &str,
     ) -> Result<Option<Vec<u8>>, PersistenceFailure> {
-        Ok(self.metadata.get_kv(TABLE_DID_DOC_RECEIPTS, did)?)
-    }
-
-    pub fn put_did_document_receipt(
-        &self,
-        did: &str,
-        bytes: &[u8],
-    ) -> Result<(), PersistenceFailure> {
-        self.metadata.put_kv(TABLE_DID_DOC_RECEIPTS, did, bytes)?;
-        Ok(())
+        self.metadata_read
+            .get_kv(TABLE_DID_DOC_RECEIPTS, did)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn all_did_document_receipts(
         &self,
     ) -> Result<BTreeMap<String, Vec<u8>>, PersistenceFailure> {
         Ok(self
-            .metadata
-            .list_kv(TABLE_DID_DOC_RECEIPTS)?
+            .metadata_read
+            .list_kv(TABLE_DID_DOC_RECEIPTS)
+            .map_err(PersistenceFailure::from_storage)?
             .into_iter()
             .collect())
     }
@@ -1841,25 +2109,6 @@ impl PersistentStateStore {
             handle,
             "decode pending plc genesis",
         )
-    }
-
-    pub fn put_pending_plc_genesis(
-        &self,
-        intent: &PendingPlcGenesis,
-    ) -> Result<(), PersistenceFailure> {
-        let account_exists = self.get_account(&intent.did)?.is_some();
-        validate_pending_plc_genesis(&intent.handle, intent, account_exists)?;
-        self.put_json(
-            TABLE_PENDING_PLC_GENESES,
-            &intent.handle,
-            intent,
-            "encode pending plc genesis",
-        )
-    }
-
-    pub fn delete_pending_plc_genesis(&self, handle: &str) -> Result<(), PersistenceFailure> {
-        self.metadata.delete_kv(TABLE_PENDING_PLC_GENESES, handle)?;
-        Ok(())
     }
 
     pub fn all_pending_plc_geneses(&self) -> Result<Vec<PendingPlcGenesis>, PersistenceFailure> {
@@ -1879,29 +2128,22 @@ impl PersistentStateStore {
         self.get_json(TABLE_PENDING_PLC_UPDATES, did, "decode pending plc update")
     }
 
-    pub fn put_pending_plc_update(
-        &self,
-        pending: &PendingPlcUpdate,
-    ) -> Result<(), PersistenceFailure> {
-        let account_exists = self.get_account(&pending.did)?.is_some();
-        validate_pending_plc_update(&pending.did, pending, account_exists)?;
-        self.put_json(
-            TABLE_PENDING_PLC_UPDATES,
-            &pending.did,
-            pending,
-            "encode pending plc update",
-        )
-    }
-
-    pub fn delete_pending_plc_update(&self, did: &str) -> Result<(), PersistenceFailure> {
-        self.metadata.delete_kv(TABLE_PENDING_PLC_UPDATES, did)?;
-        Ok(())
-    }
-
     pub fn all_pending_plc_updates(
         &self,
     ) -> Result<BTreeMap<String, PendingPlcUpdate>, PersistenceFailure> {
         self.list_json_map(TABLE_PENDING_PLC_UPDATES, "decode pending plc update")
+    }
+
+    pub fn all_plc_genesis_rejections(
+        &self,
+    ) -> Result<Vec<PlcGenesisRejection>, PersistenceFailure> {
+        Ok(self
+            .list_json_map::<PlcGenesisRejection>(
+                TABLE_PLC_GENESIS_REJECTIONS,
+                "decode plc genesis rejection",
+            )?
+            .into_values()
+            .collect())
     }
 
     pub fn get_repository_retention(
@@ -1911,38 +2153,8 @@ impl PersistentStateStore {
         self.get_json(TABLE_REPO_RETENTION, did, "decode repository retention")
     }
 
-    pub fn put_repository_retention(
-        &self,
-        did: &str,
-        retention: &RepositoryRetention,
-    ) -> Result<(), PersistenceFailure> {
-        self.put_json(
-            TABLE_REPO_RETENTION,
-            did,
-            retention,
-            "encode repository retention",
-        )
-    }
-
     pub fn get_repo_journal(&self) -> Result<Option<RepoTransactionJournal>, PersistenceFailure> {
         self.get_json(TABLE_JOURNALS, JOURNAL_KEY_REPO, "decode repo journal")
-    }
-
-    pub fn put_repo_journal(
-        &self,
-        journal: &RepoTransactionJournal,
-    ) -> Result<(), PersistenceFailure> {
-        self.put_json(
-            TABLE_JOURNALS,
-            JOURNAL_KEY_REPO,
-            journal,
-            "encode repo journal",
-        )
-    }
-
-    pub fn delete_repo_journal(&self) -> Result<(), PersistenceFailure> {
-        self.metadata.delete_kv(TABLE_JOURNALS, JOURNAL_KEY_REPO)?;
-        Ok(())
     }
 
     pub fn get_account_journal(
@@ -1953,24 +2165,6 @@ impl PersistentStateStore {
             JOURNAL_KEY_ACCOUNT,
             "decode account journal",
         )
-    }
-
-    pub fn put_account_journal(
-        &self,
-        journal: &AccountTransitionJournal,
-    ) -> Result<(), PersistenceFailure> {
-        self.put_json(
-            TABLE_JOURNALS,
-            JOURNAL_KEY_ACCOUNT,
-            journal,
-            "encode account journal",
-        )
-    }
-
-    pub fn delete_account_journal(&self) -> Result<(), PersistenceFailure> {
-        self.metadata
-            .delete_kv(TABLE_JOURNALS, JOURNAL_KEY_ACCOUNT)?;
-        Ok(())
     }
 
     pub fn get_account_transition_receipt(
@@ -2005,28 +2199,6 @@ impl PersistentStateStore {
         )
     }
 
-    pub fn put_account_deletion_token(
-        &self,
-        did: &str,
-        token: &crate::account::EmailTokenRecord,
-    ) -> Result<(), PersistenceFailure> {
-        token.validate().map_err(|err| {
-            PersistenceFailure::decode("validate deletion token", did, err.to_string())
-        })?;
-        self.put_json(
-            TABLE_ACCOUNT_DELETION_TOKENS,
-            did,
-            token,
-            "encode account deletion token",
-        )
-    }
-
-    pub fn delete_account_deletion_token(&self, did: &str) -> Result<(), PersistenceFailure> {
-        self.metadata
-            .delete_kv(TABLE_ACCOUNT_DELETION_TOKENS, did)?;
-        Ok(())
-    }
-
     pub fn get_plc_operation_token(
         &self,
         did: &str,
@@ -2035,22 +2207,6 @@ impl PersistentStateStore {
             TABLE_PLC_OPERATION_TOKENS,
             did,
             "decode plc operation token",
-        )
-    }
-
-    pub fn put_plc_operation_token(
-        &self,
-        did: &str,
-        token: &crate::account::EmailTokenRecord,
-    ) -> Result<(), PersistenceFailure> {
-        token.validate().map_err(|err| {
-            PersistenceFailure::decode("validate plc token", did, err.to_string())
-        })?;
-        self.put_json(
-            TABLE_PLC_OPERATION_TOKENS,
-            did,
-            token,
-            "encode plc operation token",
         )
     }
 
@@ -2085,68 +2241,41 @@ impl PersistentStateStore {
         )
     }
 
-    pub fn put_hosting_action_receipt(
-        &self,
-        id: &str,
-        receipt: &crate::hosting::HostingActionReceipt,
-    ) -> Result<(), PersistenceFailure> {
-        receipt.validate().map_err(|_| {
-            PersistenceFailure::decode(
-                "validate hosting action receipt",
-                id,
-                "hosting action receipt is invalid",
-            )
-        })?;
-        if receipt.action_identity() != id {
-            return Err(PersistenceFailure::decode(
-                "validate hosting action receipt",
-                id,
-                "hosting action receipt key differs from its Identity",
-            ));
-        }
-        self.put_json(
-            TABLE_HOSTING_ACTION_RECEIPTS,
-            id,
-            receipt,
-            "encode hosting action receipt",
-        )
-    }
-
-    pub fn append_event(&self, event: &DurableEvent) -> Result<(), PersistenceFailure> {
-        event.validate()?;
-        let identity = event
-            .identity()
-            .map_err(PersistenceFailure::EventIdentity)?;
-        let bytes = serde_json::to_vec(event).map_err(|err| {
-            PersistenceFailure::decode_with_source("encode event", &identity, err)
-        })?;
-        self.events
-            .append_event(event.cursor(), &identity, &bytes)?;
-        self.metadata
-            .put_event_identity_index(&identity, event.cursor())?;
-        Ok(())
-    }
-
     pub fn find_event(&self, identity: &str) -> Result<Option<DurableEvent>, PersistenceFailure> {
-        let Some(seq) = self.metadata.lookup_event_seq_by_identity(identity)? else {
+        self.metadata_read
+            .find_event(identity)
+            .map_err(PersistenceFailure::from_storage)
+    }
+
+    #[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    pub fn find_event_by_intent(
+        &self,
+        intent_id: &str,
+        did: &str,
+        kind: &str,
+    ) -> Result<Option<DurableEvent>, PersistenceFailure> {
+        let key = intent_event_identity_key(intent_id, did, kind);
+        let Some(event) = self.find_event(&key)? else {
             return Ok(None);
         };
-        let Some(bytes) = self.events.get_event_by_seq(seq)? else {
-            return Ok(None);
-        };
-        let event: DurableEvent = serde_json::from_slice(&bytes)
-            .map_err(|err| PersistenceFailure::decode_with_source("decode event", identity, err))?;
-        Ok(Some(event))
+        if event.creation_intent_id() == Some(intent_id)
+            && event.kind() == kind
+            && event
+                .coverage()
+                .repositories()
+                .iter()
+                .any(|entry| entry == did)
+        {
+            Ok(Some(event))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn get_event_by_seq(&self, seq: u64) -> Result<Option<DurableEvent>, PersistenceFailure> {
-        let Some(bytes) = self.events.get_event_by_seq(seq)? else {
-            return Ok(None);
-        };
-        let event: DurableEvent = serde_json::from_slice(&bytes).map_err(|err| {
-            PersistenceFailure::decode_with_source("decode event", seq.to_string(), err)
-        })?;
-        Ok(Some(event))
+        self.metadata_read
+            .get_event_by_seq(seq)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn list_events_since(
@@ -2154,35 +2283,28 @@ impl PersistentStateStore {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<DurableEvent>, PersistenceFailure> {
-        let raw = self.events.list_events_since(after_seq, limit)?;
-        raw.into_iter()
-            .map(|bytes| {
-                serde_json::from_slice(&bytes).map_err(|err| {
-                    PersistenceFailure::decode_with_source(
-                        "decode event",
-                        after_seq.to_string(),
-                        err,
-                    )
-                })
-            })
-            .collect()
+        self.metadata_read
+            .list_events_since(after_seq, limit)
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn all_events(&self) -> Result<Vec<DurableEvent>, PersistenceFailure> {
-        let raw = self.events.all_events()?;
-        raw.into_iter()
-            .map(|bytes| {
-                serde_json::from_slice(&bytes)
-                    .map_err(|err| PersistenceFailure::decode_with_source("decode event", "*", err))
-            })
-            .collect()
+        self.metadata_read
+            .all_events()
+            .map_err(PersistenceFailure::from_storage)
     }
 
     pub fn last_event_seq(&self) -> Result<u64, PersistenceFailure> {
-        Ok(self.events.last_seq()?)
+        self.metadata_read
+            .last_seq()
+            .map_err(PersistenceFailure::from_storage)
     }
 
-    pub fn write_block(&self, cid: &str, block: &StoredBlock) -> Result<(), PersistenceFailure> {
+    pub(crate) fn write_block(
+        &self,
+        cid: &str,
+        block: &StoredBlock,
+    ) -> Result<(), PersistenceFailure> {
         validate_block(cid, block)?;
         let parsed = Cid::new(cid)
             .map_err(|err| PersistenceFailure::decode_with_source("parse block cid", cid, err))?;
@@ -2200,242 +2322,22 @@ impl PersistentStateStore {
             .map_err(|err| PersistenceFailure::io_with_source("read block", cid, err))
     }
 
-    pub fn recover(&mut self) -> Result<(), PersistenceFailure> {
-        if let Some(journal) = self.get_repo_journal()? {
-            journal.validate_with_stores(&self.blocks, self.blobs.as_ref())?;
-            validate_head_local(&journal.did, &journal.new_head, &self.blocks)?;
-            verify_durable_repository_event(&journal.event, &self.blocks)?;
-            let current_head = self.get_repo_head(&journal.did)?;
-            let old_matches = current_head.as_ref() == journal.old_head.as_ref();
-            let new_matches = current_head.as_ref() == Some(&journal.new_head);
-            let event_identity = journal
-                .event
-                .identity()
-                .map_err(PersistenceFailure::EventIdentity)?;
-            let event_present = self.find_event(&event_identity)?.is_some();
-            let stage_matches = match journal.stage {
-                JournalStage::Prepared => old_matches && !event_present,
-                JournalStage::Published => new_matches,
-                JournalStage::EventAppended => new_matches && event_present,
-            };
-            if !stage_matches {
-                return Err(PersistenceFailure::InconsistentJournal(
-                    "journal stage differs from published head or event".to_owned(),
-                ));
-            }
-            if !event_present {
-                self.append_event(&journal.event)?;
-            }
-            let mut retention = self
-                .get_repository_retention(&journal.did)?
-                .ok_or_else(|| {
-                    PersistenceFailure::InconsistentJournal(
-                        "prepared transaction retention is absent".to_owned(),
-                    )
-                })?;
-            let mut completion_journal = journal.clone();
-            completion_journal.stage = JournalStage::EventAppended;
-            if !retention
-                .complete_repository_transaction(&completion_journal)
-                .map_err(PersistenceFailure::EventIdentity)?
-            {
-                return Err(PersistenceFailure::InconsistentJournal(
-                    "repository recovery completion observation is inconsistent".to_owned(),
-                ));
-            }
-            let mut ops = Vec::new();
-            for (recipient_did, values) in &journal.notifications {
-                let mut existing = self.get_notifications(recipient_did)?;
-                for item in values {
-                    if !existing.iter().any(|e| e.identity() == item.identity()) {
-                        existing.push(item.clone());
-                    }
-                }
-                let encoded = serde_json::to_vec(&existing).map_err(|err| {
-                    PersistenceFailure::decode_with_source(
-                        "encode notifications",
-                        recipient_did,
-                        err,
-                    )
-                })?;
-                ops.push(MetadataBatchOp::Put {
-                    table: TABLE_NOTIFICATIONS,
-                    key: recipient_did.clone(),
-                    value: encoded,
-                });
-            }
-            let head_bytes = serde_json::to_vec(&journal.new_head).map_err(|err| {
-                PersistenceFailure::decode_with_source("encode repo head", &journal.did, err)
-            })?;
-            ops.push(MetadataBatchOp::Put {
-                table: TABLE_REPO_HEADS,
-                key: journal.did.clone(),
-                value: head_bytes,
-            });
-            let retention_bytes = serde_json::to_vec(&retention).map_err(|err| {
-                PersistenceFailure::decode_with_source(
-                    "encode repository retention",
-                    &journal.did,
-                    err,
-                )
-            })?;
-            ops.push(MetadataBatchOp::Put {
-                table: TABLE_REPO_RETENTION,
-                key: journal.did.clone(),
-                value: retention_bytes,
-            });
-            ops.push(MetadataBatchOp::Delete {
-                table: TABLE_JOURNALS,
-                key: JOURNAL_KEY_REPO.to_owned(),
-            });
-            self.metadata.apply_batch(&ops)?;
-        }
-        if let Some(journal) = self.get_account_journal()? {
-            journal.validate()?;
-            let account_published =
-                self.get_account(journal.did())?.as_deref() == Some(journal.account_bytes());
-            let mut event_published = true;
-            for journal_event in journal.events() {
-                let id = journal_event
-                    .identity()
-                    .map_err(PersistenceFailure::EventIdentity)?;
-                if self.find_event(&id)?.is_none() {
-                    event_published = false;
-                    break;
-                }
-            }
-            let valid_stage = match journal.stage() {
-                AccountJournalStage::Prepared => !account_published && !event_published,
-                AccountJournalStage::Published => account_published,
-            };
-            if !valid_stage {
-                return Err(PersistenceFailure::InconsistentJournal(
-                    "account journal stage differs from account or event".to_owned(),
-                ));
-            }
-            for event in journal.events() {
-                let id = event
-                    .identity()
-                    .map_err(PersistenceFailure::EventIdentity)?;
-                if self.find_event(&id)?.is_none() {
-                    self.append_event(event)?;
-                }
-            }
-            let handle = extract_account_handle(journal.account_bytes())?;
-            let old_handle = self
-                .get_account(journal.did())?
-                .and_then(|bytes| extract_account_handle(&bytes).ok());
-            let mut ops = Vec::new();
-            if let Some(old_handle) = old_handle {
-                if old_handle != handle {
-                    ops.push(MetadataBatchOp::DeleteHandleIndex {
-                        handle: old_handle,
-                        did: journal.did().to_owned(),
-                    });
-                }
-            }
-            ops.extend([
-                MetadataBatchOp::Put {
-                    table: TABLE_ACCOUNTS,
-                    key: journal.did().to_owned(),
-                    value: journal.account_bytes().to_vec(),
-                },
-                MetadataBatchOp::PutHandleIndex {
-                    handle,
-                    did: journal.did().to_owned(),
-                },
-                MetadataBatchOp::Put {
-                    table: TABLE_DID_DOC_RECEIPTS,
-                    key: journal.did().to_owned(),
-                    value: journal.authority_receipt().to_vec(),
-                },
-                MetadataBatchOp::Put {
-                    table: TABLE_ACCOUNT_TRANSITION_RECEIPTS,
-                    key: journal.receipt().request_identity().to_owned(),
-                    value: serde_json::to_vec(journal.receipt()).map_err(|err| {
-                        PersistenceFailure::decode_with_source(
-                            "encode account transition receipt",
-                            journal.did(),
-                            err,
-                        )
-                    })?,
-                },
-                MetadataBatchOp::Delete {
-                    table: TABLE_JOURNALS,
-                    key: JOURNAL_KEY_ACCOUNT.to_owned(),
-                },
-            ]);
-            for (session_key, _) in journal.revoked_sessions() {
-                ops.push(MetadataBatchOp::Delete {
-                    table: TABLE_SESSIONS,
-                    key: session_key.to_owned(),
-                });
-                ops.push(MetadataBatchOp::DeleteSessionIndex {
-                    did: journal.did().to_owned(),
-                    token_hash: session_key.to_owned(),
-                });
-            }
-            for token_key in journal.revoked_oauth_tokens() {
-                ops.push(MetadataBatchOp::Delete {
-                    table: TABLE_OAUTH_TOKENS,
-                    key: token_key.clone(),
-                });
-            }
-            for code_key in journal.revoked_oauth_auth_codes() {
-                ops.push(MetadataBatchOp::Delete {
-                    table: TABLE_OAUTH_AUTH_CODES,
-                    key: code_key.clone(),
-                });
-            }
-            if journal.deletion_token_identity().is_some() {
-                ops.push(MetadataBatchOp::Delete {
-                    table: TABLE_ACCOUNT_DELETION_TOKENS,
-                    key: journal.did().to_owned(),
-                });
-            }
-            if let Some(receipt) = journal.activation_receipt() {
-                ops.push(MetadataBatchOp::Put {
-                    table: TABLE_ACTIVATION_EVENT_RECEIPTS,
-                    key: receipt.transition_request_identity().to_owned(),
-                    value: serde_json::to_vec(receipt).map_err(|err| {
-                        PersistenceFailure::decode_with_source(
-                            "encode activation event receipt",
-                            receipt.transition_request_identity(),
-                            err,
-                        )
-                    })?,
-                });
-            }
-            self.metadata.apply_batch(&ops)?;
-        }
-        Ok(())
-    }
-
     fn get_json<T: for<'de> Deserialize<'de>>(
         &self,
         table: &'static str,
         key: &str,
         op: &'static str,
     ) -> Result<Option<T>, PersistenceFailure> {
-        let Some(bytes) = self.metadata.get_kv(table, key)? else {
+        let Some(bytes) = self
+            .metadata_read
+            .get_kv(table, key)
+            .map_err(PersistenceFailure::from_storage)?
+        else {
             return Ok(None);
         };
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|err| PersistenceFailure::decode_with_source(op, key, err))
-    }
-
-    fn put_json<T: Serialize>(
-        &self,
-        table: &'static str,
-        key: &str,
-        value: &T,
-        op: &'static str,
-    ) -> Result<(), PersistenceFailure> {
-        let bytes = serde_json::to_vec(value)
-            .map_err(|err| PersistenceFailure::decode_with_source(op, key, err))?;
-        self.metadata.put_kv(table, key, &bytes)?;
-        Ok(())
     }
 
     fn list_json_map<T: for<'de> Deserialize<'de>>(
@@ -2444,7 +2346,11 @@ impl PersistentStateStore {
         op: &'static str,
     ) -> Result<BTreeMap<String, T>, PersistenceFailure> {
         let mut out = BTreeMap::new();
-        for (key, bytes) in self.metadata.list_kv(table)? {
+        for (key, bytes) in self
+            .metadata_read
+            .list_kv(table)
+            .map_err(PersistenceFailure::from_storage)?
+        {
             let value = serde_json::from_slice(&bytes)
                 .map_err(|err| PersistenceFailure::decode_with_source(op, &key, err))?;
             out.insert(key, value);
@@ -2453,23 +2359,35 @@ impl PersistentStateStore {
     }
 }
 
-fn new_event_generation_identity(directory: &Path) -> Result<String, PersistenceFailure> {
+fn new_event_generation_identity_at(
+    directory: &Path,
+    now: std::time::SystemTime,
+) -> Result<String, PersistenceFailure> {
     static GENERATION_COUNTER: AtomicU64 = AtomicU64::new(1);
-    let now = std::time::SystemTime::now()
+    let now_nanos = now
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
+        .map_err(|cause| {
+            PersistenceFailure::EventIdentity(neco_atproto_sync::PdsEventFailure::Clock(cause))
+        })?
+        .as_nanos();
     let counter = GENERATION_COUNTER.fetch_add(1, Ordering::Relaxed);
     let source = format!(
         "persistent-store-generation-v1\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
         directory.display(),
         std::process::id(),
-        now,
+        now_nanos,
         counter
     );
     sha256_hex(source.as_bytes()).map_err(PersistenceFailure::Hash)
 }
 
-fn extract_session_did(bytes: &[u8]) -> Option<String> {
+pub(crate) fn new_event_generation_identity(
+    directory: &Path,
+) -> Result<String, PersistenceFailure> {
+    new_event_generation_identity_at(directory, std::time::SystemTime::now())
+}
+
+pub(crate) fn extract_session_did(bytes: &[u8]) -> Option<String> {
     crate::contracts::parse_exact_json_bytes(bytes)
         .ok()
         .and_then(|value| {
@@ -2482,7 +2400,7 @@ fn extract_session_did(bytes: &[u8]) -> Option<String> {
 
 pub(crate) fn extract_account_handle(bytes: &[u8]) -> Result<String, PersistenceFailure> {
     let value = crate::contracts::parse_exact_json_bytes(bytes).map_err(|err| {
-        PersistenceFailure::decode("decode account handle", "account", format!("{err:?}"))
+        PersistenceFailure::decode_with_source("decode account handle", "account", err)
     })?;
     value
         .get("handle")
@@ -2527,35 +2445,31 @@ pub(crate) fn validate_raw(cid: &str, bytes: &[u8]) -> Result<(), PersistenceFai
 }
 
 pub(crate) fn validate_account(did: &str, bytes: &[u8]) -> Result<(), PersistenceFailure> {
-    let value = crate::contracts::parse_exact_json_bytes(bytes).map_err(|error| {
-        PersistenceFailure::decode("validate account", did, format!("account: {error:?}"))
-    })?;
+    let value = crate::contracts::parse_exact_json_bytes(bytes)
+        .map_err(|error| PersistenceFailure::decode_with_source("validate account", did, error))?;
     let stored_did = value
         .get("did")
         .and_then(necoherence::exact_json::JsonValue::as_str)
         .ok_or_else(|| {
             PersistenceFailure::decode("validate account", did, "account DID is absent")
         })?;
-    if stored_did != did || neco_atproto_core::Did::new(stored_did).is_err() {
+    if stored_did != did {
         return Err(PersistenceFailure::decode(
             "validate account",
             did,
             "account DID is inconsistent",
         ));
     }
+    neco_atproto_core::Did::new(stored_did)
+        .map_err(|err| PersistenceFailure::decode_with_source("validate account", did, err))?;
     let handle = value
         .get("handle")
         .and_then(necoherence::exact_json::JsonValue::as_str)
         .ok_or_else(|| {
             PersistenceFailure::decode("validate account", did, "account handle is absent")
         })?;
-    if neco_atproto_core::Handle::new(handle).is_err() {
-        return Err(PersistenceFailure::decode(
-            "validate account",
-            did,
-            "account handle is invalid",
-        ));
-    }
+    neco_atproto_core::Handle::new(handle)
+        .map_err(|err| PersistenceFailure::decode_with_source("validate account", did, err))?;
     if value
         .get("passwordHash")
         .and_then(necoherence::exact_json::JsonValue::as_str)
@@ -2567,17 +2481,32 @@ pub(crate) fn validate_account(did: &str, bytes: &[u8]) -> Result<(), Persistenc
             "account password hash is absent",
         ));
     }
+    let indexed_at = value
+        .get("indexedAt")
+        .and_then(necoherence::exact_json::JsonValue::as_str)
+        .ok_or_else(|| {
+            PersistenceFailure::decode("validate account", did, "account indexedAt is absent")
+        })?;
+    neco_atproto_core::Datetime::new(indexed_at)
+        .map_err(|err| PersistenceFailure::decode_with_source("validate account", did, err))?;
     let serde_value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| PersistenceFailure::decode_with_source("validate account", did, error))?;
-    let availability: crate::account::AccountAvailability =
-        serde_json::from_value(serde_value.get("availability").cloned().ok_or_else(|| {
-            PersistenceFailure::decode("validate account", did, "account availability is absent")
-        })?)
+    let declaration: crate::account_lifecycle::AccountDeclaration = serde_json::from_value(
+        serde_value
+            .get("stateDeclaration")
+            .cloned()
+            .ok_or_else(|| {
+                PersistenceFailure::decode(
+                    "validate account",
+                    did,
+                    "account stateDeclaration is absent",
+                )
+            })?,
+    )
+    .map_err(|error| PersistenceFailure::decode_with_source("validate account", did, error))?;
+    let availability = crate::account_lifecycle::derive_availability(&declaration)
         .map_err(|error| PersistenceFailure::decode_with_source("validate account", did, error))?;
-    availability
-        .validate()
-        .map_err(|error| PersistenceFailure::decode("validate account", did, error.to_string()))?;
-    if availability.receipt().did() != did {
+    if declaration.did.as_str() != did || availability.receipt().did() != did {
         return Err(PersistenceFailure::decode(
             "validate account",
             did,
@@ -2594,7 +2523,7 @@ pub(crate) fn validate_account_authority_receipt(
 ) -> Result<(), PersistenceFailure> {
     let account = crate::signing::PersistentRepositoryAuthorityPort::decode_account(account_bytes)
         .map_err(|error| {
-            PersistenceFailure::decode("validate authority receipt", did, error.to_string())
+            PersistenceFailure::decode_with_source("validate authority receipt", did, error)
         })?;
     let receipt: serde_json::Value = serde_json::from_slice(receipt_bytes).map_err(|error| {
         PersistenceFailure::decode_with_source("validate authority receipt", did, error)
@@ -2612,15 +2541,26 @@ pub(crate) fn validate_account_authority_receipt(
                 )
             })
     };
-    if required_text("did")? != did
-        || required_text("keyIdentity")?.len() != 64
-        || neco_atproto_identity::did_key::parse_did_key(required_text("didKey")?).is_err()
-        || neco_atproto_core::Cid::new(required_text("documentRevision")?).is_err()
-        || neco_atproto_core::Cid::new(required_text("documentCid")?).is_err()
-        || receipt
-            .get("accountObservationRevision")
-            .and_then(serde_json::Value::as_u64)
-            != Some(account.availability.receipt().observation_revision())
+    if required_text("did")? != did || required_text("keyIdentity")?.len() != 64 {
+        return Err(PersistenceFailure::decode(
+            "validate authority receipt",
+            did,
+            "account authority receipt differs from account state",
+        ));
+    }
+    neco_atproto_identity::did_key::parse_did_key(required_text("didKey")?).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate authority receipt", did, err)
+    })?;
+    neco_atproto_core::Cid::new(required_text("documentRevision")?).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate authority receipt", did, err)
+    })?;
+    neco_atproto_core::Cid::new(required_text("documentCid")?).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate authority receipt", did, err)
+    })?;
+    if receipt
+        .get("accountObservationRevision")
+        .and_then(serde_json::Value::as_u64)
+        != Some(account.availability.receipt().observation_revision())
         || receipt
             .get("lifecycleRevision")
             .and_then(serde_json::Value::as_u64)
@@ -2637,7 +2577,7 @@ pub(crate) fn validate_account_authority_receipt(
 
 pub(crate) fn validate_session(bytes: &[u8]) -> Result<(), PersistenceFailure> {
     let value = crate::contracts::parse_exact_json_bytes(bytes).map_err(|error| {
-        PersistenceFailure::decode("validate session", "session", format!("session: {error:?}"))
+        PersistenceFailure::decode_with_source("validate session", "session", error)
     })?;
     let did = value
         .get("did")
@@ -2645,13 +2585,8 @@ pub(crate) fn validate_session(bytes: &[u8]) -> Result<(), PersistenceFailure> {
         .ok_or_else(|| {
             PersistenceFailure::decode("validate session", "session", "session DID is absent")
         })?;
-    if neco_atproto_core::Did::new(did).is_err() {
-        return Err(PersistenceFailure::decode(
-            "validate session",
-            did,
-            "session DID is invalid",
-        ));
-    }
+    neco_atproto_core::Did::new(did)
+        .map_err(|err| PersistenceFailure::decode_with_source("validate session", did, err))?;
     if value
         .get("pairedTokenHash")
         .and_then(necoherence::exact_json::JsonValue::as_str)
@@ -2671,14 +2606,40 @@ pub(crate) fn validate_pending_plc_genesis(
     intent: &PendingPlcGenesis,
     account_exists: bool,
 ) -> Result<(), PersistenceFailure> {
-    if handle != intent.handle
-        || neco_atproto_core::Handle::new(handle).is_err()
-        || neco_atproto_core::Did::new(&intent.did).is_err()
-        || intent.pds_endpoint.is_empty()
-        || neco_atproto_identity::did_key::parse_did_key(&intent.rotation_did_key).is_err()
-        || intent.preparation_identity.is_empty()
-        || neco_atproto_identity::did_key::parse_did_key(&intent.repository_did_key).is_err()
-        || intent.signature.is_empty()
+    if handle != intent.handle {
+        return Err(PersistenceFailure::decode(
+            "validate pending plc genesis",
+            handle,
+            "pending PLC genesis is invalid",
+        ));
+    }
+    neco_atproto_core::Handle::new(handle).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate pending plc genesis", handle, err)
+    })?;
+    neco_atproto_core::Did::new(&intent.did).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate pending plc genesis", handle, err)
+    })?;
+    if intent.pds_endpoint.is_empty() {
+        return Err(PersistenceFailure::decode(
+            "validate pending plc genesis",
+            handle,
+            "pending PLC genesis is invalid",
+        ));
+    }
+    neco_atproto_identity::did_key::parse_did_key(&intent.rotation_did_key).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate pending plc genesis", handle, err)
+    })?;
+    if intent.preparation_identity.is_empty() {
+        return Err(PersistenceFailure::decode(
+            "validate pending plc genesis",
+            handle,
+            "pending PLC genesis is invalid",
+        ));
+    }
+    neco_atproto_identity::did_key::parse_did_key(&intent.repository_did_key).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate pending plc genesis", handle, err)
+    })?;
+    if intent.signature.is_empty()
         || account_exists
         || match intent.stage {
             PlcGenesisStage::Prepared | PlcGenesisStage::Submitted | PlcGenesisStage::Observed => {
@@ -2690,11 +2651,11 @@ pub(crate) fn validate_pending_plc_genesis(
                         crate::signing::RepositoryPublicKey::from_did_key_for_state(
                             &intent.repository_did_key,
                         )
-                        .map_err(|_| {
-                            PersistenceFailure::decode(
+                        .map_err(|err| {
+                            PersistenceFailure::decode_with_source(
                                 "validate pending plc genesis",
                                 handle,
-                                "pending PLC repository key is invalid",
+                                err,
                             )
                         })?
                         .identity()
@@ -2711,19 +2672,19 @@ pub(crate) fn validate_pending_plc_genesis(
         ));
     }
     let operation = pending_genesis_operation(intent).map_err(|error| {
-        PersistenceFailure::decode(
+        PersistenceFailure::decode_with_source("validate pending plc genesis", handle, error)
+    })?;
+    let expected_intent_id = compute_plc_genesis_intent_id(&operation)?;
+    if intent.intent_id != expected_intent_id {
+        return Err(PersistenceFailure::decode(
             "validate pending plc genesis",
             handle,
-            format!("pending PLC genesis: {error:?}"),
-        )
-    })?;
+            "pending PLC genesis intent_id differs from operation digest",
+        ));
+    }
     let state = neco_atproto_identity::plc::VerifiedPlcState::from_genesis(&operation).map_err(
         |error| {
-            PersistenceFailure::decode(
-                "validate pending plc genesis",
-                handle,
-                format!("pending PLC state: {error:?}"),
-            )
+            PersistenceFailure::decode_with_source("validate pending plc genesis", handle, error)
         },
     )?;
     if state.did().as_str() != intent.did {
@@ -2734,30 +2695,26 @@ pub(crate) fn validate_pending_plc_genesis(
         ));
     }
     let document = state.document().map_err(|error| {
-        PersistenceFailure::decode(
-            "validate pending plc genesis",
-            handle,
-            format!("pending PLC document: {error:?}"),
-        )
+        PersistenceFailure::decode_with_source("validate pending plc genesis", handle, error)
     })?;
     let endpoint = document.pds_endpoint().map_err(|error| {
-        PersistenceFailure::decode(
+        PersistenceFailure::decode_with_source(
             "validate pending plc genesis",
             handle,
-            format!("pending PLC endpoint: {error:?}"),
+            error.clone(),
         )
     })?;
-    let expected_endpoint =
-        crate::signing::normalized_pds_endpoint(state.did(), &intent.pds_endpoint).map_err(
-            |error| {
-                PersistenceFailure::decode(
-                    "validate pending plc genesis",
-                    handle,
-                    format!("pending PLC endpoint: {error:?}"),
-                )
-            },
-        )?;
-    if document.raw()["alsoKnownAs"] != serde_json::json!([format!("at://{handle}")])
+    let expected_endpoint = crate::signing::normalized_pds_endpoint(
+        state.did(),
+        &intent.pds_endpoint,
+    )
+    .map_err(|error| {
+        PersistenceFailure::decode_with_source("validate pending plc genesis", handle, error)
+    })?;
+    if document.raw().get("alsoKnownAs")
+        != Some(&necoherence::exact_json::JsonValue::Arr(vec![
+            necoherence::exact_json::JsonValue::Str(format!("at://{handle}")),
+        ]))
         || endpoint != Some(expected_endpoint.as_str())
     {
         return Err(PersistenceFailure::decode(
@@ -2774,14 +2731,43 @@ pub(crate) fn validate_pending_plc_update(
     pending: &PendingPlcUpdate,
     account_exists: bool,
 ) -> Result<(), PersistenceFailure> {
-    if did != pending.did
-        || neco_atproto_core::Did::new(did).is_err()
-        || !account_exists
-        || Cid::new(&pending.cid).is_err()
-        || Cid::new(&pending.previous_cid).is_err()
-        || pending.operation["type"] != "plc_operation"
-        || !pending.operation["sig"].is_string()
-        || pending.operation["prev"].as_str() != Some(pending.previous_cid.as_str())
+    if did != pending.did {
+        return Err(PersistenceFailure::decode(
+            "validate pending plc update",
+            did,
+            format!("pending PLC update is invalid for {did}"),
+        ));
+    }
+    neco_atproto_core::Did::new(did).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate pending plc update", did, err)
+    })?;
+    if !account_exists {
+        return Err(PersistenceFailure::decode(
+            "validate pending plc update",
+            did,
+            format!("pending PLC update is invalid for {did}"),
+        ));
+    }
+    Cid::new(&pending.cid).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate pending plc update", did, err)
+    })?;
+    Cid::new(&pending.previous_cid).map_err(|err| {
+        PersistenceFailure::decode_with_source("validate pending plc update", did, err)
+    })?;
+    if pending
+        .operation
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        != Some("plc_operation")
+        || !pending
+            .operation
+            .get("sig")
+            .is_some_and(serde_json::Value::is_string)
+        || pending
+            .operation
+            .get("prev")
+            .and_then(serde_json::Value::as_str)
+            != Some(pending.previous_cid.as_str())
     {
         return Err(PersistenceFailure::decode(
             "validate pending plc update",
@@ -2797,15 +2783,15 @@ pub(crate) fn verify_durable_repository_event<S: BlockStore>(
     store: &S,
 ) -> Result<(), PersistenceFailure> {
     let repository_receipt = event.repository_receipt().ok_or_else(|| {
-        PersistenceFailure::InconsistentJournal(
-            "repository event proof has a different subject kind".to_owned(),
+        PersistenceFailure::inconsistent_journal(
+            "repository event proof has a different subject kind",
         )
     })?;
-    let commit_cid = Cid::new(repository_receipt.subject_identity()).map_err(|_| {
-        PersistenceFailure::decode(
+    let commit_cid = Cid::new(repository_receipt.subject_identity()).map_err(|err| {
+        PersistenceFailure::decode_with_source(
             "verify repository event",
             repository_receipt.subject_identity(),
-            "repository event receipt commit CID is invalid",
+            err,
         )
     })?;
     let commit_bytes = store
@@ -2821,11 +2807,7 @@ pub(crate) fn verify_durable_repository_event<S: BlockStore>(
             )
         })?;
     let commit = CommitData::decode(&commit_bytes).map_err(|error| {
-        PersistenceFailure::decode(
-            "decode event commit",
-            commit_cid.as_str(),
-            format!("repository event commit decode failed: {error}"),
-        )
+        PersistenceFailure::decode_with_source("decode event commit", commit_cid.as_str(), error)
     })?;
     let (receipt, witness) = neco_atproto_sync::verify_repository_event_local(
         store,
@@ -2835,10 +2817,10 @@ pub(crate) fn verify_durable_repository_event<S: BlockStore>(
         event.payload(),
     )
     .map_err(|error| {
-        PersistenceFailure::decode(
+        PersistenceFailure::decode_with_source(
             "verify repository event",
             commit_cid.as_str(),
-            format!("repository event verification failed: {error}"),
+            error,
         )
     })?;
     if &receipt != repository_receipt || &witness != event.event_witness() {
@@ -2850,7 +2832,11 @@ pub(crate) fn verify_durable_repository_event<S: BlockStore>(
     }
     let expected_ops = crate::repo_ops::derive_repository_ops(store, commit.prev(), &commit)
         .map_err(|err| {
-            PersistenceFailure::decode("derive repository ops", commit_cid.as_str(), err)
+            PersistenceFailure::decode_with_source(
+                "derive repository ops",
+                commit_cid.as_str(),
+                err,
+            )
         })?;
     if event.repository_ops()? != expected_ops {
         return Err(PersistenceFailure::decode(
@@ -2868,39 +2854,42 @@ pub(crate) fn validate_head_local(
     store: &dyn BlockStore,
 ) -> Result<(), PersistenceFailure> {
     if head.did != did {
-        return Err(PersistenceFailure::InconsistentHead(
-            "head DID differs from key".to_owned(),
+        return Err(PersistenceFailure::inconsistent_head(
+            "head DID differs from key",
         ));
     }
-    let commit_cid = Cid::new(&head.commit_cid)
-        .map_err(|_| PersistenceFailure::InconsistentHead("commit CID is invalid".to_owned()))?;
+    let commit_cid = Cid::new(&head.commit_cid).map_err(|err| {
+        PersistenceFailure::inconsistent_head_with_source("commit CID is invalid", err)
+    })?;
     let commit_bytes = store
         .read_block(&commit_cid)
-        .map_err(|error| PersistenceFailure::InconsistentHead(error.to_string()))?
-        .ok_or_else(|| PersistenceFailure::InconsistentHead("commit block is absent".to_owned()))?;
+        .map_err(|error| {
+            PersistenceFailure::inconsistent_head_with_source("read commit block", error)
+        })?
+        .ok_or_else(|| PersistenceFailure::inconsistent_head("commit block is absent"))?;
     let computed_cid =
         cid_multibase(neco_cid::Codec::DagCbor, &commit_bytes).map_err(PersistenceFailure::Hash)?;
     if computed_cid != head.commit_cid {
-        return Err(PersistenceFailure::InconsistentHead(
-            "commit block bytes do not match commit CID".to_owned(),
+        return Err(PersistenceFailure::inconsistent_head(
+            "commit block bytes do not match commit CID",
         ));
     }
     let commit = CommitData::decode(&commit_bytes).map_err(|error| {
-        PersistenceFailure::InconsistentHead(format!("commit decode failed: {error}"))
+        PersistenceFailure::inconsistent_head_with_source("commit decode failed", error)
     })?;
     if commit.did().as_str() != did || commit.rev().as_str() != head.revision {
-        return Err(PersistenceFailure::InconsistentHead(
-            "commit DID or revision differs from head".to_owned(),
+        return Err(PersistenceFailure::inconsistent_head(
+            "commit DID or revision differs from head",
         ));
     }
     let root_bytes = store
         .read_block(commit.data())
-        .map_err(|error| PersistenceFailure::InconsistentHead(error.to_string()))?
-        .ok_or_else(|| {
-            PersistenceFailure::InconsistentHead("MST root block is absent".to_owned())
-        })?;
+        .map_err(|error| {
+            PersistenceFailure::inconsistent_head_with_source("read MST root block", error)
+        })?
+        .ok_or_else(|| PersistenceFailure::inconsistent_head("MST root block is absent"))?;
     neco_atproto_repo::mst::MstNodeDecoder::decode_node(&DagCborMstDecoder, &root_bytes).map_err(
-        |error| PersistenceFailure::InconsistentHead(format!("MST root decode failed: {error}")),
+        |error| PersistenceFailure::inconsistent_head_with_source("MST root decode failed", error),
     )?;
     Ok(())
 }
@@ -2923,22 +2912,25 @@ pub(crate) fn validate_head(
     store: &dyn BlockStore,
 ) -> Result<(), PersistenceFailure> {
     if head.did != did {
-        return Err(PersistenceFailure::InconsistentHead(
-            "head DID differs from key".to_owned(),
+        return Err(PersistenceFailure::inconsistent_head(
+            "head DID differs from key",
         ));
     }
-    let commit_cid = Cid::new(&head.commit_cid)
-        .map_err(|_| PersistenceFailure::InconsistentHead("commit CID is invalid".to_owned()))?;
+    let commit_cid = Cid::new(&head.commit_cid).map_err(|err| {
+        PersistenceFailure::inconsistent_head_with_source("commit CID is invalid", err)
+    })?;
     let commit_bytes = store
         .read_block(&commit_cid)
-        .map_err(|error| PersistenceFailure::InconsistentHead(error.to_string()))?
-        .ok_or_else(|| PersistenceFailure::InconsistentHead("commit block is absent".to_owned()))?;
+        .map_err(|error| {
+            PersistenceFailure::inconsistent_head_with_source("read commit block", error)
+        })?
+        .ok_or_else(|| PersistenceFailure::inconsistent_head("commit block is absent"))?;
     let commit = CommitData::decode(&commit_bytes).map_err(|error| {
-        PersistenceFailure::InconsistentHead(format!("commit decode failed: {error}"))
+        PersistenceFailure::inconsistent_head_with_source("commit decode failed", error)
     })?;
     if commit.did().as_str() != did || commit.rev().as_str() != head.revision {
-        return Err(PersistenceFailure::InconsistentHead(
-            "commit DID or revision differs from head".to_owned(),
+        return Err(PersistenceFailure::inconsistent_head(
+            "commit DID or revision differs from head",
         ));
     }
     neco_atproto_repo::verify_mst_integrity(
@@ -2947,7 +2939,7 @@ pub(crate) fn validate_head(
         commit.data(),
     )
     .map_err(|error| {
-        PersistenceFailure::InconsistentHead(format!("MST verification failed: {error}"))
+        PersistenceFailure::inconsistent_head_with_source("MST verification failed", error)
     })?;
     let mut reachable = BTreeSet::new();
     let mut paths = BTreeMap::new();
@@ -2959,8 +2951,8 @@ pub(crate) fn validate_head(
         .cloned()
         .collect::<BTreeSet<_>>();
     if declared.len() != head.reachable_blocks.len() || declared != reachable {
-        return Err(PersistenceFailure::InconsistentHead(
-            "reachable block declaration differs from repository closure".to_owned(),
+        return Err(PersistenceFailure::inconsistent_head(
+            "reachable block declaration differs from repository closure",
         ));
     }
     Ok(())
@@ -2972,10 +2964,12 @@ pub fn materialize_repository_head(
 ) -> Result<(RepoHead, BTreeMap<String, StoredBlock>), PersistenceFailure> {
     let commit_bytes = store
         .read_block(commit_cid)
-        .map_err(|error| PersistenceFailure::InconsistentHead(error.to_string()))?
-        .ok_or_else(|| PersistenceFailure::InconsistentHead("commit block is absent".to_owned()))?;
+        .map_err(|error| {
+            PersistenceFailure::inconsistent_head_with_source("read commit block", error)
+        })?
+        .ok_or_else(|| PersistenceFailure::inconsistent_head("commit block is absent"))?;
     let commit = CommitData::decode(&commit_bytes).map_err(|error| {
-        PersistenceFailure::InconsistentHead(format!("commit decode failed: {error}"))
+        PersistenceFailure::inconsistent_head_with_source("commit decode failed", error)
     })?;
     let mut blocks = BTreeMap::new();
     blocks.insert(
@@ -3034,18 +3028,20 @@ fn collect_repository_blocks(
     paths: &mut BTreeMap<String, String>,
 ) -> Result<(), PersistenceFailure> {
     if blocks.contains_key(cid.as_str()) {
-        return Err(PersistenceFailure::InconsistentHead(
-            "repository closure contains a cycle".to_owned(),
+        return Err(PersistenceFailure::inconsistent_head(
+            "repository closure contains a cycle",
         ));
     }
     let bytes = store
         .read_block(cid)
-        .map_err(|error| PersistenceFailure::InconsistentHead(error.to_string()))?
+        .map_err(|error| {
+            PersistenceFailure::inconsistent_head_with_source("read MST block", error)
+        })?
         .ok_or_else(|| {
-            PersistenceFailure::InconsistentHead(format!("MST block is absent: {}", cid.as_str()))
+            PersistenceFailure::inconsistent_head(format!("MST block is absent: {}", cid.as_str()))
         })?;
     let node = DagCborMstDecoder.decode_node(&bytes).map_err(|error| {
-        PersistenceFailure::InconsistentHead(format!("MST decode failed: {error}"))
+        PersistenceFailure::inconsistent_head_with_source("MST decode failed", error)
     })?;
     blocks.insert(
         cid.as_str().to_owned(),
@@ -3062,32 +3058,34 @@ fn collect_repository_blocks(
             .insert(entry.key().to_owned(), entry.value().as_str().to_owned())
             .is_some()
         {
-            return Err(PersistenceFailure::InconsistentHead(format!(
+            return Err(PersistenceFailure::inconsistent_head(format!(
                 "repository path appears more than once: {}",
                 entry.key()
             )));
         }
         let record_bytes = store
             .read_block(entry.value())
-            .map_err(|error| PersistenceFailure::InconsistentHead(error.to_string()))?
+            .map_err(|error| {
+                PersistenceFailure::inconsistent_head_with_source("read record block", error)
+            })?
             .ok_or_else(|| {
-                PersistenceFailure::InconsistentHead(format!(
+                PersistenceFailure::inconsistent_head(format!(
                     "record block is absent: {}",
                     entry.value().as_str()
                 ))
             })?;
         let decoded = neco_cbor::decode_dag(&record_bytes).map_err(|error| {
-            PersistenceFailure::InconsistentHead(format!("record decode failed: {error}"))
+            PersistenceFailure::inconsistent_head_with_source("record decode failed", error)
         })?;
         if !matches!(decoded, neco_cbor::CborValue::Map(_)) {
-            return Err(PersistenceFailure::InconsistentHead(
-                "record block is not a DRISL map".to_owned(),
+            return Err(PersistenceFailure::inconsistent_head(
+                "record block is not a DRISL map",
             ));
         }
         if let Some(existing) = blocks.get(entry.value().as_str()) {
             if existing.bytes != record_bytes {
-                return Err(PersistenceFailure::InconsistentHead(
-                    "same record CID resolved to different bytes".to_owned(),
+                return Err(PersistenceFailure::inconsistent_head(
+                    "same record CID resolved to different bytes",
                 ));
             }
         } else {
@@ -3113,18 +3111,20 @@ fn collect_mst_closure(
     paths: &mut BTreeMap<String, String>,
 ) -> Result<(), PersistenceFailure> {
     if !reachable.insert(cid.as_str().to_owned()) {
-        return Err(PersistenceFailure::InconsistentHead(
-            "repository closure contains a cycle".to_owned(),
+        return Err(PersistenceFailure::inconsistent_head(
+            "repository closure contains a cycle",
         ));
     }
     let bytes = store
         .read_block(cid)
-        .map_err(|error| PersistenceFailure::InconsistentHead(error.to_string()))?
+        .map_err(|error| {
+            PersistenceFailure::inconsistent_head_with_source("read MST block", error)
+        })?
         .ok_or_else(|| {
-            PersistenceFailure::InconsistentHead(format!("MST block is absent: {}", cid.as_str()))
+            PersistenceFailure::inconsistent_head(format!("MST block is absent: {}", cid.as_str()))
         })?;
     let node = DagCborMstDecoder.decode_node(&bytes).map_err(|error| {
-        PersistenceFailure::InconsistentHead(format!("MST decode failed: {error}"))
+        PersistenceFailure::inconsistent_head_with_source("MST decode failed", error)
     })?;
     if let Some(left) = node.left() {
         collect_mst_closure(store, left, reachable, paths)?;
@@ -3134,26 +3134,28 @@ fn collect_mst_closure(
             .insert(entry.key().to_owned(), entry.value().as_str().to_owned())
             .is_some()
         {
-            return Err(PersistenceFailure::InconsistentHead(format!(
+            return Err(PersistenceFailure::inconsistent_head(format!(
                 "repository path appears more than once: {}",
                 entry.key()
             )));
         }
         let record = store
             .read_block(entry.value())
-            .map_err(|error| PersistenceFailure::InconsistentHead(error.to_string()))?
+            .map_err(|error| {
+                PersistenceFailure::inconsistent_head_with_source("read record block", error)
+            })?
             .ok_or_else(|| {
-                PersistenceFailure::InconsistentHead(format!(
+                PersistenceFailure::inconsistent_head(format!(
                     "record block is absent: {}",
                     entry.value().as_str()
                 ))
             })?;
         let decoded = neco_cbor::decode_dag(&record).map_err(|error| {
-            PersistenceFailure::InconsistentHead(format!("record decode failed: {error}"))
+            PersistenceFailure::inconsistent_head_with_source("record decode failed", error)
         })?;
         if !matches!(decoded, neco_cbor::CborValue::Map(_)) {
-            return Err(PersistenceFailure::InconsistentHead(
-                "record block is not a DRISL map".to_owned(),
+            return Err(PersistenceFailure::inconsistent_head(
+                "record block is not a DRISL map",
             ));
         }
         reachable.insert(entry.value().as_str().to_owned());
@@ -3162,6 +3164,10 @@ fn collect_mst_closure(
         }
     }
     Ok(())
+}
+
+pub(crate) fn reject_symlink_dir(path: &Path) -> Result<(), PersistenceFailure> {
+    reject_symlink(path)
 }
 
 fn reject_symlink(path: &Path) -> Result<(), PersistenceFailure> {
@@ -3180,4 +3186,459 @@ fn reject_symlink(path: &Path) -> Result<(), PersistenceFailure> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::{
+        account_lifecycle_administration, transition_persistent_account,
+        AccountLifecycleAdministrationPort, AccountTransitionReceipt,
+    };
+    use crate::account_lifecycle::{
+        transition_account, AccountAction, AccountActor, AccountDeclaration,
+        AccountTransitionOutcome,
+    };
+    use crate::builder::PdsBuilder;
+    use crate::storage_ports::MetadataBatchOp;
+    use neco_atproto_core::Did;
+    use neco_atproto_server_core::context::PdsContext;
+    use necoherence::exact_json::JsonValue;
+
+    fn seed_file_account_with_commit(state: &mut crate::core::PdsCore, did: &Did, handle: &str) {
+        state
+            .prepare_test_account_key(did)
+            .expect("prepare repository key");
+        state
+            .store_account(&JsonValue::Obj(vec![
+                ("did".into(), JsonValue::Str(did.as_str().to_owned())),
+                ("unique-handle".into(), JsonValue::Str(handle.to_owned())),
+                ("password-hash".into(), JsonValue::Str("hash".into())),
+            ]))
+            .expect("store account");
+        state
+            .authorize_repository_write(did, did, "fixture-session")
+            .expect("authorize repository write");
+        let post = JsonValue::Obj(vec![
+            (
+                "$type".to_owned(),
+                JsonValue::Str("app.bsky.feed.post".to_owned()),
+            ),
+            (
+                "createdAt".to_owned(),
+                JsonValue::Str("2026-10-15T00:00:00Z".to_owned()),
+            ),
+            ("text".to_owned(), JsonValue::Str("seed record".to_owned())),
+        ]);
+        state
+            .create_record(
+                did,
+                "app.bsky.feed.post",
+                Some("seed"),
+                &post,
+                neco_atproto_repo::commit_manager::ValidateMode::Disabled,
+                None,
+            )
+            .expect("create seed record");
+    }
+
+    fn decode_declaration(account_bytes: &[u8]) -> AccountDeclaration {
+        let value: serde_json::Value = serde_json::from_slice(account_bytes).expect("account json");
+        serde_json::from_value(
+            value
+                .get("stateDeclaration")
+                .cloned()
+                .expect("stateDeclaration field"),
+        )
+        .expect("stateDeclaration decode")
+    }
+
+    #[test]
+    fn activate_account_transition_journal_rejects_non_empty_revoked_oauth_par_requests() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app = PdsBuilder::new(Did::new("did:web:localhost").expect("server did"))
+            .jwt_secret([42u8; 32])
+            .plc_signer(Arc::new(crate::builder::testing::test_plc_signer()))
+            .data_dir(directory.path())
+            .build_file_test_fixture()
+            .expect("file PDS");
+        let mut state = app.state.lock().expect("state lock");
+        let did = Did::new("did:plc:activateparjournal").expect("account did");
+        seed_file_account_with_commit(&mut state, &did, "activate-par.test");
+
+        transition_persistent_account(
+            &mut state,
+            &did,
+            AccountAction::Deactivate { delete_after: None },
+            &AccountActor::Owner { did: did.clone() },
+            None,
+            "2026-07-17T00:00:00Z",
+        )
+        .expect("deactivate account");
+
+        let (before_event_count, before_account_bytes) = {
+            let persistent = state.store.persistent_clone().expect("persistent");
+            (
+                persistent.all_events().expect("before events").len(),
+                persistent
+                    .get_account(did.as_str())
+                    .expect("before account lookup")
+                    .expect("before account"),
+            )
+        };
+        let before_declaration = decode_declaration(&before_account_bytes);
+
+        account_lifecycle_administration(&mut state)
+            .activate(&did, "activate-actor", "2026-07-17T00:00:01Z")
+            .expect("activate account");
+
+        let (activation_events, after_account_bytes, authority_receipt) = {
+            let persistent = state.store.persistent_clone().expect("persistent");
+            let events = persistent.all_events().expect("after events");
+            assert_eq!(events.len(), before_event_count + 3);
+            (
+                events[before_event_count..].to_vec(),
+                persistent
+                    .get_account(did.as_str())
+                    .expect("after account lookup")
+                    .expect("after account"),
+                persistent
+                    .get_did_document_receipt(did.as_str())
+                    .expect("authority lookup")
+                    .expect("authority receipt"),
+            )
+        };
+        let activate_actor = AccountActor::Administrator {
+            identity: "activate-actor".to_owned(),
+        };
+        let AccountTransitionOutcome::Applied {
+            next: next_declaration,
+            ..
+        } = transition_account(
+            &before_declaration,
+            &AccountAction::Activate,
+            &activate_actor,
+            "2026-07-17T00:00:01Z",
+        )
+        .expect("activate transition")
+        else {
+            panic!("expected applied activate transition");
+        };
+        let transition_receipt = AccountTransitionReceipt::from_declarations(
+            &before_declaration,
+            &next_declaration,
+            AccountAction::Activate,
+            activate_actor.capability_identity(),
+            None,
+            "2026-07-17T00:00:01Z",
+        )
+        .expect("activate transition receipt");
+
+        let valid_journal = AccountTransitionJournal::new(
+            transition_receipt,
+            did.as_str().to_owned(),
+            after_account_bytes,
+            authority_receipt,
+            activation_events,
+            BTreeMap::new(),
+        )
+        .expect("valid activate journal");
+
+        assert!(valid_journal
+            .clone()
+            .with_revoked_oauth(Vec::new(), Vec::new(), Vec::new())
+            .is_ok());
+
+        let rejected = valid_journal
+            .clone()
+            .with_revoked_oauth(
+                Vec::new(),
+                Vec::new(),
+                vec!["urn:ietf:params:oauth:request_uri:par-active".to_owned()],
+            )
+            .expect_err("activate journal must reject non-empty revoked_oauth_par_requests");
+        assert!(matches!(
+            rejected,
+            PersistenceFailure::InconsistentJournal {
+                detail: ref message,
+                ..
+            } if message.contains("activation transition revokes OAuth credentials")
+        ));
+
+        let mut raw_journal = serde_json::to_value(&valid_journal).expect("journal value");
+        raw_journal["revoked_oauth_par_requests"] =
+            serde_json::json!(["urn:ietf:params:oauth:request_uri:par-serialized"]);
+        let mutated: AccountTransitionJournal =
+            serde_json::from_value(raw_journal).expect("deserialize mutated journal");
+        assert!(matches!(
+            mutated.validate(),
+            Err(PersistenceFailure::InconsistentJournal {
+                detail: ref message,
+                ..
+            }) if message.contains("activation transition revokes OAuth credentials")
+        ));
+    }
+
+    #[test]
+    fn account_transition_crash_recovery_deletes_revoked_oauth_par_requests_atomically() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app = PdsBuilder::new(Did::new("did:web:localhost").expect("server did"))
+            .jwt_secret([42u8; 32])
+            .plc_signer(Arc::new(crate::builder::testing::test_plc_signer()))
+            .data_dir(directory.path())
+            .build_file_test_fixture()
+            .expect("file PDS");
+        let mut state = app.state.lock().expect("state lock");
+        let did = Did::new("did:plc:parcrashrecovery").expect("account did");
+        seed_file_account_with_commit(&mut state, &did, "par-crash.test");
+
+        let (before_events, before_account_bytes) = {
+            let persistent = state.store.persistent_clone().expect("persistent");
+            (
+                persistent.all_events().expect("before events"),
+                persistent
+                    .get_account(did.as_str())
+                    .expect("before account lookup")
+                    .expect("before account"),
+            )
+        };
+        let before_declaration = decode_declaration(&before_account_bytes);
+        let deactivate_actor = AccountActor::Owner { did: did.clone() };
+
+        transition_persistent_account(
+            &mut state,
+            &did,
+            AccountAction::Deactivate { delete_after: None },
+            &deactivate_actor,
+            None,
+            "2026-07-17T00:00:00Z",
+        )
+        .expect("deactivate account");
+
+        let (event, after_account_bytes, authority_receipt) = {
+            let persistent = state.store.persistent_clone().expect("persistent");
+            let events = persistent.all_events().expect("after events");
+            assert_eq!(events.len(), before_events.len() + 1);
+            (
+                events.last().expect("account event").clone(),
+                persistent
+                    .get_account(did.as_str())
+                    .expect("after account lookup")
+                    .expect("after account"),
+                persistent
+                    .get_did_document_receipt(did.as_str())
+                    .expect("authority lookup")
+                    .expect("authority receipt"),
+            )
+        };
+        let AccountTransitionOutcome::Applied {
+            next: next_declaration,
+            ..
+        } = transition_account(
+            &before_declaration,
+            &AccountAction::Deactivate { delete_after: None },
+            &deactivate_actor,
+            "2026-07-17T00:00:00Z",
+        )
+        .expect("deactivate transition")
+        else {
+            panic!("expected applied deactivate transition");
+        };
+        let transition_receipt = AccountTransitionReceipt::from_declarations(
+            &before_declaration,
+            &next_declaration,
+            AccountAction::Deactivate { delete_after: None },
+            deactivate_actor.capability_identity(),
+            None,
+            "2026-07-17T00:00:00Z",
+        )
+        .expect("deactivate transition receipt");
+
+        let par_revoked_1 = "urn:ietf:params:oauth:request_uri:revoked-1";
+        let par_revoked_2 = "urn:ietf:params:oauth:request_uri:revoked-2";
+        let par_unrelated = "urn:ietf:params:oauth:request_uri:keep-other";
+
+        for stage in [
+            AccountJournalStage::Prepared,
+            AccountJournalStage::Published,
+        ] {
+            let recovery_dir = tempfile::tempdir().expect("recovery directory");
+            let recovery_store =
+                PersistentStateStore::open(recovery_dir.path()).expect("open recovery store");
+            let mut seed_ops = Vec::new();
+            for ev in &before_events {
+                let id = ev.identity().expect("ev identity");
+                let bytes = crate::event_codec::encode_event(ev).expect("encode ev");
+                seed_ops.push(MetadataBatchOp::ImportEvent {
+                    seq: ev.cursor(),
+                    identity: id.clone(),
+                    bytes,
+                });
+                seed_ops.push(MetadataBatchOp::PutEventIdentityIndex {
+                    identity: id,
+                    seq: ev.cursor(),
+                });
+            }
+            if !seed_ops.is_empty() {
+                recovery_store
+                    .metadata_write()
+                    .apply_batch(&seed_ops)
+                    .expect("seed before events");
+            }
+            match stage {
+                AccountJournalStage::Prepared => {
+                    recovery_store
+                        .metadata_write()
+                        .put_account_with_handle(
+                            did.as_str(),
+                            "par-crash.test",
+                            &before_account_bytes,
+                        )
+                        .expect("seed before account");
+                }
+                AccountJournalStage::Published => {
+                    recovery_store
+                        .metadata_write()
+                        .put_account_with_handle(
+                            did.as_str(),
+                            "par-crash.test",
+                            &after_account_bytes,
+                        )
+                        .expect("seed after account");
+                    let id = event.identity().expect("event identity");
+                    let bytes = crate::event_codec::encode_event(&event).expect("encode event");
+                    recovery_store
+                        .metadata_write()
+                        .apply_batch(&[
+                            MetadataBatchOp::ImportEvent {
+                                seq: event.cursor(),
+                                identity: id.clone(),
+                                bytes,
+                            },
+                            MetadataBatchOp::PutEventIdentityIndex {
+                                identity: id,
+                                seq: event.cursor(),
+                            },
+                        ])
+                        .expect("seed after event");
+                }
+            }
+            recovery_store
+                .metadata_write()
+                .put_kv(
+                    crate::storage_ports::TABLE_OAUTH_PAR_REQUESTS,
+                    par_revoked_1,
+                    br#"{"id":1}"#,
+                )
+                .expect("seed revoked par 1");
+            recovery_store
+                .metadata_write()
+                .put_kv(
+                    crate::storage_ports::TABLE_OAUTH_PAR_REQUESTS,
+                    par_revoked_2,
+                    br#"{"id":2}"#,
+                )
+                .expect("seed revoked par 2");
+            recovery_store
+                .metadata_write()
+                .put_kv(
+                    crate::storage_ports::TABLE_OAUTH_PAR_REQUESTS,
+                    par_unrelated,
+                    br#"{"id":3}"#,
+                )
+                .expect("seed unrelated par");
+
+            let mut journal = AccountTransitionJournal::new(
+                transition_receipt.clone(),
+                did.as_str().to_owned(),
+                after_account_bytes.clone(),
+                authority_receipt.clone(),
+                vec![event.clone()],
+                BTreeMap::new(),
+            )
+            .expect("valid deactivate journal")
+            .with_revoked_oauth(
+                Vec::new(),
+                Vec::new(),
+                vec![par_revoked_1.to_owned(), par_revoked_2.to_owned()],
+            )
+            .expect("attach revoked PAR requests");
+            journal.set_stage(stage);
+            let request_identity = journal.receipt().request_identity().to_owned();
+            let journal_bytes = serde_json::to_vec(&journal).expect("encode account journal");
+            recovery_store
+                .metadata_write()
+                .put_kv(TABLE_JOURNALS, JOURNAL_KEY_ACCOUNT, &journal_bytes)
+                .expect("persist account journal");
+            drop(recovery_store);
+
+            let recovered = crate::store_adapter::PdsStoreAdapter::open(recovery_dir.path())
+                .expect("recover persistent store");
+            assert_eq!(
+                recovered
+                    .get_account_by_did(did.as_str())
+                    .expect("recovered account"),
+                Some(after_account_bytes.clone())
+            );
+            assert!(recovered
+                .read(|view| view.get_kv(TABLE_JOURNALS, JOURNAL_KEY_ACCOUNT))
+                .expect("read")
+                .expect("journal cleared")
+                .is_none());
+            assert!(recovered
+                .metadata_store()
+                .expect("metadata store")
+                .get_kv(TABLE_ACCOUNT_TRANSITION_RECEIPTS, &request_identity)
+                .expect("receipt lookup")
+                .is_some());
+            assert!(recovered
+                .metadata_store()
+                .expect("metadata store")
+                .get_kv(
+                    crate::storage_ports::TABLE_OAUTH_PAR_REQUESTS,
+                    par_revoked_1
+                )
+                .expect("par 1 lookup")
+                .is_none());
+            assert!(recovered
+                .metadata_store()
+                .expect("metadata store")
+                .get_kv(
+                    crate::storage_ports::TABLE_OAUTH_PAR_REQUESTS,
+                    par_revoked_2
+                )
+                .expect("par 2 lookup")
+                .is_none());
+            assert_eq!(
+                recovered
+                    .metadata_store()
+                    .expect("metadata store")
+                    .get_kv(
+                        crate::storage_ports::TABLE_OAUTH_PAR_REQUESTS,
+                        par_unrelated
+                    )
+                    .expect("unrelated par lookup")
+                    .as_deref(),
+                Some(br#"{"id":3}"#.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn event_generation_failure_keeps_system_time_source() {
+        use std::error::Error;
+        let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        let failure = new_event_generation_identity_at(Path::new("memory"), before_epoch)
+            .expect_err("clock before Unix epoch must fail");
+        assert!(matches!(
+            failure,
+            PersistenceFailure::EventIdentity(neco_atproto_sync::PdsEventFailure::Clock(_))
+        ));
+        assert_eq!(failure.subject(), "event_identity");
+        let event_err = failure.source().expect("event identity source");
+        assert!(event_err
+            .source()
+            .and_then(|source| source.downcast_ref::<std::time::SystemTimeError>())
+            .is_some());
+    }
 }

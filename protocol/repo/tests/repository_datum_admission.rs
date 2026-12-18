@@ -1,7 +1,7 @@
 use neco_atproto_core::{Cid, Tid};
 use neco_atproto_core::{Nsid, RecordKey};
 use neco_atproto_repo::blockstore::MemoryBlockStore;
-use neco_atproto_repo::commit_data::CommitData;
+use neco_atproto_repo::commit_data::UnsignedCommitData;
 use neco_atproto_repo::commit_sign::{sign_commit, SecpCommitSigner};
 use neco_atproto_repo::mutation::{MutationBatch, MutationError, RepoWrite};
 use neco_atproto_repo::record::RecordLocator;
@@ -24,9 +24,17 @@ fn rd07_p256_rfc6979_sha256_sample_signature() {
         &signature.to_bytes()[..32],
         &bytes::<32>("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"),
     );
-    key.public_key()
-        .unwrap()
-        .verify_ecdsa_prehash(digest, &signature)
+    let parsed_key = neco_atproto_identity::ParsedDidKey::new(
+        neco_atproto_identity::KeyAlgorithm::P256,
+        &key.public_key().unwrap().to_sec1_bytes(),
+    )
+    .unwrap();
+    parsed_key
+        .verify_prehash(
+            &digest,
+            &neco_atproto_identity::EcdsaSignature::from_array(signature.to_bytes()),
+            neco_atproto_identity::SRule::LowSRequired,
+        )
         .unwrap();
 }
 
@@ -39,7 +47,7 @@ fn rd07_explicit_revision_must_increase_before_staging() {
     )
     .unwrap();
     let revision = Tid::next(None, 1, 0).unwrap();
-    let base = CommitData::new(
+    let base = UnsignedCommitData::new(
         "did:plc:alice123".into(),
         revision.as_str().into(),
         root,

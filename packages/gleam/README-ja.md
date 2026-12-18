@@ -2,7 +2,7 @@
 
 [English](README.md) | [プロジェクトの概要](../../README-ja.md)
 
-AT Protocol 向けの Erlang ターゲットパッケージです。薄い HTTP クライアント入口、生成型とコーデック、CAR・DRISL・購読フレームの純粋復号、ワイヤー変換、権限集合の評価、および複数手順実行を提供します。依存先として Hex の `necoherence` 0.4.0 と `necoherence_http_adapter` 0.4.0 を利用します。
+AT Protocol 向けの Erlang ターゲットパッケージです。薄い HTTP クライアント入口、生成型とコーデック、CAR・DRISL・購読フレームの純粋復号、ワイヤー変換、権限集合の評価、および複数手順実行を提供します。依存先として Hex の `necoherence` 0.5.0 と `necoherence_http_adapter` 0.5.0 を利用します。
 
 ## クイックスタート
 
@@ -13,11 +13,11 @@ import gleam/option.{None}
 import neco_atproto/client
 
 pub fn post_greeting() {
-  let assert Ok(anon) = client.new("https://bsky.social")
-  let assert Ok(#(authed, _session)) =
-    client.login(anon, "alice.bsky.social", "app-password")
-  let assert Ok(_profile) = client.get_profile(authed, "alice.bsky.social")
-  client.create_post(authed, "Hello from neco-atproto", None)
+  let assert Ok(client) = client.new("https://bsky.social")
+  let assert Ok(_session) =
+    client.login(client, "alice.bsky.social", "app-password")
+  let assert Ok(_profile) = client.get_profile(client, "alice.bsky.social")
+  client.create_post(client, "Hello from neco-atproto", None)
 }
 ```
 
@@ -38,7 +38,7 @@ pub fn encode_timeline_query() {
 
 | モジュール | 役割 |
 |---|---|
-| `neco_atproto/client` | 薄い HTTP クライアント入口 ( 不変クライアント・セッション管理、汎用操作呼び出し、レシピ実行、補助関数群 ) |
+| `neco_atproto/client` | 薄い HTTP クライアント入口 ( 原子的なセッション保持、汎用操作呼び出し、レシピ実行、補助関数群 ) |
 | `lib` | アダプター、ワイヤー、純粋復号、権限、および HTTP 実行を束ねるファサード |
 | `neco_atproto/lexicon` | Lexicon 由来の生成型と値コーデック |
 | `neco_atproto/adapter` | 型記述子、既定値付き復号、書記素数・レコードキー検証、需要部分集合での `NotMaterialized` 判定 |
@@ -51,6 +51,15 @@ pub fn encode_timeline_query() {
 | `network_binding` | 単一操作の HTTP 実行 ( `http_executor` ) と再試行規則 |
 
 五言語間の対応は [docs/languages.md](../../docs/languages.md)、用語定義は [docs/terminology.md](../../docs/terminology.md) を参照してください。
+
+各クライアントはセッション状態を原子的に保持します。
+
+- `restore_session`: 保存済みセッションから新しいクライアントを生成
+- `with_bearer`: ベアラー資格情報で新しいクライアントを生成
+- `without_session`: 未認証の新しいクライアントを生成
+- `login`: 認証を実行して保持セッションを更新
+- `refresh_session_exchange`: 一回限りの更新交換でセッションを更新
+- `delete_session_exchange`: 一回限りの削除交換でセッションを消去
 
 ## 検証
 

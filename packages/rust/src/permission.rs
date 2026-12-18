@@ -99,7 +99,7 @@ pub struct PermissionFailure {
     pub pointer: String,
     pub condition: &'static str,
     pub observed: String,
-    cause: Option<Box<dyn std::error::Error>>,
+    cause: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
 impl fmt::Display for PermissionFailure {
@@ -114,7 +114,9 @@ impl fmt::Display for PermissionFailure {
 
 impl std::error::Error for PermissionFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.cause.as_deref()
+        self.cause
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
     }
 }
 
@@ -128,6 +130,19 @@ fn failure(
         condition,
         observed: observed.into(),
         cause: None,
+    }
+}
+
+fn failure_with_source(
+    pointer: &str,
+    condition: &'static str,
+    cause: impl std::error::Error + Send + Sync + 'static,
+) -> PermissionFailure {
+    PermissionFailure {
+        pointer: pointer.to_owned(),
+        condition,
+        observed: cause.to_string(),
+        cause: Some(Box::new(cause)),
     }
 }
 
@@ -324,7 +339,7 @@ pub fn admit_permission_set_document(
     document: &ExactJson,
 ) -> Result<PermissionSet, PermissionFailure> {
     metadata(document, "")?;
-    if !matches!(member(document, "lexicon"), Some(ExactJson::Num(value)) if value == &1.into()) {
+    if !matches!(member(document, "lexicon"), Some(ExactJson::Int(value)) if value == &1.into()) {
         return Err(failure("/lexicon", "version", "expected lexicon=1"));
     }
     let identity = member(document, "id")
@@ -333,7 +348,7 @@ pub fn admit_permission_set_document(
     if !valid_nsid(identity) {
         return Err(failure("/id", "nsid", identity));
     }
-    if member(document, "revision").is_some_and(|value| !matches!(value, ExactJson::Num(_))) {
+    if member(document, "revision").is_some_and(|value| !matches!(value, ExactJson::Int(_))) {
         return Err(failure("/revision", "type", "expected integer"));
     }
     let definitions = member(document, "defs")
@@ -484,10 +499,10 @@ fn optional_integer<'a>(
     value: &'a ExactJson,
     key: &str,
     path: &str,
-) -> Result<Option<&'a rt::BigInt>, PermissionFailure> {
+) -> Result<Option<&'a rt::Integer>, PermissionFailure> {
     member(value, key)
         .map(|value| match value {
-            ExactJson::Num(value) => Ok(value),
+            ExactJson::Int(value) => Ok(value),
             _ => Err(failure(
                 &child_pointer(path, key),
                 "AttributeType",
@@ -501,15 +516,11 @@ fn optional_natural(
     value: &ExactJson,
     key: &str,
     path: &str,
-) -> Result<Option<rt::BigUint>, PermissionFailure> {
+) -> Result<Option<rt::Natural>, PermissionFailure> {
     optional_integer(value, key, path)?
         .map(|value| {
-            value.to_biguint().ok_or_else(|| {
-                failure(
-                    &child_pointer(path, key),
-                    "InvalidConstraintRange",
-                    "expected nonnegative integer",
-                )
+            rt::Natural::try_from_integer(value).map_err(|err| {
+                failure_with_source(&child_pointer(path, key), "InvalidConstraintRange", err)
             })
         })
         .transpose()
@@ -712,7 +723,7 @@ fn validate_schema(
                         .iter()
                         .enumerate()
                         .map(|(index, value)| match value {
-                            ExactJson::Num(value) => Ok(value),
+                            ExactJson::Int(value) => Ok(value),
                             _ => Err(failure(
                                 &child_pointer(&child_pointer(path, "enum"), &index.to_string()),
                                 "AttributeType",
@@ -753,7 +764,7 @@ fn validate_schema(
             optional_strings(value, "knownValues", path)?;
             for key in ["const", "default"] {
                 if let Some(string) = optional_text(value, key, path)? {
-                    let size = rt::BigUint::from(string.len());
+                    let size = rt::Natural::from(string.len());
                     if optional_natural(value, "minLength", path)?
                         .is_some_and(|minimum| size < minimum)
                         || optional_natural(value, "maxLength", path)?
@@ -769,7 +780,7 @@ fn validate_schema(
                         ));
                     }
                     let context = crate::initialize_lexicon()
-                        .map_err(|cause| failure(path, "profile", cause.to_string()))?;
+                        .map_err(|cause| failure_with_source(path, "profile", cause))?;
                     if format.and_then(|name| adapter::recognize_format(context, name, string))
                         == Some(false)
                     {
@@ -782,9 +793,9 @@ fn validate_schema(
                     if member(value, "minGraphemes").is_some()
                         || member(value, "maxGraphemes").is_some()
                     {
-                        let count = rt::BigUint::from(
+                        let count = rt::Natural::from(
                             adapter::grapheme_count(context, string)
-                                .map_err(|cause| failure(path, "profile", cause.to_string()))?,
+                                .map_err(|cause| failure_with_source(path, "profile", cause))?,
                         );
                         if optional_natural(value, "minGraphemes", path)?
                             .is_some_and(|minimum| count < minimum)
@@ -1012,109 +1023,144 @@ pub fn generated_permission_set(
     })
 }
 
-#[derive(serde::Deserialize)]
-#[serde(
-    tag = "kind",
-    content = "value",
-    rename_all = "kebab-case",
-    deny_unknown_fields
-)]
-enum GeneratedExactJson {
-    Null,
-    Boolean(bool),
-    Integer(String),
-    Decimal(String),
-    String(String),
-    Array(Vec<GeneratedExactJson>),
-    Object(Vec<GeneratedExactMember>),
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GeneratedExactMember {
-    key: String,
-    value: GeneratedExactJson,
-}
-
-impl GeneratedExactJson {
-    fn into_native(self, path: &str) -> Result<ExactJson, PermissionFailure> {
-        Ok(match self {
-            Self::Null => ExactJson::Null,
-            Self::Boolean(value) => ExactJson::Bool(value),
-            Self::String(value) => ExactJson::Str(value),
-            Self::Integer(spelling) => {
-                let value = rt::decode_json(&spelling).map_err(|cause| PermissionFailure {
-                    pointer: path.to_owned(),
-                    condition: "exact_json",
-                    observed: cause.to_string(),
-                    cause: Some(Box::new(cause)),
-                })?;
-                match &value {
-                    ExactJson::Num(number) if number.to_string() == spelling => {
-                        ExactJson::Num(number.clone())
-                    }
-                    _ => {
-                        return Err(failure(
-                            path,
-                            "number_domain",
-                            "integer requires normalized integer spelling",
-                        ))
-                    }
-                }
+fn decode_generated_exact_json_at(
+    value: &ExactJson,
+    path: &str,
+) -> Result<ExactJson, PermissionFailure> {
+    let ExactJson::Obj(members) = value else {
+        return Err(failure(path, "exact_json", "expected exact JSON object"));
+    };
+    let mut keys = BTreeSet::new();
+    for (k, _) in members {
+        if !keys.insert(k.as_str()) {
+            return Err(failure(path, "exact_json", "duplicate member"));
+        }
+    }
+    let kind = members
+        .iter()
+        .find(|(k, _)| k == "kind")
+        .and_then(|(_, v)| text(v))
+        .ok_or_else(|| failure(path, "exact_json", "missing kind"))?;
+    let payload = members.iter().find(|(k, _)| k == "value").map(|(_, v)| v);
+    let unexpected_fields = members.iter().any(|(k, _)| k != "kind" && k != "value");
+    if unexpected_fields {
+        return Err(failure(path, "exact_json", "unknown field"));
+    }
+    match kind {
+        "null" => {
+            if payload.is_some() {
+                return Err(failure(path, "exact_json", "unknown field"));
             }
-            Self::Decimal(spelling) => {
-                let value = rt::decode_json(&spelling).map_err(|cause| PermissionFailure {
-                    pointer: path.to_owned(),
-                    condition: "exact_json",
-                    observed: cause.to_string(),
-                    cause: Some(Box::new(cause)),
-                })?;
-                match &value {
-                    ExactJson::Dec(number) => ExactJson::Dec(number.clone()),
-                    _ => {
-                        return Err(failure(
-                            path,
-                            "number_domain",
-                            "decimal requires decimal spelling",
-                        ))
-                    }
+            Ok(ExactJson::Null)
+        }
+        "boolean" => match payload {
+            Some(ExactJson::Bool(b)) => Ok(ExactJson::Bool(*b)),
+            _ => Err(failure(path, "exact_json", "expected boolean value")),
+        },
+        "integer" => {
+            let Some(ExactJson::Str(spelling)) = payload else {
+                return Err(failure(path, "exact_json", "expected integer string"));
+            };
+            let decoded = rt::decode_json(spelling).map_err(|cause| PermissionFailure {
+                pointer: path.to_owned(),
+                condition: "exact_json",
+                observed: cause.to_string(),
+                cause: Some(Box::new(cause)),
+            })?;
+            match &decoded {
+                ExactJson::Int(number) if number.to_string() == *spelling => {
+                    Ok(ExactJson::Int(number.clone()))
                 }
+                _ => Err(failure(
+                    path,
+                    "number_domain",
+                    "integer requires normalized integer spelling",
+                )),
             }
-            Self::Array(values) => ExactJson::Arr(
-                values
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        value.into_native(&child_pointer(path, &index.to_string()))
-                    })
-                    .collect::<Result<_, _>>()?,
-            ),
-            Self::Object(values) => {
-                let mut keys = BTreeSet::new();
-                let mut fields = Vec::new();
-                for member in values {
-                    let pointer = child_pointer(path, &member.key);
-                    if !keys.insert(member.key.clone()) {
-                        return Err(failure(
-                            &pointer,
-                            "duplicate_key",
-                            "duplicate exact JSON object member",
-                        ));
-                    }
-                    fields.push((member.key, member.value.into_native(&pointer)?));
+        }
+        "decimal" => {
+            let Some(ExactJson::Str(spelling)) = payload else {
+                return Err(failure(path, "exact_json", "expected decimal string"));
+            };
+            let decoded = rt::decode_json(spelling).map_err(|cause| PermissionFailure {
+                pointer: path.to_owned(),
+                condition: "exact_json",
+                observed: cause.to_string(),
+                cause: Some(Box::new(cause)),
+            })?;
+            match &decoded {
+                ExactJson::Dec(number) => Ok(ExactJson::Dec(number.clone())),
+                _ => Err(failure(
+                    path,
+                    "number_domain",
+                    "decimal requires decimal spelling",
+                )),
+            }
+        }
+        "string" => match payload {
+            Some(ExactJson::Str(s)) => Ok(ExactJson::Str(s.clone())),
+            _ => Err(failure(path, "exact_json", "expected string value")),
+        },
+        "array" => {
+            let Some(ExactJson::Arr(values)) = payload else {
+                return Err(failure(path, "exact_json", "expected array value"));
+            };
+            let items = values
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    decode_generated_exact_json_at(item, &child_pointer(path, &index.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ExactJson::Arr(items))
+        }
+        "object" => {
+            let Some(ExactJson::Arr(values)) = payload else {
+                return Err(failure(path, "exact_json", "expected object member array"));
+            };
+            let mut member_keys = BTreeSet::new();
+            let mut fields = Vec::with_capacity(values.len());
+            for entry in values {
+                let ExactJson::Obj(entry_members) = entry else {
+                    return Err(failure(path, "exact_json", "expected object member"));
+                };
+                if entry_members
+                    .iter()
+                    .any(|(k, _)| k != "key" && k != "value")
+                {
+                    return Err(failure(path, "exact_json", "unknown member field"));
                 }
-                ExactJson::Obj(fields)
+                let key = entry_members
+                    .iter()
+                    .find(|(k, _)| k == "key")
+                    .and_then(|(_, v)| text(v))
+                    .ok_or_else(|| failure(path, "exact_json", "missing member key"))?;
+                let val = entry_members
+                    .iter()
+                    .find(|(k, _)| k == "value")
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| failure(path, "exact_json", "missing member value"))?;
+                let pointer = child_pointer(path, key);
+                if !member_keys.insert(key.to_owned()) {
+                    return Err(failure(
+                        &pointer,
+                        "duplicate_key",
+                        "duplicate exact JSON object member",
+                    ));
+                }
+                fields.push((
+                    key.to_owned(),
+                    decode_generated_exact_json_at(val, &pointer)?,
+                ));
             }
-        })
+            Ok(ExactJson::Obj(fields))
+        }
+        _ => Err(failure(path, "exact_json", "unsupported kind")),
     }
 }
 
-pub fn decode_generated_exact_json(
-    value: &serde_json::Value,
-) -> Result<ExactJson, PermissionFailure> {
-    let value: GeneratedExactJson = serde_json::from_value(value.clone())
-        .map_err(|cause| failure("", "exact_json", cause.to_string()))?;
-    value.into_native("")
+pub fn decode_generated_exact_json(value: &ExactJson) -> Result<ExactJson, PermissionFailure> {
+    decode_generated_exact_json_at(value, "")
 }
 
 pub fn interpret_permission(
@@ -1294,27 +1340,33 @@ fn valid_nsid(value: &str) -> bool {
     if value.len() > 317 || parts.len() < 3 {
         return false;
     }
-    let authority = &parts[..parts.len() - 1];
+    let Some((name, authority)) = parts.split_last() else {
+        return false;
+    };
     authority.join(".").len() <= 253
-        && authority[0]
-            .as_bytes()
+        && authority
             .first()
+            .and_then(|part| part.as_bytes().first())
             .is_some_and(u8::is_ascii_alphabetic)
         && authority.iter().all(|part| {
             !part.is_empty()
                 && part.len() <= 63
-                && part.as_bytes()[0].is_ascii_alphanumeric()
-                && part.as_bytes()[part.len() - 1].is_ascii_alphanumeric()
+                && part
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && part
+                    .as_bytes()
+                    .last()
+                    .is_some_and(u8::is_ascii_alphanumeric)
                 && part
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
-        && parts.last().is_some_and(|name| {
-            !name.is_empty()
-                && name.len() <= 63
-                && name.as_bytes()[0].is_ascii_alphabetic()
-                && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
+        && !name.is_empty()
+        && name.len() <= 63
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 fn service_audience(value: &str) -> bool {
@@ -1345,12 +1397,10 @@ fn service_audience(value: &str) -> bool {
 fn percent_encoded_component(value: &str, allowed: &[u8]) -> bool {
     let bytes = value.as_bytes();
     let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
+    while let Some(&byte) = bytes.get(index) {
         if byte == b'%' {
-            if index + 2 >= bytes.len()
-                || !bytes[index + 1].is_ascii_hexdigit()
-                || !bytes[index + 2].is_ascii_hexdigit()
+            if !bytes.get(index + 1).is_some_and(u8::is_ascii_hexdigit)
+                || !bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit)
             {
                 return false;
             }
@@ -1370,8 +1420,10 @@ pub fn namespace_authority(set_nsid: &str, resource_nsid: &str) -> bool {
     }
     let set: Vec<_> = set_nsid.split('.').collect();
     let resource: Vec<_> = resource_nsid.split('.').collect();
-    let group = &set[..set.len() - 1];
-    resource.len() > group.len() && resource[..group.len()] == *group
+    let Some((_, group)) = set.split_last() else {
+        return false;
+    };
+    resource.len() > group.len() && resource.get(..group.len()) == Some(group)
 }
 
 pub fn authorize_permission(
@@ -1487,7 +1539,7 @@ mod tests {
         match value {
             ExactJson::Null => json!({"kind":"null"}),
             ExactJson::Bool(value) => json!({"kind":"boolean", "value":value}),
-            ExactJson::Num(value) => json!({"kind":"integer", "value":value.to_string()}),
+            ExactJson::Int(value) => json!({"kind":"integer", "value":value.to_string()}),
             ExactJson::Dec(value) => json!({"kind":"decimal", "value":value}),
             ExactJson::Str(value) => json!({"kind":"string", "value":value}),
             ExactJson::Arr(values) => {
@@ -1566,16 +1618,16 @@ mod tests {
 
     #[test]
     fn generated_exact_json_restores_every_kind_and_preserves_unknown_numbers() {
-        let wire = json!({"kind":"object","value":[
+        let wire = exact(json!({"kind":"object","value":[
             {"key":"null","value":{"kind":"null"}},
             {"key":"boolean","value":{"kind":"boolean","value":true}},
             {"key":"integer","value":{"kind":"integer","value":"900719925474099312345678901234567890"}},
             {"key":"decimal","value":{"kind":"decimal","value":"1.25"}},
             {"key":"string","value":{"kind":"string","value":"exact"}},
             {"key":"array","value":{"kind":"array","value":[{"kind":"string","value":"duplicate"},{"kind":"string","value":"duplicate"}]}}
-        ]});
+        ]}));
         let native = decode_generated_exact_json(&wire).unwrap();
-        assert_eq!(exact_wire(&native), wire);
+        assert_eq!(exact(exact_wire(&native)), wire);
         for wire in [
             json!({"kind":"integer","value":"01"}),
             json!({"kind":"integer","value":"1.0"}),
@@ -1585,7 +1637,7 @@ mod tests {
             json!({"kind":"null","future":true}),
             json!({"type":"permission","resource":"repo"}),
         ] {
-            assert!(decode_generated_exact_json(&wire).is_err());
+            assert!(decode_generated_exact_json(&exact(wire)).is_err());
         }
         let declaration =
             exact(json!({"type":"permission","resource":"repo","collection":["app.example.post"]}));
@@ -1595,12 +1647,12 @@ mod tests {
         };
         fields.push(("future".into(), native.clone()));
         let native_declaration = ExactJson::Obj(fields);
-        let generated: adapter::PermissionSet = serde_json::from_value(json!({
+        let generated = adapter::permission_set_from_value(&exact(json!({
             "identity":"app.example.authFull","marker_type":"marker","permissions":[{
                 "status":"pending","reason":{"reason":"unknown-fields","detail":["future"]},
-                "declaration":exact_wire(&native_declaration),"unknown":{"future":wire},"understood":null
+                "declaration":exact_wire(&native_declaration),"unknown":{"future":exact_wire(&native)},"understood":null
             }]
-        })).unwrap();
+        }))).unwrap();
         let set = generated_permission_set(&generated).unwrap();
         let interpretation =
             interpret_permission(&set.permissions[0], &IncludeContext::Unavailable);
@@ -1611,7 +1663,7 @@ mod tests {
 
     #[test]
     fn generated_auth_create_posts_authorizes_native_permissions() {
-        let generated: adapter::PermissionSet = serde_json::from_value(json!({
+        let generated = adapter::permission_set_from_value(&exact(json!({
             "identity":"app.bsky.authCreatePosts","marker_type":"app.bsky.authCreatePosts@/defs/main",
             "permissions":[
                 {"status":"understood","reason":{"reason":"known-resource"},"unknown":{},"understood":null,
@@ -1637,7 +1689,7 @@ mod tests {
                         ]}}
                     ]}}
             ]
-        })).unwrap();
+        }))).unwrap();
         let context = IncludeContext::Resolved {
             audience: Some("did:web:video.bsky.app#bsky_video".into()),
         };
@@ -1860,12 +1912,12 @@ mod tests {
                 Authorization::Denied,
                 "{aud}"
             );
-            let generated: adapter::PermissionSet = serde_json::from_value(json!({
+            let generated = adapter::permission_set_from_value(&exact(json!({
                 "identity":"app.example.authFull","marker_type":"marker","permissions":[{
                     "status":"understood","reason":{"reason":"known-resource"},"unknown":{},"understood":null,
                     "declaration":exact_wire(&inherit)
                 }]
-            })).unwrap();
+            }))).unwrap();
             assert_eq!(
                 authorize_generated_permission_set(&generated, &request, &context).unwrap(),
                 Authorization::Denied,
@@ -2591,7 +2643,7 @@ mod tests {
                 .pointer,
             "/defs/main/permissions"
         );
-        let generated: adapter::PermissionSet = serde_json::from_value(json!({"identity":"app.example.authFull", "marker_type":"app.example.authFull@/defs/main", "permissions":[{"status":"understood", "reason":{"reason":"known-resource"}, "declaration":exact_wire(&exact(json!({"type":"permission","resource":"repo","collection":["app.example.post"]}))), "unknown":{}, "understood":{"resource":"repo","collections":["app.example.post"],"actions":["create","update","delete"]}}]})).unwrap();
+        let generated = adapter::permission_set_from_value(&exact(json!({"identity":"app.example.authFull", "marker_type":"app.example.authFull@/defs/main", "permissions":[{"status":"understood", "reason":{"reason":"known-resource"}, "declaration":exact_wire(&exact(json!({"type":"permission","resource":"repo","collection":["app.example.post"]}))), "unknown":{}, "understood":{"resource":"repo","collections":["app.example.post"],"actions":["create","update","delete"]}}]}))).unwrap();
         assert_eq!(
             authorize_permission_set(
                 &generated_permission_set(&generated).unwrap(),

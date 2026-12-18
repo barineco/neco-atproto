@@ -173,11 +173,14 @@ fn namespace_and_provenance_mutations_change_identity() {
     let fixture = repository_fixture();
     for index in 0..8 {
         let changed = mutated_event(&fixture.event, index);
-        assert_ne!(changed.identity(), fixture.event.identity());
-        assert_eq!(
-            fixture.witness.verify(&changed),
-            Err(PdsEventFailure::IncompleteProof)
+        assert_ne!(
+            changed.identity().expect("changed identity"),
+            fixture.event.identity().expect("fixture identity")
         );
+        assert!(matches!(
+            fixture.witness.verify(&changed),
+            Err(PdsEventFailure::IncompleteProof { .. })
+        ));
     }
 }
 
@@ -223,11 +226,10 @@ fn delivery_subscription_coverage_auth_capability_mutations_fail_typed() {
         cursor.clone(),
     )
     .expect("delivery Witness");
-    assert_eq!(
-        delivery.verify(&event, &coverage, &scope, "public-capability", &cursor),
-        Ok(())
-    );
-    assert_eq!(
+    assert!(delivery
+        .verify(&event, &coverage, &scope, "public-capability", &cursor)
+        .is_ok());
+    assert!(matches!(
         delivery.verify(
             &event,
             &coverage,
@@ -236,8 +238,8 @@ fn delivery_subscription_coverage_auth_capability_mutations_fail_typed() {
             &make_cursor(&event, "generation-2", 42)
         ),
         Err(PdsEventFailure::SourceGenerationMismatch)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         delivery.verify(
             &event,
             &coverage,
@@ -246,9 +248,9 @@ fn delivery_subscription_coverage_auth_capability_mutations_fail_typed() {
             &make_cursor(&event, "generation-1", 43)
         ),
         Err(PdsEventFailure::FutureCursor)
-    );
+    ));
     let changed_coverage = make_coverage("generation-1", 8, scope.clone());
-    assert_eq!(
+    assert!(matches!(
         delivery.verify(
             &event,
             &changed_coverage,
@@ -257,13 +259,13 @@ fn delivery_subscription_coverage_auth_capability_mutations_fail_typed() {
             &cursor
         ),
         Err(PdsEventFailure::CoverageMismatch)
-    );
+    ));
     let authenticated = PdsEventAuthScope::AuthenticatedAccount {
         did: "did:plc:alice".to_owned(),
         capability_identity: "account-capability".to_owned(),
         revocation_observation_revision: 1,
     };
-    assert_eq!(
+    assert!(matches!(
         delivery.verify(
             &event,
             &coverage,
@@ -272,7 +274,7 @@ fn delivery_subscription_coverage_auth_capability_mutations_fail_typed() {
             &cursor
         ),
         Err(PdsEventFailure::AuthenticationFailure)
-    );
+    ));
     let subscription = PdsSubscriptionWitness::verify_subscription(
         "subscription-1".to_owned(),
         &coverage,
@@ -281,11 +283,11 @@ fn delivery_subscription_coverage_auth_capability_mutations_fail_typed() {
         "generation-1".to_owned(),
     )
     .expect("subscription Witness");
-    assert_eq!(
+    assert!(matches!(
         subscription.verify(&coverage, &scope, "public-capability", "generation-2"),
         Err(PdsEventFailure::SourceGenerationMismatch)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         subscription.verify(
             &changed_coverage,
             &scope,
@@ -293,14 +295,14 @@ fn delivery_subscription_coverage_auth_capability_mutations_fail_typed() {
             "generation-1"
         ),
         Err(PdsEventFailure::CoverageMismatch)
-    );
+    ));
 }
 
 #[test]
 fn repository_event_verifier_rejects_missing_commit_mst_record_and_payload() {
     let fixture = repository_fixture();
     let empty = MemoryBlockStore::new();
-    assert_eq!(
+    assert!(matches!(
         verify_repository_event(
             &empty,
             &fixture.event,
@@ -308,8 +310,8 @@ fn repository_event_verifier_rejects_missing_commit_mst_record_and_payload() {
             None,
             &fixture.car
         ),
-        Err(PdsEventFailure::IncompleteProof)
-    );
+        Err(PdsEventFailure::IncompleteProof { .. })
+    ));
 
     let mut corrupted_mst = fixture.store.clone();
     let commit_bytes = corrupted_mst
@@ -318,7 +320,7 @@ fn repository_event_verifier_rejects_missing_commit_mst_record_and_payload() {
         .expect("commit");
     let commit = neco_atproto_repo::CommitData::decode(&commit_bytes).expect("commit");
     corrupted_mst.insert(commit.data().clone(), b"broken MST".to_vec());
-    assert_eq!(
+    assert!(matches!(
         verify_repository_event(
             &corrupted_mst,
             &fixture.event,
@@ -326,8 +328,8 @@ fn repository_event_verifier_rejects_missing_commit_mst_record_and_payload() {
             None,
             &fixture.car
         ),
-        Err(PdsEventFailure::IncompleteProof)
-    );
+        Err(PdsEventFailure::IncompleteProof { .. })
+    ));
 
     let mut corrupted_record = fixture.store.clone();
     let node_bytes = corrupted_record
@@ -338,7 +340,7 @@ fn repository_event_verifier_rejects_missing_commit_mst_record_and_payload() {
         .decode_node(&node_bytes)
         .expect("node");
     corrupted_record.insert(node.entries()[0].value().clone(), b"broken record".to_vec());
-    assert_eq!(
+    assert!(matches!(
         verify_repository_event(
             &corrupted_record,
             &fixture.event,
@@ -346,12 +348,12 @@ fn repository_event_verifier_rejects_missing_commit_mst_record_and_payload() {
             None,
             &fixture.car
         ),
-        Err(PdsEventFailure::IncompleteProof)
-    );
+        Err(PdsEventFailure::IncompleteProof { .. })
+    ));
 
     let mut other_payload = fixture.car.clone();
     other_payload.push(0);
-    assert_eq!(
+    assert!(matches!(
         verify_repository_event(
             &fixture.store,
             &fixture.event,
@@ -359,8 +361,8 @@ fn repository_event_verifier_rejects_missing_commit_mst_record_and_payload() {
             None,
             &other_payload
         ),
-        Err(PdsEventFailure::IncompleteProof)
-    );
+        Err(PdsEventFailure::IncompleteProof { .. })
+    ));
 }
 
 #[test]
@@ -385,10 +387,10 @@ fn serialized_witness_field_mutations_invalidate_seals() {
             serde_json::json!("mutated")
         };
         let changed: PdsEventWitness = serde_json::from_value(value).expect("deserialize");
-        assert_eq!(
+        assert!(matches!(
             changed.verify(&fixture.event),
-            Err(PdsEventFailure::IncompleteProof)
-        );
+            Err(PdsEventFailure::IncompleteProof { .. })
+        ));
     }
 }
 
@@ -417,7 +419,7 @@ fn identity_receipt_rejects_each_bound_field_mutation() {
     let event = PdsEventIdentity::new(namespace, provenance);
     let (receipt, witness) = verify_identity_event(&event, did.as_str(), "document-1", &payload)
         .expect("identity receipt");
-    assert_eq!(witness.verify(&event), Ok(()));
+    assert!(witness.verify(&event).is_ok());
     for (field, replacement) in [
         ("receipt_identity", "other-receipt"),
         ("event_identity", "other-event"),
@@ -430,9 +432,11 @@ fn identity_receipt_rejects_each_bound_field_mutation() {
         value[field] = serde_json::json!(replacement);
         let changed: DurableIdentityEventReceipt =
             serde_json::from_value(value).expect("changed identity receipt");
-        assert_eq!(
-            DurableEventProof::Identity(changed).verify(&event),
-            Err(PdsEventFailure::IncompleteProof),
+        assert!(
+            matches!(
+                DurableEventProof::Identity(changed).verify(&event),
+                Err(PdsEventFailure::IncompleteProof { .. })
+            ),
             "field {field}"
         );
     }
@@ -440,8 +444,8 @@ fn identity_receipt_rejects_each_bound_field_mutation() {
     value["verifier_version"] = serde_json::json!(2);
     let changed: DurableIdentityEventReceipt =
         serde_json::from_value(value).expect("changed identity receipt");
-    assert_eq!(
+    assert!(matches!(
         DurableEventProof::Identity(changed).verify(&event),
-        Err(PdsEventFailure::IncompleteProof)
-    );
+        Err(PdsEventFailure::IncompleteProof { .. })
+    ));
 }

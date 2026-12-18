@@ -53,7 +53,8 @@ impl<S: IndexStore> DatumCommitHook<S> {
     }
     fn read(blocks: &dyn BlockStore, cid: &Cid) -> Result<Vec<u8>, DatumError> {
         blocks
-            .read_block(cid)?
+            .read_block(cid)
+            .map_err(DatumError::block_store_cause)?
             .ok_or_else(|| DatumError::MissingBlock(cid.clone()))
     }
     fn index_record(
@@ -170,7 +171,8 @@ impl<S: IndexStore> DatumCommitHook<S> {
             return Err(DatumError::Snapshot(SnapshotCondition::MissingSource));
         }
         let final_records = MstWalker::new(blocks, &neco_atproto_repo::DagCborMstDecoder)
-            .verified_map(event.commit.data())?;
+            .verified_map(event.commit.data())
+            .map_err(DatumError::Mst)?;
         let mut prior_records = final_records.clone();
         let mut paths = std::collections::BTreeSet::new();
         for operation in &event.ops {
@@ -198,8 +200,9 @@ impl<S: IndexStore> DatumCommitHook<S> {
         if let Some(previous) = previous.as_ref() {
             let base = neco_atproto_repo::blockstore::MemoryBlockStore::new();
             let mut context = CandidateBlockStore::new(&base);
-            let restored =
-                neco_atproto_repo::MstWriter::new(&mut context).build_map(&prior_records)?;
+            let restored = neco_atproto_repo::MstWriter::new(&mut context)
+                .build_map(&prior_records)
+                .map_err(DatumError::Mst)?;
             if &restored != previous.data() {
                 return Err(DatumError::Snapshot(SnapshotCondition::DiffMismatch));
             }
@@ -253,7 +256,8 @@ impl<S: IndexStore> DatumCommitHook<S> {
             }
         }
         let records = MstWalker::new(blocks, &neco_atproto_repo::DagCborMstDecoder)
-            .verified_map(event.commit.data())?;
+            .verified_map(event.commit.data())
+            .map_err(DatumError::Mst)?;
         let mut candidate = DatumCandidate {
             store: self.store.candidate()?,
         };

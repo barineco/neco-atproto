@@ -6,6 +6,7 @@ use neco_atproto_server_core::context::ServerFailure;
 use neco_atproto_server_core::json::JsonValueExt;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+#[cfg(any(test, feature = "test-fixtures"))]
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -34,98 +35,130 @@ pub(crate) struct PdsCoreValidator {
     pub(crate) store: crate::store_adapter::PdsStoreAdapter,
 }
 
+pub(crate) struct DeactivateAccountValidator<'a> {
+    pub(crate) token_issuer: &'a PdsTokenIssuer,
+    pub(crate) store: &'a crate::store_adapter::PdsStoreAdapter,
+}
+
+impl TokenValidator for DeactivateAccountValidator<'_> {
+    fn validate(&self, token: &str) -> Result<AuthInfo, XrpcErrorResponse> {
+        validate_bearer_token(self.token_issuer, self.store, token, false)
+    }
+}
+
+fn validate_bearer_token(
+    token_issuer: &PdsTokenIssuer,
+    store: &crate::store_adapter::PdsStoreAdapter,
+    token: &str,
+    enforce_availability: bool,
+) -> Result<AuthInfo, XrpcErrorResponse> {
+    match token_issuer.verify(token) {
+        Ok(claims) => {
+            let session_key = crate::core::session_store_key(token).map_err(|cause| {
+                XrpcErrorResponse::new(
+                    500,
+                    Some("InternalServerError".into()),
+                    Some("session key digest failed".into()),
+                )
+                .with_source(cause)
+            })?;
+            let session = store
+                .get_session(&session_key)
+                .map_err(|cause| {
+                    XrpcErrorResponse::new(
+                        401,
+                        Some("InvalidToken".into()),
+                        Some("session lookup failed".into()),
+                    )
+                    .with_source(cause)
+                })?
+                .ok_or_else(|| {
+                    XrpcErrorResponse::new(
+                        401,
+                        Some("InvalidToken".into()),
+                        Some("session is revoked".into()),
+                    )
+                })?;
+            let stored_did = crate::contracts::parse_exact_json_bytes(&session)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("did")
+                        .and_then(necoherence::exact_json::JsonValue::as_str)
+                        .map(str::to_owned)
+                });
+            if stored_did.as_deref() != Some(claims.sub.as_str()) {
+                return Err(XrpcErrorResponse::new(
+                    401,
+                    Some("InvalidToken".into()),
+                    Some("session DID differs".into()),
+                ));
+            }
+            let account_bytes = store
+                .get_account_by_did(&claims.sub)
+                .map_err(|cause| {
+                    XrpcErrorResponse::new(
+                        500,
+                        Some("InternalServerError".into()),
+                        Some("account lookup failed".into()),
+                    )
+                    .with_source(cause)
+                })?
+                .ok_or_else(|| {
+                    XrpcErrorResponse::new(
+                        401,
+                        Some("InvalidToken".into()),
+                        Some("account is absent".into()),
+                    )
+                })?;
+            let account = PdsCore::decode_account_bytes(&account_bytes).map_err(|cause| {
+                XrpcErrorResponse::new(
+                    500,
+                    Some("InternalServerError".into()),
+                    Some("account decoding failed".into()),
+                )
+                .with_source(cause)
+            })?;
+            if account.credentials_revoked {
+                return Err(XrpcErrorResponse::new(
+                    401,
+                    Some("InvalidToken".into()),
+                    Some("account credentials are revoked".into()),
+                ));
+            }
+            if enforce_availability && !account.permits_bearer_session() {
+                return Err(XrpcErrorResponse::new(
+                    403,
+                    Some("Forbidden".into()),
+                    Some("account is not available".into()),
+                ));
+            }
+            Ok(AuthInfo {
+                did: claims.sub,
+                scope: if claims.raw_scope == "refresh" {
+                    AuthScope::Transitional
+                } else {
+                    claims.scope
+                },
+            })
+        }
+        Err(PdsError::TokenExpired) => Err(XrpcErrorResponse::new(
+            401,
+            Some("ExpiredToken".into()),
+            Some("token expired".into()),
+        )),
+        Err(error) => Err(XrpcErrorResponse::new(
+            401,
+            Some("InvalidToken".into()),
+            Some("invalid token".into()),
+        )
+        .with_source(error)),
+    }
+}
+
 impl TokenValidator for PdsCoreValidator {
     fn validate(&self, token: &str) -> Result<AuthInfo, XrpcErrorResponse> {
-        match self.token_issuer.verify(token) {
-            Ok(claims) => {
-                let session_key =
-                    crate::core::session_store_key(token).map_err(|_| XrpcErrorResponse {
-                        status: 500,
-                        error: Some("InternalServerError".into()),
-                        message: Some("session key digest failed".into()),
-                    })?;
-                let session = self
-                    .store
-                    .get_session(&session_key)
-                    .map_err(|_| XrpcErrorResponse {
-                        status: 401,
-                        error: Some("InvalidToken".into()),
-                        message: Some("session lookup failed".into()),
-                    })?
-                    .ok_or_else(|| XrpcErrorResponse {
-                        status: 401,
-                        error: Some("InvalidToken".into()),
-                        message: Some("session is revoked".into()),
-                    })?;
-                let stored_did = crate::contracts::parse_exact_json_bytes(&session)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("did")
-                            .and_then(necoherence::exact_json::JsonValue::as_str)
-                            .map(str::to_owned)
-                    });
-                if stored_did.as_deref() != Some(claims.sub.as_str()) {
-                    return Err(XrpcErrorResponse {
-                        status: 401,
-                        error: Some("InvalidToken".into()),
-                        message: Some("session DID differs".into()),
-                    });
-                }
-                let account_bytes = self
-                    .store
-                    .get_account_by_did(&claims.sub)
-                    .map_err(|_| XrpcErrorResponse {
-                        status: 500,
-                        error: Some("InternalServerError".into()),
-                        message: Some("account lookup failed".into()),
-                    })?
-                    .ok_or_else(|| XrpcErrorResponse {
-                        status: 401,
-                        error: Some("InvalidToken".into()),
-                        message: Some("account is absent".into()),
-                    })?;
-                let account = PdsCore::decode_account_bytes(&account_bytes).map_err(|_| {
-                    XrpcErrorResponse {
-                        status: 500,
-                        error: Some("InternalServerError".into()),
-                        message: Some("account decoding failed".into()),
-                    }
-                })?;
-                if account.credentials_revoked {
-                    return Err(XrpcErrorResponse {
-                        status: 401,
-                        error: Some("InvalidToken".into()),
-                        message: Some("account credentials are revoked".into()),
-                    });
-                }
-                if !account.permits_bearer_session() {
-                    return Err(XrpcErrorResponse {
-                        status: 403,
-                        error: Some("Forbidden".into()),
-                        message: Some("account is not available".into()),
-                    });
-                }
-                Ok(AuthInfo {
-                    did: claims.sub,
-                    scope: if claims.raw_scope == "refresh" {
-                        AuthScope::Transitional
-                    } else {
-                        claims.scope
-                    },
-                })
-            }
-            Err(PdsError::TokenExpired) => Err(XrpcErrorResponse {
-                status: 401,
-                error: Some("ExpiredToken".into()),
-                message: Some("token expired".into()),
-            }),
-            Err(_) => Err(XrpcErrorResponse {
-                status: 401,
-                error: Some("InvalidToken".into()),
-                message: Some("invalid token".into()),
-            }),
-        }
+        validate_bearer_token(&self.token_issuer, &self.store, token, true)
     }
 }
 
@@ -167,21 +200,31 @@ impl SdkPdsApp {
         self
     }
 
-    pub fn serve(self, addr: SocketAddr) -> Result<(), PdsError> {
+    pub fn serve(
+        self,
+        addr: SocketAddr,
+        sink: crate::ConnectionFailureSink,
+    ) -> Result<(), PdsError> {
         let listener = host::bind_listener(addr).map_err(|e| {
             PdsError::Internal(
-                ServerFailure::new("listener binding failed")
+                ServerFailure::new("serve", "listener binding failed")
                     .with_subject(addr.to_string())
                     .with_source(e),
             )
         })?;
-        self.serve_listener(listener)
+        self.serve_listener(listener, sink)
     }
 
-    pub fn serve_listener(self, listener: TcpListener) -> Result<(), PdsError> {
+    pub fn serve_listener(
+        self,
+        listener: TcpListener,
+        sink: crate::ConnectionFailureSink,
+    ) -> Result<(), PdsError> {
         let router = self.build_router();
-        host::serve(listener, router).map_err(|e| {
-            PdsError::Internal(ServerFailure::new("HTTP serving failed").with_source(e))
+        host::serve(listener, router, sink).map_err(|e| {
+            PdsError::Internal(
+                ServerFailure::new("serve_listener", "HTTP serving failed").with_source(e),
+            )
         })
     }
 
@@ -189,10 +232,14 @@ impl SdkPdsApp {
         self,
         listener: TcpListener,
         stop: Arc<std::sync::atomic::AtomicBool>,
+        sink: crate::ConnectionFailureSink,
     ) -> Result<(), PdsError> {
         let router = self.build_router();
-        host::serve_until_stopped(listener, router, stop).map_err(|e| {
-            PdsError::Internal(ServerFailure::new("HTTP serving failed").with_source(e))
+        host::serve_until_stopped(listener, router, stop, sink).map_err(|e| {
+            PdsError::Internal(
+                ServerFailure::new("serve_listener_until_stopped", "HTTP serving failed")
+                    .with_source(e),
+            )
         })
     }
 
@@ -200,73 +247,58 @@ impl SdkPdsApp {
         self.build_router()
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn persistent_state(
         &self,
     ) -> Result<crate::persistent_state::PersistentStateStore, PdsError> {
-        let core = self
-            .state
-            .lock()
-            .map_err(|_| PdsError::Internal(ServerFailure::new("PDS state lock is poisoned")))?;
-        core.repository_store
-            .persistent()
-            .map(|guard| guard.clone())
-            .map_err(|error| {
-                PdsError::Internal(
-                    ServerFailure::new("persistent state lock failed").with_source(error),
-                )
-            })
-    }
-
-    pub fn administer_account(
-        &self,
-        did: &Did,
-        command: crate::account::AccountAdministrationCommand,
-        capability_identity: &str,
-        observed_at: &str,
-    ) -> Result<(), PdsError> {
-        use crate::account::AccountLifecycleAdministrationPort;
-        let mut core = self
-            .state
-            .lock()
-            .map_err(|_| PdsError::Internal(ServerFailure::new("PDS state lock is poisoned")))?;
-        let mut port = crate::account::account_lifecycle_administration(&mut core);
-        let result = match command {
-            crate::account::AccountAdministrationCommand::Suspend => {
-                port.suspend(did, capability_identity, observed_at)
+        let core = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(PdsError::Internal(ServerFailure::new(
+                    "persistent_state",
+                    "PDS state lock is poisoned",
+                )));
             }
-            crate::account::AccountAdministrationCommand::Takedown => {
-                port.takedown(did, capability_identity, observed_at)
-            }
-            crate::account::AccountAdministrationCommand::Observe { active, status } => port
-                .observe(
-                    did,
-                    active,
-                    status.as_deref(),
-                    capability_identity,
-                    observed_at,
-                ),
         };
-        result.map_err(|error| {
-            PdsError::Internal(ServerFailure::new("administer account failed").with_source(error))
+        core.store.persistent_clone().map_err(|error| {
+            PdsError::Internal(
+                ServerFailure::new("persistent_state", "persistent state lock failed")
+                    .with_source(error),
+            )
         })
     }
 
-    pub fn activate_account(
+    pub fn apply_owner_action(
         &self,
         did: &Did,
-        capability_identity: &str,
+        action: crate::account_lifecycle::OwnerAction,
         observed_at: &str,
-    ) -> Result<crate::persistent_state::ActivationEventReceipt, PdsError> {
-        use crate::account::AccountLifecycleAdministrationPort;
-        let mut core = self
-            .state
-            .lock()
-            .map_err(|_| PdsError::Internal(ServerFailure::new("PDS state lock is poisoned")))?;
-        crate::account::account_lifecycle_administration(&mut core)
-            .activate(did, capability_identity, observed_at)
-            .map_err(|error| {
-                PdsError::Internal(ServerFailure::new("activate account failed").with_source(error))
-            })
+    ) -> Result<
+        necoherence::exact_json::JsonValue,
+        neco_atproto_server_core::context::PdsContextError,
+    > {
+        let mut core = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(
+                    neco_atproto_server_core::context::PdsContextError::Internal(
+                        ServerFailure::new("apply_owner_action", "PDS state lock is poisoned"),
+                    ),
+                );
+            }
+        };
+        let actor = crate::account_lifecycle::AccountActor::Owner { did: did.clone() };
+        crate::account::transition_persistent_account(
+            &mut core,
+            did,
+            action.into_account_action(),
+            &actor,
+            None,
+            observed_at,
+        )
+        .map(|outcome| outcome.output)
     }
 
     fn build_router(self) -> App<SharedState> {
@@ -348,23 +380,31 @@ impl SdkPdsApp {
                         let replay_state = Arc::downgrade(&state);
                         let replay_source: crate::firehose::ReplaySource =
                             Arc::new(move |cursor| {
-                                let core_arc = replay_state
-                                    .upgrade()
-                                    .ok_or_else(|| "PDS state is closed".to_owned())?;
-                                let core = core_arc
-                                    .lock()
-                                    .map_err(|_| "PDS state lock is poisoned".to_owned())?;
+                                let core_arc = replay_state.upgrade().ok_or_else(|| {
+                                    ServerFailure::new("replay_source", "PDS state is closed")
+                                })?;
+                                let core = match core_arc.lock() {
+                                    Ok(guard) => guard,
+                                    Err(poisoned) => {
+                                        drop(poisoned);
+                                        return Err(ServerFailure::new(
+                                            "replay_source",
+                                            "PDS state lock is poisoned",
+                                        ));
+                                    }
+                                };
                                 crate::firehose::classify_replay(&core, cursor)
                             });
+                        let rx = bus.subscribe();
                         ws.on_upgrade(move |socket| async move {
-                            crate::firehose::run_session(
+                            crate::firehose::run_session_with_receiver(
                                 socket,
-                                bus,
+                                rx,
                                 cursor,
                                 authorizer,
                                 replay_source,
                             )
-                            .await;
+                            .await
                         })
                     }
                 }),
@@ -450,67 +490,22 @@ impl SdkPdsApp {
                 host::post(|req: Request, state: SharedState| async move {
                     crate::oauth::http::handle_revoke(req, state)
                 }),
-            )
-            .route(
-                crate::admin::PATH_HEALTH,
-                host::get(|_req: Request, _state: SharedState| async move {
-                    crate::admin::handle_health()
-                }),
-            )
-            .route(
-                crate::admin::PATH_GET_ACCOUNT_INFO,
-                host::get(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_get_account_info(req, state)
-                }),
-            )
-            .route(
-                crate::admin::PATH_LIST_ACCOUNTS,
-                host::get(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_list_accounts(req, state)
-                }),
-            )
-            .route(
-                crate::admin::PATH_UPDATE_SUBJECT_STATUS,
-                host::post(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_update_subject_status(req, state)
-                }),
-            )
-            .route(
-                crate::admin::PATH_UPDATE_ACCOUNT_STATUS,
-                host::post(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_update_account_status(req, state)
-                }),
-            )
-            .route(
-                crate::admin::PATH_CREATE_INVITE_CODE,
-                host::post(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_create_invite_code(req, state)
-                }),
-            )
-            .route(
-                crate::admin::PATH_LIST_INVITE_CODES,
-                host::get(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_list_invite_codes(req, state)
-                }),
-            )
-            .route(
-                crate::admin::PATH_DISABLE_INVITE_CODES,
-                host::post(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_disable_invite_codes(req, state)
-                }),
-            )
-            .route(
-                crate::admin::PATH_LIST_REPOS,
-                host::get(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_list_repos(req, state)
-                }),
-            )
-            .route(
-                crate::admin::PATH_GET_SERVER_STATS,
-                host::get(|req: Request, state: SharedState| async move {
-                    crate::admin::handle_get_server_stats(req, state)
-                }),
             );
+
+        for route in crate::admin::ADMIN_ROUTES {
+            let handler = route.handler;
+            let endpoint = match route.method {
+                XrpcRouteMethod::Get => host::get(
+                    move |req: Request, state: SharedState| async move { handler(req, state) },
+                ),
+                XrpcRouteMethod::Post => {
+                    host::post(move |req: Request, state: SharedState| async move {
+                        handler(req, state)
+                    })
+                }
+            };
+            router = router.route(route.path, endpoint);
+        }
 
         for (path, handler) in get_routes {
             router = router.route(
@@ -538,7 +533,13 @@ async fn pds_auth_middleware(
     mut request: Request,
     next: host::MiddlewareNext<SharedState>,
 ) -> Response {
-    if crate::admin::is_admin_or_health_path(request.path()) {
+    if crate::admin::is_admin_or_health_path(request.path())
+        || matches!(
+            request.path(),
+            "/xrpc/com.atproto.server.deactivateAccount"
+                | "/xrpc/com.atproto.server.activateAccount"
+        )
+    {
         request.extensions_mut().insert(AuthInfo::anonymous());
         return next.run(request).await;
     }
@@ -612,7 +613,7 @@ pub struct PdsBuilder {
     repository_authority_port: Option<Arc<dyn RepositoryAuthorityPort>>,
     email_token_delivery: Option<Arc<dyn crate::account::EmailTokenDeliveryPort>>,
     enable_firehose: bool,
-    admin_config: crate::admin::AdminConfig,
+    admin_settings: crate::AdminSettings,
     get_routes: Vec<(String, PdsGetRouteHandler)>,
     extensions: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     data_dir: Option<PathBuf>,
@@ -633,7 +634,7 @@ impl PdsBuilder {
             repository_authority_port: None,
             email_token_delivery: None,
             enable_firehose: false,
-            admin_config: crate::admin::AdminConfig::default(),
+            admin_settings: crate::AdminSettings::new(),
             get_routes: Vec::new(),
             extensions: HashMap::new(),
             data_dir: None,
@@ -708,16 +709,26 @@ impl PdsBuilder {
     }
 
     pub fn admin_password(mut self, password: impl Into<String>) -> Self {
-        let password = password.into();
-        self.admin_config.password = (!password.is_empty()).then_some(password);
+        self.admin_settings = self.admin_settings.password(password);
+        self
+    }
+
+    pub fn admin_did(mut self, did: Did) -> Self {
+        self.admin_settings = self.admin_settings.admin_dids([did]);
+        self
+    }
+
+    pub fn admin_dids<I: IntoIterator<Item = Did>>(mut self, dids: I) -> Self {
+        self.admin_settings = self.admin_settings.admin_dids(dids);
         self
     }
 
     pub fn invite_code_required(mut self, required: bool) -> Self {
-        self.admin_config.invite_code_required = required;
+        self.admin_settings = self.admin_settings.invite_code_required(required);
         self
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn add_get_route<F, Fut>(mut self, path: &str, handler: F) -> Self
     where
         F: Fn(Request) -> Fut + Send + Sync + 'static,
@@ -739,38 +750,50 @@ impl PdsBuilder {
     }
 
     pub fn build_memory(self) -> Result<SdkPdsApp, PdsError> {
-        self.build_with_store(crate::store_adapter::PdsStoreAdapter::new())
+        let store = crate::store_adapter::PdsStoreAdapter::new().map_err(|error| {
+            PdsError::Internal(
+                ServerFailure::new("build_memory", "in-memory PDS store initialization failed")
+                    .with_source(error),
+            )
+        })?;
+        self.build_with_store(store)
     }
 
     pub fn build_file(self) -> Result<SdkPdsApp, PdsError> {
         let directory = self.data_dir.clone().ok_or_else(|| {
             PdsError::Internal(ServerFailure::new(
+                "build_file",
                 "data_dir must be set for file-backed PDS",
             ))
         })?;
         if self.plc_signer.is_none() {
             return Err(PdsError::Internal(ServerFailure::new(
+                "build_file",
                 "plc_signer must be set for file-backed PDS",
             )));
         }
         if self.repository_key_port.is_none() {
             return Err(PdsError::Internal(ServerFailure::new(
+                "build_file",
                 "repository_key_port must be set for file-backed PDS",
             )));
         }
         if self.identity_resolver.is_none() {
             return Err(PdsError::Internal(ServerFailure::new(
+                "build_file",
                 "identity_resolver must be set for file-backed PDS",
             )));
         }
         if self.plc_directory.is_none() {
             return Err(PdsError::Internal(ServerFailure::new(
+                "build_file",
                 "plc_directory must be set for file-backed PDS",
             )));
         }
         let store = crate::store_adapter::PdsStoreAdapter::open(directory).map_err(|error| {
             PdsError::Internal(
-                ServerFailure::new("persistent PDS store opening failed").with_source(error),
+                ServerFailure::new("build_file", "persistent PDS store opening failed")
+                    .with_source(error),
             )
         })?;
         self.build_with_store(store)
@@ -779,28 +802,39 @@ impl PdsBuilder {
     #[cfg(all(feature = "test-fixtures", not(test)))]
     pub fn build_test_fixture(mut self) -> SdkPdsApp {
         self.configure_test_fixture();
-        self.build_with_store(crate::store_adapter::PdsStoreAdapter::new())
-            .expect("fixture PDS construction cannot fail")
+        self.build_with_store(
+            crate::store_adapter::PdsStoreAdapter::new()
+                .expect("fixture PDS store construction cannot fail"),
+        )
+        .expect("fixture PDS construction cannot fail")
     }
 
     #[cfg(test)]
     pub(crate) fn build_test_fixture(mut self) -> SdkPdsApp {
         self.configure_test_fixture();
-        self.build_with_store(crate::store_adapter::PdsStoreAdapter::new())
-            .expect("fixture PDS construction cannot fail")
+        self.build_with_store(
+            crate::store_adapter::PdsStoreAdapter::new()
+                .expect("fixture PDS store construction cannot fail"),
+        )
+        .expect("fixture PDS construction cannot fail")
     }
 
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn build_file_test_fixture(mut self) -> Result<SdkPdsApp, PdsError> {
         let directory = self.data_dir.clone().ok_or_else(|| {
             PdsError::Internal(ServerFailure::new(
+                "build_file_test_fixture",
                 "data_dir must be set for file-backed PDS",
             ))
         })?;
         self.configure_test_fixture();
         let store = crate::store_adapter::PdsStoreAdapter::open(directory).map_err(|error| {
             PdsError::Internal(
-                ServerFailure::new("persistent PDS store opening failed").with_source(error),
+                ServerFailure::new(
+                    "build_file_test_fixture",
+                    "persistent PDS store opening failed",
+                )
+                .with_source(error),
             )
         })?;
         self.build_with_store(store)
@@ -833,21 +867,33 @@ impl PdsBuilder {
         store: crate::store_adapter::PdsStoreAdapter,
     ) -> Result<SdkPdsApp, PdsError> {
         let contracts = crate::contracts::PdsContracts::embedded().map_err(PdsError::Contracts)?;
-        let secret = self
-            .jwt_secret
-            .ok_or_else(|| PdsError::Internal(ServerFailure::new("jwt_secret must be set")))?;
+        let secret = self.jwt_secret.ok_or_else(|| {
+            PdsError::Internal(ServerFailure::new(
+                "build_with_store",
+                "jwt_secret must be set",
+            ))
+        })?;
         let pds_endpoint = self
             .pds_endpoint
             .unwrap_or_else(|| "https://pds.test".to_owned());
         let token_issuer = PdsTokenIssuer::new(secret);
         let repository_key_port = self.repository_key_port.ok_or_else(|| {
-            PdsError::Internal(ServerFailure::new("repository_key_port must be configured"))
+            PdsError::Internal(ServerFailure::new(
+                "build_with_store",
+                "repository_key_port must be configured",
+            ))
         })?;
         let identity_resolver = self.identity_resolver.ok_or_else(|| {
-            PdsError::Internal(ServerFailure::new("identity_resolver must be configured"))
+            PdsError::Internal(ServerFailure::new(
+                "build_with_store",
+                "identity_resolver must be configured",
+            ))
         })?;
         let plc_directory = self.plc_directory.ok_or_else(|| {
-            PdsError::Internal(ServerFailure::new("plc_directory must be configured"))
+            PdsError::Internal(ServerFailure::new(
+                "build_with_store",
+                "plc_directory must be configured",
+            ))
         })?;
         let repository_authority_port = self.repository_authority_port.unwrap_or_else(|| {
             Arc::new(PersistentRepositoryAuthorityPort::new(
@@ -857,6 +903,12 @@ impl PdsBuilder {
         });
         let repository_signing =
             RepositorySigningService::new(repository_key_port, repository_authority_port);
+        crate::account_lifecycle::legacy::migrate_legacy_accounts(&store).map_err(|cause| {
+            PdsError::Internal(
+                ServerFailure::new("build_with_store", "legacy account migration failed")
+                    .with_source(cause),
+            )
+        })?;
         let mut core = PdsCore::new_with_store(
             self.server_did,
             pds_endpoint,
@@ -867,20 +919,25 @@ impl PdsBuilder {
         )?;
 
         let plc_signer = self.plc_signer.ok_or_else(|| {
-            PdsError::Internal(ServerFailure::new("plc_signer must be configured"))
+            PdsError::Internal(ServerFailure::new(
+                "build_with_store",
+                "plc_signer must be configured",
+            ))
         })?;
         core.available_user_domains = self.available_user_domains;
         core.contact_email = self.contact_email;
-        core.admin_config = self.admin_config;
+        core.admin_config = self.admin_settings.to_admin_config();
         core.plc_signer = Some(plc_signer);
         core.plc_directory = Some(plc_directory);
         core.identity_resolver = Some(identity_resolver);
         core.email_token_delivery = self.email_token_delivery;
         crate::plc_update::recover_pending_updates(&mut core).map_err(|cause| {
             PdsError::Internal(
-                ServerFailure::new("pending PLC update recovery failed").with_source(cause),
+                ServerFailure::new("build_with_store", "pending PLC update recovery failed")
+                    .with_source(cause),
             )
         })?;
+        crate::core::recover_pending_plc_geneses(&mut core)?;
         core.verify_repository_startup()?;
 
         core.extensions = self.extensions;
@@ -888,12 +945,26 @@ impl PdsBuilder {
         let event_bus = if self.enable_firehose {
             let bus = Arc::new(build_event_bus(1024));
             let durable_cursor = core
-                .repository_store
-                .persistent()
-                .ok()
-                .and_then(|persistent| persistent.last_event_seq().ok())
-                .unwrap_or(0);
-            bus.resume_after(durable_cursor);
+                .store
+                .read(|view| view.last_seq())
+                .map_err(|err| {
+                    PdsError::Internal(
+                        ServerFailure::new("build_with_store", "persistent state lock failed")
+                            .with_source(err),
+                    )
+                })?
+                .map_err(|err| {
+                    PdsError::Internal(
+                        ServerFailure::new("build_with_store", "last event sequence lookup failed")
+                            .with_source(err),
+                    )
+                })?;
+            bus.resume_after(durable_cursor).map_err(|cause| {
+                PdsError::Internal(
+                    ServerFailure::new("build_with_store", "event bus resume failed")
+                        .with_source(cause),
+                )
+            })?;
             core.event_bus = Some(bus.clone());
             Some(bus)
         } else {
@@ -958,18 +1029,20 @@ pub mod testing {
                 ));
             }
             let document = state.document()?;
-            self.observed
-                .lock()
-                .map_err(|_| {
-                    IdentityFailure::new(
+            let mut observed = match self.observed.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    drop(poisoned);
+                    return Err(IdentityFailure::new(
                         IdentityFailureKind::Network,
                         "pds_identity",
                         "services/pds/src/builder.rs",
                         "identity",
                         "Network",
-                    )
-                })?
-                .insert(did.as_str().to_owned(), document);
+                    ));
+                }
+            };
+            observed.insert(did.as_str().to_owned(), document);
             Ok(operation.cid().as_str().to_owned())
         }
 
@@ -989,6 +1062,23 @@ pub mod testing {
                     )
                 })
         }
+
+        fn audit_cids(&self, did: &Did) -> Result<Vec<String>, IdentityFailure> {
+            Ok(self
+                .states
+                .lock()
+                .expect("directory states")
+                .get(did.as_str())
+                .map(|state| {
+                    let order = state.directory_assumption().operation_order();
+                    if order.is_empty() {
+                        vec![state.cid().as_str().to_owned()]
+                    } else {
+                        order.iter().map(|cid| cid.as_str().to_owned()).collect()
+                    }
+                })
+                .unwrap_or_default())
+        }
     }
 
     impl IdentityTransport for FixturePlcDirectory {
@@ -996,15 +1086,19 @@ pub mod testing {
             &mut self,
             handle: &Handle,
         ) -> Result<ResolutionObservation, IdentityFailure> {
-            let observed = self.observed.lock().map_err(|_| {
-                IdentityFailure::new(
-                    IdentityFailureKind::Network,
-                    "resolve_handle",
-                    "fixture-directory",
-                    handle.as_str(),
-                    "directory mutex poisoned",
-                )
-            })?;
+            let observed = match self.observed.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    drop(poisoned);
+                    return Err(IdentityFailure::new(
+                        IdentityFailureKind::Network,
+                        "resolve_handle",
+                        "fixture-directory",
+                        handle.as_str(),
+                        "directory mutex poisoned",
+                    ));
+                }
+            };
             let document = observed
                 .values()
                 .find(|document| document.claimed_handle() == Some(handle))
@@ -1038,28 +1132,42 @@ pub mod testing {
                 ))
             }
 
-            let document = self
-                .observed
-                .lock()
-                .map_err(|_| {
-                    IdentityFailure::new(
-                        IdentityFailureKind::Network,
+            let document = {
+                let observed = match self.observed.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => {
+                        drop(poisoned);
+                        return Err(IdentityFailure::new(
+                            IdentityFailureKind::Network,
+                            "pds_identity",
+                            "services/pds/src/builder.rs",
+                            "identity",
+                            "Network",
+                        ));
+                    }
+                };
+                observed
+                    .get(did.as_str())
+                    .cloned()
+                    .ok_or(IdentityFailure::new(
+                        IdentityFailureKind::DidNotFound,
                         "pds_identity",
                         "services/pds/src/builder.rs",
                         "identity",
-                        "Network",
+                        "DidNotFound",
+                    ))?
+            };
+            let raw =
+                crate::contracts::encode_exact_to_serde_value(document.raw()).map_err(|_| {
+                    IdentityFailure::new(
+                        IdentityFailureKind::MalformedResponse,
+                        "pds_identity",
+                        "services/pds/src/builder.rs",
+                        "identity",
+                        "MalformedResponse",
                     )
-                })?
-                .get(did.as_str())
-                .cloned()
-                .ok_or(IdentityFailure::new(
-                    IdentityFailureKind::DidNotFound,
-                    "pds_identity",
-                    "services/pds/src/builder.rs",
-                    "identity",
-                    "DidNotFound",
-                ))?;
-            observe_document(document.raw())
+                })?;
+            observe_document(&raw)
         }
     }
 
@@ -1095,8 +1203,10 @@ pub mod testing {
 
     impl RepositoryKeyPort for FixtureRepositorySecurity {
         fn prepare_key(&self) -> Result<PreparedRepositoryKey, RepositorySigningFailure> {
+            let now =
+                crate::api::pds_current_timestamp().map_err(RepositorySigningFailure::Clock)?;
             PreparedRepositoryKey::from_port(
-                format!("fixture-{}", crate::api::pds_current_timestamp()),
+                format!("fixture-{now}"),
                 self.public_key(&Did::new("did:plc:fixture").expect("fixture DID"))?,
             )
         }
@@ -1108,7 +1218,10 @@ pub mod testing {
         ) -> Result<BoundRepositoryKey, RepositorySigningFailure> {
             Ok(BoundRepositoryKey {
                 did: did.clone(),
-                key_identity: prepared.public_key().identity()?,
+                key_identity: prepared
+                    .public_key()
+                    .identity()
+                    .map_err(RepositorySigningFailure::Hash)?,
                 public_key: prepared.public_key().clone(),
             })
         }
@@ -1132,7 +1245,7 @@ pub mod testing {
             let public = self
                 .secret
                 .public_key()
-                .map_err(|_| RepositorySigningFailure::InvalidKey)?;
+                .map_err(RepositorySigningFailure::invalid_key_with_source)?;
             let bytes = public.to_sec1_bytes();
             Ok(RepositoryPublicKey::new(
                 neco_atproto_identity::did_key::KeyAlgorithm::Secp256k1,
@@ -1154,7 +1267,7 @@ pub mod testing {
             self.secret
                 .sign_ecdsa_prehash(prehash)
                 .map(|signature| signature.to_bytes())
-                .map_err(|_| RepositorySigningFailure::InvalidSignature)
+                .map_err(RepositorySigningFailure::invalid_signature_with_source)
         }
     }
 
@@ -1173,7 +1286,7 @@ pub mod testing {
                     None,
                     1,
                 )
-                .map_err(|_| RepositorySigningFailure::AccountNotHosted)?,
+                .map_err(RepositorySigningFailure::account_not_hosted_with_source)?,
                 lifecycle: RepositoryLifecycleState::EmbeddedPdsActive,
                 lifecycle_revision: 1,
             })
@@ -1189,7 +1302,8 @@ pub mod testing {
             Ok(DidAuthorityInput {
                 did: did.clone(),
                 pds_endpoint: "https://pds.example".to_owned(),
-                document_revision: crate::signing::identity_document_revision(&document_raw)?,
+                document_revision: crate::signing::identity_document_revision(&document_raw)
+                    .map_err(RepositorySigningFailure::Hash)?,
                 document_raw,
                 resolver_source_identity: "fixture.identity-resolver".to_owned(),
                 resolver_source_version: 1,
@@ -1235,7 +1349,12 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = stop.clone();
         let server = std::thread::spawn(move || {
-            host::serve_until_stopped(listener, app.into_router(), server_stop)
+            host::serve_until_stopped(
+                listener,
+                app.into_router(),
+                server_stop,
+                host::stderr_connection_failure_sink(),
+            )
         });
         let mut stream = std::net::TcpStream::connect(address).expect("connect");
         stream

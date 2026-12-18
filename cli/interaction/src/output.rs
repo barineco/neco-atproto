@@ -68,9 +68,11 @@ impl InterruptibleOutput {
                 if stopped.load(Ordering::Acquire) {
                     return Ok(OutputEvent::Interrupted);
                 }
-                let written = unsafe {
-                    libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset)
+                let Some(remaining) = bytes.get(offset..) else {
+                    break;
                 };
+                let written =
+                    unsafe { libc::write(fd, remaining.as_ptr().cast(), remaining.len()) };
                 if written > 0 {
                     offset += written as usize;
                     continue;

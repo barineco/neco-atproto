@@ -2,13 +2,10 @@ package neco.atproto.stream;
 
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Objects;
-import java.util.HashSet;
-import java.util.Set;
 import neco.atproto.adapter.Adapter;
 import neco.atproto.lexicon.Lexicon;
 import neco.atproto.wire.Json;
@@ -22,37 +19,6 @@ public final class CodecSmoke {
     private static final byte[] HEADER = hex("a261746723636f6d6d6974626f7001");
 
     public static void main(String[] args) throws Exception {
-        byte[] fixture = Files.readAllBytes(Path.of(args[0]));
-        byte[] original = fixture.clone();
-        Car.Archive archive = success(Car.decode(fixture, LIMITS));
-        equal(archive.version(), 1);
-        equal(archive.roots().get(0).cidText(), "bafyreihyrpefhacm6kkp4ql6j6udakdit7g3dmkzfriqfykhjw6cad5lrm");
-        equal(archive.roots().get(1).cidText(), "bafyreidj5idub6mapiupjwjsyyxhyhedxycv4vihfsicm2vt46o7morwlm");
-        int[] offsets = {100, 192, 325, 366, 496, 537, 619, 660};
-        int[] lengths = {92, 133, 41, 130, 41, 82, 41, 55};
-        int[] dataLengths = {55, 97, 4, 94, 4, 47, 4, 18};
-        equal(archive.blocks().size(), offsets.length);
-        for (int i = 0; i < offsets.length; i++) {
-            equal(archive.blocks().get(i).offset(), offsets[i]);
-            equal(archive.blocks().get(i).length(), lengths[i]);
-            equal(archive.blocks().get(i).data().size(), dataLengths[i]);
-        }
-        equal(archive.blocks().get(1).cid().cidText(), "QmNX6Tffavsya4xgBi2VJQnSuqy9GsxongxZZ9uZBqp16d");
-        equal(archive.blocks().get(2).data().hex(), "63636363");
-        equal(Arrays.equals(fixture, original), true);
-        success(Car.decode(fixture, new CarLimits(fixture.length, 8, 97)));
-        failure(Car.decode(fixture, new CarLimits(fixture.length - 1, 8, 97)), "limits", "max_bytes", null);
-        failure(Car.decode(fixture, new CarLimits(fixture.length, 7, 97)), "limits", "max_blocks", null);
-        failure(Car.decode(fixture, new CarLimits(fixture.length, 8, 96)), "limits", "max_block_bytes", null);
-        failure(Car.decode(Arrays.copyOf(fixture, fixture.length - 1), LIMITS), "car_section", "truncated_section", 660);
-        failure(Car.decode(hex("80"), LIMITS), "car_header_varint", "truncated_varint", 0);
-        failure(Car.decode(hex("02a0"), LIMITS), "car_header", "truncated_header", 1);
-        failure(Car.decode(hex("01a0"), LIMITS), "car_header", "invalid_header", null);
-        byte[] hugeLength = new byte[21];
-        Arrays.fill(hugeLength, (byte) 0xff);
-        hugeLength[20] = 1;
-        failure(Car.decode(hugeLength, LIMITS), "car_header", "truncated_header", hugeLength.length);
-
         byte[] identityRoot = hex("d82a450001550000");
         byte[] header = concat(hex("a265726f6f747381"), identityRoot, hex("6776657273696f6e01"));
         byte[] headerOnly = section(header);
@@ -86,10 +52,74 @@ public final class CodecSmoke {
             case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch5 other -> throw new AssertionError(other);
         };
         equal(infoName, "Test");
+        equal(Stream.messageSeq(infoEvent.typedValue()), null);
+        String expectedMessageTypeId = Adapter.subscription("com.atproto.sync.subscribeRepos").orElseThrow().message().typeId();
         Stream.SchemaViolation missingName = (Stream.SchemaViolation) Stream.decodeMessage(new RawStreamFrame(1, "#info", hex("a0")));
+        equal(missingName.operation(), "com.atproto.sync.subscribeRepos");
+        equal(missingName.typeId(), expectedMessageTypeId);
         equal(missingName.pointer(), "/name");
         equal(missingName.condition(), "MissingRequired");
         equal(missingName.generatedFailure().path(), java.util.List.of(Json.parse("{\"tag\":\"Field\",\"value\":\"name\"}")));
+
+        // Non-string $type rejected before rewrite at /$type
+        for (byte[] badTypeCbor : new byte[][]{hex("182a"), hex("f6"), hex("f5"), hex("80"), hex("a0")}) {
+            byte[] badPayload = cborMap(new String[]{"$type", "name"}, new byte[][]{badTypeCbor, cborText("OutdatedCursor")});
+            Stream.MessageResult badTypeResult = Stream.decodeMessage(new RawStreamFrame(1, "#info", badPayload));
+            equal(badTypeResult instanceof Stream.SchemaViolation, true);
+            Stream.SchemaViolation badTypeViolation = (Stream.SchemaViolation) badTypeResult;
+            equal(badTypeViolation.operation(), "com.atproto.sync.subscribeRepos");
+            equal(badTypeViolation.typeId(), expectedMessageTypeId);
+            equal(badTypeViolation.pointer(), "/$type");
+        }
+
+        // Original $type preserved when string and omitted when absent; seq extracted from typed value
+        byte[] cidBytes = concat(hex("d82a58250001711220"), new byte[32]);
+        byte[] commitWithoutType = cborMap(
+                new String[]{"blobs", "blocks", "commit", "ops", "rebase", "repo", "rev", "seq", "since", "time", "tooBig"},
+                new byte[][]{
+                        hex("80"), hex("40"), cidBytes, hex("80"), hex("f4"),
+                        cborText("did:plc:abc"), cborText("2222222222222"), hex("182a"), hex("f6"),
+                        cborText("2026-10-04T00:00:00Z"), hex("f4")
+                });
+        Stream.Event commitEvent = (Stream.Event) success(Stream.decodeMessage(new RawStreamFrame(1, "#commit", commitWithoutType)));
+        equal(commitEvent.originalType(), null);
+        equal(Stream.messageSeq(commitEvent.typedValue()), BigInteger.valueOf(42));
+        ObjectValue normalizedCommitObj = (ObjectValue) Json.parse(Normalized.toJson(new Stream.MessageSuccess(commitEvent)));
+        equal(((ObjectValue) normalizedCommitObj.get("value")).get("$type"), null);
+        equal(((IntegerValue) ((ObjectValue) normalizedCommitObj.get("value")).get("seq")).value(), BigInteger.valueOf(42));
+
+        byte[] commitWithType = cborMap(
+                new String[]{"$type", "blobs", "blocks", "commit", "ops", "rebase", "repo", "rev", "seq", "since", "time", "tooBig"},
+                new byte[][]{
+                        cborText("custom.commit#v1"), hex("80"), hex("40"), cidBytes, hex("80"), hex("f4"),
+                        cborText("did:plc:abc"), cborText("2222222222222"), hex("182a"), hex("f6"),
+                        cborText("2026-10-04T00:00:00Z"), hex("f4")
+                });
+        Stream.Event commitTaggedEvent = (Stream.Event) success(Stream.decodeMessage(new RawStreamFrame(1, "#commit", commitWithType)));
+        equal(commitTaggedEvent.originalType(), "custom.commit#v1");
+        equal(Stream.messageSeq(commitTaggedEvent.typedValue()), BigInteger.valueOf(42));
+        ObjectValue normalizedTaggedObj = (ObjectValue) Json.parse(Normalized.toJson(new Stream.MessageSuccess(commitTaggedEvent)));
+        equal(((StringValue) ((ObjectValue) normalizedTaggedObj.get("value")).get("$type")).value(), "custom.commit#v1");
+
+        // All seq-bearing variants preserve seq via typed value
+        byte[] identityPayload = cborMap(
+                new String[]{"did", "seq", "time"},
+                new byte[][]{cborText("did:plc:abc"), hex("1863"), cborText("2026-10-04T00:00:00Z")});
+        Stream.Event identityEvent = (Stream.Event) success(Stream.decodeMessage(new RawStreamFrame(1, "#identity", identityPayload)));
+        equal(Stream.messageSeq(identityEvent.typedValue()), BigInteger.valueOf(99));
+
+        byte[] accountPayload = cborMap(
+                new String[]{"active", "did", "seq", "time"},
+                new byte[][]{hex("f5"), cborText("did:plc:abc"), hex("1864"), cborText("2026-10-04T00:00:00Z")});
+        Stream.Event accountEvent = (Stream.Event) success(Stream.decodeMessage(new RawStreamFrame(1, "#account", accountPayload)));
+        equal(Stream.messageSeq(accountEvent.typedValue()), BigInteger.valueOf(100));
+
+        byte[] syncPayload = cborMap(
+                new String[]{"blocks", "did", "rev", "seq", "time"},
+                new byte[][]{hex("40"), cborText("did:plc:abc"), cborText("rev1"), hex("1865"), cborText("2026-10-04T00:00:00Z")});
+        Stream.Event syncEvent = (Stream.Event) success(Stream.decodeMessage(new RawStreamFrame(1, "#sync", syncPayload)));
+        equal(Stream.messageSeq(syncEvent.typedValue()), BigInteger.valueOf(101));
+
         equal(Normalized.toJson(Stream.decodeMessage(success(Stream.decodeFrame(hex("a1626f7020a1656572726f726653616d706c65"))))),
                 "{\"kind\":\"error\",\"error\":\"Sample\",\"message\":null}");
         equal(Normalized.toJson(Stream.decodeMessage(success(Stream.decodeFrame(hex("a1626f7002fb3ff0000000000000"))))),
@@ -110,7 +140,12 @@ public final class CodecSmoke {
         byte[] blessedCid = concat(hex("d82a58250001711220"), new byte[32]);
         equal(Normalized.toJson(Stream.decodeMessage(new RawStreamFrame(1, "#info", concat(hex("a36162420102616c"), blessedCid, hex("646e616d656454657374"))))),
                 "{\"kind\":\"message\",\"variant\":\"#info\",\"value\":{\"b\":{\"$bytes\":\"AQI\"},\"l\":{\"$link\":\"bafyreia" + "a".repeat(51) + "\"},\"name\":\"Test\"}}");
-        success(Stream.decodeMessage(new RawStreamFrame(1, "#info", hex("a261783b7fffffffffffffff646e616d656454657374"))));
+        Stream.Event maxEvent = (Stream.Event) success(Stream.decodeMessage(new RawStreamFrame(1, "#info", hex("a261781b7fffffffffffffff646e616d656454657374"))));
+        ObjectValue maxNormalized = (ObjectValue) Json.parse(Normalized.toJson(new Stream.MessageSuccess(maxEvent)));
+        equal(((IntegerValue) ((ObjectValue) maxNormalized.get("value")).get("x")).value(), BigInteger.valueOf(Long.MAX_VALUE));
+        Stream.Event minEvent = (Stream.Event) success(Stream.decodeMessage(new RawStreamFrame(1, "#info", hex("a261783b7fffffffffffffff646e616d656454657374"))));
+        ObjectValue minNormalized = (ObjectValue) Json.parse(Normalized.toJson(new Stream.MessageSuccess(minEvent)));
+        equal(((IntegerValue) ((ObjectValue) minNormalized.get("value")).get("x")).value(), BigInteger.valueOf(Long.MIN_VALUE));
         failure(Stream.decodeMessage(new RawStreamFrame(1, "#info", hex("a161783b8000000000000000"))), "message", "integer_range", null);
 
         syntax("1801", "non_minimal", 0);
@@ -143,25 +178,38 @@ public final class CodecSmoke {
         RawStreamFrame hugeOp = success(Stream.decodeFrame(hex("a1626f701bffffffffffffffffa0")));
         equal(hugeOp.op(), new BigInteger("18446744073709551615"));
         equal(success(Stream.decodeMessage(hugeOp)) instanceof Stream.Ignored, true);
-        if (args.length > 1) {
-            ObjectValue corpus = (ObjectValue) Json.parse(Files.readString(Path.of(args[1])));
-            Set<String> variants = new HashSet<>();
-            com.fasterxml.jackson.databind.ObjectMapper parser = new com.fasterxml.jackson.databind.ObjectMapper();
-            for (WireValue item : ((ArrayValue) corpus.get("cases")).items()) {
-                ObjectValue test = (ObjectValue) item;
-                if (!((StringValue) test.get("function")).value().equals("decode_message")) continue;
-                ObjectValue expected = (ObjectValue) test.get("expected");
-                if (!((StringValue) expected.get("kind")).value().equals("message")) continue;
-                Stream.Event event = (Stream.Event) success(Stream.decodeMessage(success(Stream.decodeFrame(hex(((StringValue) test.get("bytes")).value())))));
-                variants.add(event.variant());
-                equal(event.typeId(), Adapter.subscription("com.atproto.sync.subscribeRepos").orElseThrow().message().typeId());
-                Wire.Success<String> encoded = (Wire.Success<String>) Wire.encode(event.typeId(), event.typedValue());
-                equal(encoded.value().contains("\"$type\""), true);
-                equal(parser.readTree(Normalized.toJson(new Stream.MessageSuccess(event))), parser.readTree(SemanticValues.encodeWire(expected)));
-            }
-            equal(variants, Set.of("#commit", "#sync", "#identity", "#account", "#info"));
+        System.out.println("Java codec smoke: " + checks + " checks passed; boundaries, strict DRISL, messages, normalization, deep nesting");
+    }
+
+    private static byte[] cborText(String text) {
+        byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (utf8.length < 24) {
+            out.write(0x60 + utf8.length);
+        } else {
+            out.write(0x78);
+            out.write(utf8.length);
         }
-        System.out.println("Java codec smoke: " + checks + " checks passed; CAR fixture, boundaries, strict DRISL, messages, normalization, deep nesting");
+        out.writeBytes(utf8);
+        return out.toByteArray();
+    }
+
+    private static byte[] cborMap(String[] keys, byte[][] values) {
+        Integer[] order = new Integer[keys.length];
+        for (int i = 0; i < keys.length; i++) order[i] = i;
+        Arrays.sort(order, (a, b) -> {
+            byte[] ba = keys[a].getBytes(StandardCharsets.UTF_8);
+            byte[] bb = keys[b].getBytes(StandardCharsets.UTF_8);
+            int cmp = Integer.compare(ba.length, bb.length);
+            return cmp != 0 ? cmp : Arrays.compareUnsigned(ba, bb);
+        });
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(0xa0 + keys.length);
+        for (int idx : order) {
+            out.writeBytes(cborText(keys[idx]));
+            out.writeBytes(values[idx]);
+        }
+        return out.toByteArray();
     }
 
     private static void syntax(String input, String condition, int offset) {

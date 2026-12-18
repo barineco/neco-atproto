@@ -59,8 +59,15 @@ fn builder(keys: &[&Signer]) -> PlcOperationBuilder {
     }
     builder
 }
+fn to_serde(v: &necoherence::exact_json::JsonValue) -> Value {
+    let text = necoherence::semantic_codegen_runtime::encode_json(v).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+fn from_serde(v: Value) -> necoherence::exact_json::JsonValue {
+    necoherence::exact_json::parse_json_text(&v.to_string()).unwrap()
+}
 fn entry(did: &str, signed: &SignedPlcOperation, nullified: bool, time: &str) -> Value {
-    json!({"did":did,"operation":signed.raw(),"cid":signed.cid().as_str(),"nullified":nullified,"createdAt":time})
+    json!({"did":did,"operation":to_serde(signed.raw()),"cid":signed.cid().as_str(),"nullified":nullified,"createdAt":time})
 }
 fn verify(did: &str, entries: Value) -> Result<VerifiedPlcState, IdentityFailure> {
     AuditLog::decode(
@@ -105,7 +112,7 @@ fn real_legacy_genesis_and_modern_update_verify_and_derive() {
     )
     .unwrap();
     assert_eq!(audit.entries().len(), 2);
-    assert_eq!(audit.entries()[0].operation()["type"], "create");
+    assert_eq!(to_serde(audit.entries()[0].operation())["type"], "create");
     let legacy = SignedPlcOperation::decode_genesis(
         audit.entries()[0].operation().clone(),
         "existing legacy genesis",
@@ -128,7 +135,7 @@ fn real_legacy_genesis_and_modern_update_verify_and_derive() {
         document.pds_endpoint().unwrap(),
         Some("https://bsky.social")
     );
-    assert!(document.signing_key().is_some());
+    assert!(document.signing_key().unwrap().is_some());
     assert_eq!(document.source_kind(), SourceKind::Plc);
 }
 
@@ -147,9 +154,9 @@ fn genesis_and_rotation_use_distinct_signature_authority() {
     let update = builder(&[&b]).build_update(&previous).unwrap();
     assert!(update.clone().sign_update(&b, &previous).is_err());
     let signed = update.sign_update(&a, &previous).unwrap();
-    assert_eq!(signed.raw()["rotationKeys"], json!([b.did_key()]));
+    assert_eq!(to_serde(signed.raw())["rotationKeys"], json!([b.did_key()]));
     assert!(signed.genesis_did().is_none());
-    assert_eq!(cid(signed.raw()), signed.cid().as_str());
+    assert_eq!(cid(&to_serde(signed.raw())), signed.cid().as_str());
     let did = previous.did().as_str();
     let state = verify(
         did,
@@ -188,15 +195,15 @@ fn operation_schema_key_counts_uniqueness_and_size_are_constructed() {
         assert_eq!(result.is_ok(), count <= 5);
     }
     assert!(builder(&[&keys[0], &keys[0]]).build_genesis().is_err());
-    let mut raw = builder(&[&keys[0]]).build_genesis().unwrap().raw().clone();
+    let mut raw = to_serde(builder(&[&keys[0]]).build_genesis().unwrap().raw());
     raw["rotationKeys"] = json!([]);
-    assert!(UnsignedPlcOperation::new(raw, "empty keys").is_err());
-    let mut raw = builder(&[&keys[0]]).build_genesis().unwrap().raw().clone();
+    assert!(UnsignedPlcOperation::new(from_serde(raw), "empty keys").is_err());
+    let mut raw = to_serde(builder(&[&keys[0]]).build_genesis().unwrap().raw());
     raw["unknown"] = json!(true);
-    assert!(UnsignedPlcOperation::new(raw, "unknown field").is_err());
-    let mut raw = builder(&[&keys[0]]).build_genesis().unwrap().raw().clone();
+    assert!(UnsignedPlcOperation::new(from_serde(raw), "unknown field").is_err());
+    let mut raw = to_serde(builder(&[&keys[0]]).build_genesis().unwrap().raw());
     raw["alsoKnownAs"] = json!(["a".repeat(7500)]);
-    let unsigned = UnsignedPlcOperation::new(raw, "oversized").unwrap();
+    let unsigned = UnsignedPlcOperation::new(from_serde(raw), "oversized").unwrap();
     assert!(unsigned
         .sign_genesis(&keys[0])
         .unwrap_err()
@@ -500,6 +507,37 @@ fn historical_recovery_checks_each_exact_directory_time_window() {
 }
 
 #[test]
+fn plc_signature_rejection_set() {
+    let signer = Signer::new(7);
+    let signed = builder(&[&signer])
+        .build_genesis()
+        .unwrap()
+        .sign_genesis(&signer)
+        .unwrap();
+    let valid_sig = to_serde(signed.raw())["sig"].as_str().unwrap().to_owned();
+    assert_eq!(valid_sig.len(), 86);
+
+    let padding = format!("{valid_sig}==");
+    let rem_one = valid_sig[..85].to_owned();
+    let mut nonzero_trailing = valid_sig.as_bytes().to_vec();
+    *nonzero_trailing.last_mut().unwrap() = b'B';
+    let nonzero_trailing = String::from_utf8(nonzero_trailing).unwrap();
+    let non_url_char = format!("+{}", &valid_sig[1..]);
+
+    for (label, bad_sig) in [
+        ("padding", padding),
+        ("remainder-1", rem_one),
+        ("nonzero-trailing-bits", nonzero_trailing),
+        ("non-url-char", non_url_char),
+    ] {
+        let mut op = to_serde(signed.raw());
+        op["sig"] = json!(bad_sig);
+        let err = SignedPlcOperation::decode_genesis(from_serde(op), label).unwrap_err();
+        assert_eq!(err.kind(), IdentityFailureKind::Signature, "case {label}");
+    }
+}
+
+#[test]
 fn decoded_updates_apply_only_to_their_previous_authority_and_live_state() {
     let a = Signer::new(7);
     let b = Signer::new(9);
@@ -519,7 +557,7 @@ fn decoded_updates_apply_only_to_their_previous_authority_and_live_state() {
     assert_eq!(next.cid(), update.cid());
     assert_eq!(next.rotation_keys(), vec![b.did_key().to_owned()]);
     assert_eq!(
-        next.document().unwrap().signing_key().unwrap(),
+        next.document().unwrap().signing_key().unwrap().unwrap(),
         &neco_atproto_identity::did_key::parse_did_key(b.did_key()).unwrap()
     );
     let mismatch =
@@ -527,7 +565,7 @@ fn decoded_updates_apply_only_to_their_previous_authority_and_live_state() {
     assert_eq!(mismatch.kind(), IdentityFailureKind::Plc);
     assert_eq!(mismatch.locator(), "prev");
     assert!(next.apply(&update).is_err());
-    let mut outsider = update.raw().clone();
+    let mut outsider = to_serde(update.raw());
     let signature = b
         .sign(&Sha256::digest(unsigned.canonical_bytes()).expect("SHA-256"))
         .unwrap();
@@ -544,7 +582,7 @@ fn decoded_updates_apply_only_to_their_previous_authority_and_live_state() {
     }
     outsider["sig"] = json!(encoded);
     let unauthorized =
-        SignedPlcOperation::decode_update(outsider, &previous, "outsider").unwrap_err();
+        SignedPlcOperation::decode_update(from_serde(outsider), &previous, "outsider").unwrap_err();
     assert_eq!(unauthorized.kind(), IdentityFailureKind::Signature);
     let tombstone = UnsignedPlcOperation::tombstone(&previous)
         .unwrap()

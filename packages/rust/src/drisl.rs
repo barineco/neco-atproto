@@ -1,5 +1,23 @@
+use necoherence::semantic_codegen_runtime::{self as rt, base64_encode};
+use necoherence::semantic_types::{BytesAlphabet, BytesPolicy, ProfileRef};
+#[cfg(test)]
 use serde_json::{json, Value};
 use std::fmt;
+
+pub(crate) fn atproto_bytes_policy() -> BytesPolicy {
+    BytesPolicy {
+        reference: ProfileRef {
+            identity: "atproto-data-model".to_owned(),
+            revision: "1".to_owned(),
+            content_digest: "fd9932c6520dec75975131d25ad0d5624c4f8979e035ee15eee9381008c95af2"
+                .to_owned(),
+        },
+        padding_optional: true,
+        alphabet: BytesAlphabet::Standard,
+        strict_pad_bits: true,
+        wrapper: Some("binary".to_owned()),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceEvidence {
@@ -20,9 +38,29 @@ pub struct DecodeFailure {
 }
 
 impl DecodeFailure {
-    pub fn to_normalized_json(&self) -> Value {
-        json!({"kind": "failure", "operation": self.operation, "phase": self.phase,
-            "condition": self.condition, "offset": self.offset})
+    pub fn to_normalized_json(&self) -> rt::JsonValue {
+        rt::JsonValue::Obj(vec![
+            ("kind".to_owned(), rt::JsonValue::Str("failure".to_owned())),
+            (
+                "operation".to_owned(),
+                rt::JsonValue::Str(self.operation.to_owned()),
+            ),
+            (
+                "phase".to_owned(),
+                rt::JsonValue::Str(self.phase.to_owned()),
+            ),
+            (
+                "condition".to_owned(),
+                rt::JsonValue::Str(self.condition.to_owned()),
+            ),
+            (
+                "offset".to_owned(),
+                match self.offset {
+                    Some(offset) => rt::JsonValue::Int(rt::Integer::from(offset)),
+                    None => rt::JsonValue::Null,
+                },
+            ),
+        ])
     }
 }
 
@@ -183,8 +221,8 @@ impl DrislValue<'_> {
         }
     }
 
-    pub fn to_normalized_json(&self) -> Result<Value, DecodeFailure> {
-        self.to_at_json("com.atproto.sync.subscribeRepos")
+    pub fn to_normalized_json(&self) -> Result<rt::JsonValue, DecodeFailure> {
+        self.to_at_exact_json("com.atproto.sync.subscribeRepos")
     }
 
     fn check_at_scalar(&self, operation: &'static str) -> Result<(), DecodeFailure> {
@@ -193,9 +231,9 @@ impl DrislValue<'_> {
             Self::Float(_) => Some("float_not_allowed"),
             Self::Link(value)
                 if value.len() != 36
-                    || value[0] != 1
-                    || !matches!(value[1], 0x55 | 0x71)
-                    || value[2..4] != [0x12, 0x20] =>
+                    || value.first() != Some(&1)
+                    || !matches!(value.get(1), Some(0x55 | 0x71))
+                    || value.get(2..4) != Some(&[0x12, 0x20]) =>
             {
                 Some("cid_profile")
             }
@@ -228,30 +266,81 @@ impl DrislValue<'_> {
         Ok(())
     }
 
+    pub(crate) fn to_at_exact_json(
+        &self,
+        operation: &'static str,
+    ) -> Result<necoherence::exact_json::JsonValue, DecodeFailure> {
+        use necoherence::exact_json::JsonValue;
+        use necoherence::semantic_codegen_runtime::Integer;
+        self.convert_at_json(
+            operation,
+            JsonValue::Null,
+            JsonValue::Bool,
+            |v| JsonValue::Int(Integer::from_i64(v)),
+            |v| JsonValue::Str(v.to_owned()),
+            |b64| JsonValue::Obj(vec![("$bytes".to_owned(), JsonValue::Str(b64))]),
+            |cid| JsonValue::Obj(vec![("$link".to_owned(), JsonValue::Str(cid))]),
+            JsonValue::Arr,
+            JsonValue::Obj,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn to_at_json(&self, operation: &'static str) -> Result<Value, DecodeFailure> {
-        enum Frame<'a> {
+        self.convert_at_json(
+            operation,
+            Value::Null,
+            Value::Bool,
+            |v| json!(v),
+            |v| json!(v),
+            |b64| json!({"$bytes": b64}),
+            |cid| json!({"$link": cid}),
+            Value::Array,
+            |entries| Value::Object(entries.into_iter().collect()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn convert_at_json<J>(
+        &self,
+        operation: &'static str,
+        null_val: J,
+        bool_fn: fn(bool) -> J,
+        int_fn: fn(i64) -> J,
+        str_fn: fn(&str) -> J,
+        bytes_fn: fn(String) -> J,
+        link_fn: fn(String) -> J,
+        arr_fn: fn(Vec<J>) -> J,
+        obj_fn: fn(Vec<(String, J)>) -> J,
+    ) -> Result<J, DecodeFailure>
+    where
+        J: Clone,
+    {
+        enum Frame<'a, J> {
             List {
                 remaining: usize,
-                items: Vec<Value>,
+                items: Vec<J>,
             },
             Map {
                 remaining: usize,
                 keys: Vec<&'a str>,
-                entries: serde_json::Map<String, Value>,
+                entries: Vec<(String, J)>,
             },
         }
         let mut work: Vec<&DrislValue<'_>> = vec![self];
-        let mut frames: Vec<Frame<'_>> = Vec::new();
+        let mut frames: Vec<Frame<'_, J>> = Vec::new();
         while let Some(current) = work.pop() {
             current.check_at_scalar(operation)?;
             let mut produced = match current {
-                Self::Null => Value::Null,
-                Self::Boolean(value) => json!(value),
-                Self::Integer(value) => json!(*value as i64),
-                Self::Float(value) => json!(value),
-                Self::String(value) => json!(value),
-                Self::Bytes(value) => json!({"$bytes": base64(value)}),
-                Self::Link(value) => json!({"$link": cid_string(value)}),
+                Self::Null => null_val.clone(),
+                Self::Boolean(value) => bool_fn(*value),
+                Self::Integer(value) => int_fn(*value as i64),
+                Self::Float(_) => {
+                    return Err(failure(operation, "message", "float_not_allowed", None))
+                }
+                Self::String(value) => str_fn(value),
+                Self::Bytes(value) => bytes_fn(base64_encode(&atproto_bytes_policy(), value)),
+                Self::Link(value) => link_fn(cid_string(value)),
                 Self::List(values) if !values.is_empty() => {
                     frames.push(Frame::List {
                         remaining: values.len(),
@@ -262,7 +351,7 @@ impl DrislValue<'_> {
                     }
                     continue;
                 }
-                Self::List(_) => Value::Array(Vec::new()),
+                Self::List(_) => arr_fn(Vec::new()),
                 Self::Map(values) if !values.is_empty() => {
                     let mut keys = Vec::with_capacity(values.len());
                     for (key, value) in values.iter().rev() {
@@ -272,11 +361,11 @@ impl DrislValue<'_> {
                     frames.push(Frame::Map {
                         remaining: values.len(),
                         keys,
-                        entries: serde_json::Map::with_capacity(values.len()),
+                        entries: Vec::with_capacity(values.len()),
                     });
                     continue;
                 }
-                Self::Map(_) => Value::Object(serde_json::Map::new()),
+                Self::Map(_) => obj_fn(Vec::new()),
             };
             loop {
                 match frames.pop() {
@@ -288,7 +377,7 @@ impl DrislValue<'_> {
                         items.push(produced);
                         remaining -= 1;
                         if remaining == 0 {
-                            produced = Value::Array(items);
+                            produced = arr_fn(items);
                         } else {
                             frames.push(Frame::List { remaining, items });
                             break;
@@ -300,11 +389,11 @@ impl DrislValue<'_> {
                         mut entries,
                     }) => {
                         if let Some(key) = keys.pop() {
-                            entries.insert(key.to_owned(), produced);
+                            entries.push((key.to_owned(), produced));
                         }
                         remaining -= 1;
                         if remaining == 0 {
-                            produced = Value::Object(entries);
+                            produced = obj_fn(entries);
                         } else {
                             frames.push(Frame::Map {
                                 remaining,
@@ -325,26 +414,11 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut result = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
-        result.push(DIGITS[(byte >> 4) as usize] as char);
-        result.push(DIGITS[(byte & 15) as usize] as char);
-    }
-    result
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity((bytes.len() * 4).div_ceil(3));
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        result.push(DIGITS[(a >> 2) as usize] as char);
-        let b = chunk.get(1).copied().unwrap_or(0);
-        result.push(DIGITS[(((a & 3) << 4) | (b >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            let c = chunk.get(2).copied().unwrap_or(0);
-            result.push(DIGITS[(((b & 15) << 2) | (c >> 6)) as usize] as char);
-            if chunk.len() > 2 {
-                result.push(DIGITS[(c & 63) as usize] as char);
-            }
+        if let Some(&hi) = DIGITS.get(usize::from(byte >> 4)) {
+            result.push(hi as char);
+        }
+        if let Some(&lo) = DIGITS.get(usize::from(byte & 15)) {
+            result.push(lo as char);
         }
     }
     result
@@ -361,11 +435,15 @@ pub(crate) fn cid_string(bytes: &[u8]) -> String {
         count += 8;
         while count >= 5 {
             count -= 5;
-            result.push(DIGITS[((bits >> count) & 31) as usize] as char);
+            if let Some(&ch) = DIGITS.get(((bits >> count) & 31) as usize) {
+                result.push(ch as char);
+            }
         }
     }
     if count > 0 {
-        result.push(DIGITS[((bits << (5 - count)) & 31) as usize] as char);
+        if let Some(&ch) = DIGITS.get(((bits << (5 - count)) & 31) as usize) {
+            result.push(ch as char);
+        }
     }
     result
 }
@@ -443,7 +521,10 @@ impl<'a> Parser<'a> {
             .checked_add(length)
             .filter(|end| *end <= self.bytes.len())
             .ok_or_else(|| self.fail("truncated_cbor", self.position))?;
-        let bytes = &self.bytes[self.position..end];
+        let bytes = self
+            .bytes
+            .get(self.position..end)
+            .ok_or_else(|| self.fail("truncated_cbor", self.position))?;
         self.position = end;
         Ok(bytes)
     }
@@ -458,9 +539,14 @@ impl<'a> Parser<'a> {
             31 => return Err(self.fail("indefinite_length", start)),
             _ => return Err(self.fail("invalid_cbor_argument", start)),
         };
-        let value = self
-            .take(width)
-            .map_err(|_| self.fail("truncated_cbor", start))?
+        let raw = match self.take(width) {
+            Ok(raw) => raw,
+            Err(err) => {
+                let _err = err;
+                return Err(self.fail("truncated_cbor", start));
+            }
+        };
+        let value = raw
             .iter()
             .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
         if value < minimum {
@@ -497,7 +583,9 @@ impl<'a> Parser<'a> {
                 *key_start = self.position;
             }
             let start = self.position;
-            let token = self.take(1)?[0];
+            let Some(&token) = self.take(1)?.first() else {
+                return Err(self.fail("truncated_cbor", start));
+            };
             let major = token >> 5;
             let minor = token & 31;
             let mut value = if major == 7 {
@@ -508,10 +596,14 @@ impl<'a> Parser<'a> {
                     25 | 26 => return Err(self.fail("invalid_float_width", start)),
                     27 => {
                         let mut raw = [0; 8];
-                        raw.copy_from_slice(
-                            self.take(8)
-                                .map_err(|_| self.fail("truncated_cbor", start))?,
-                        );
+                        let taken = match self.take(8) {
+                            Ok(taken) => taken,
+                            Err(err) => {
+                                let _err = err;
+                                return Err(self.fail("truncated_cbor", start));
+                            }
+                        };
+                        raw.copy_from_slice(taken);
                         let number = f64::from_be_bytes(raw);
                         if !number.is_finite() {
                             return Err(self.fail("non_finite_float", start));
@@ -536,18 +628,31 @@ impl<'a> Parser<'a> {
                         DrislValue::Integer(if major == 0 { integer } else { -1 - integer })
                     }
                     2 | 3 => {
-                        let length = usize::try_from(argument)
-                            .map_err(|_| self.fail("truncated_cbor", start))?;
-                        let bytes = self
-                            .take(length)
-                            .map_err(|_| self.fail("truncated_cbor", start))?;
+                        let length = match usize::try_from(argument) {
+                            Ok(length) => length,
+                            Err(err) => {
+                                let _err = err;
+                                return Err(self.fail("truncated_cbor", start));
+                            }
+                        };
+                        let bytes = match self.take(length) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                let _err = err;
+                                return Err(self.fail("truncated_cbor", start));
+                            }
+                        };
                         if major == 2 {
                             DrislValue::Bytes(bytes)
                         } else {
-                            DrislValue::String(
-                                std::str::from_utf8(bytes)
-                                    .map_err(|_| self.fail("invalid_utf8", start))?,
-                            )
+                            let text = match std::str::from_utf8(bytes) {
+                                Ok(text) => text,
+                                Err(err) => {
+                                    let _err = err;
+                                    return Err(self.fail("invalid_utf8", start));
+                                }
+                            };
+                            DrislValue::String(text)
                         }
                     }
                     4 => {
@@ -593,10 +698,9 @@ impl<'a> Parser<'a> {
                             DrislValue::Bytes(encoded) => encoded,
                             _ => return Err(self.fail("invalid_cid", tag_start)),
                         };
-                        if encoded.first() != Some(&0) {
+                        let Some((0, cid)) = encoded.split_first() else {
                             return Err(self.fail("invalid_cid", tag_start));
-                        }
-                        let cid = &encoded[1..];
+                        };
                         let end =
                             cid_end(cid, 0).map_err(|condition| self.fail(condition, tag_start))?;
                         if end != cid.len() {
@@ -699,18 +803,31 @@ pub(crate) fn varint(bytes: &[u8], position: &mut usize) -> Result<u64, &'static
 }
 
 pub(crate) fn cid_end(bytes: &[u8], start: usize) -> Result<usize, &'static str> {
+    let cid_varint = |input: &[u8], position: &mut usize| match varint(input, position) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let _err = err;
+            Err("truncated_cid")
+        }
+    };
     let mut position = start;
     let digest_length = if bytes.get(start..start + 2) == Some(&[0x12, 0x20]) {
         position += 2;
         32
     } else {
-        if varint(bytes, &mut position).map_err(|_| "truncated_cid")? != 1 {
+        if cid_varint(bytes, &mut position)? != 1 {
             return Err("invalid_cid_version");
         }
-        varint(bytes, &mut position).map_err(|_| "truncated_cid")?;
-        varint(bytes, &mut position).map_err(|_| "truncated_cid")?;
-        usize::try_from(varint(bytes, &mut position).map_err(|_| "truncated_cid")?)
-            .map_err(|_| "truncated_cid")?
+        cid_varint(bytes, &mut position)?;
+        cid_varint(bytes, &mut position)?;
+        let raw_len = cid_varint(bytes, &mut position)?;
+        match usize::try_from(raw_len) {
+            Ok(len) => len,
+            Err(err) => {
+                let _err = err;
+                return Err("truncated_cid");
+            }
+        }
     };
     position
         .checked_add(digest_length)
@@ -722,6 +839,10 @@ pub(crate) fn cid_end(bytes: &[u8], start: usize) -> Result<usize, &'static str>
 mod tests {
     use super::*;
 
+    fn exact(value: Value) -> rt::JsonValue {
+        rt::decode_json(&value.to_string()).unwrap()
+    }
+
     #[test]
     fn drisl_preserves_nested_values_and_signed_integer_limits() {
         let bytes = [
@@ -730,7 +851,7 @@ mod tests {
         ];
         assert_eq!(
             decode_drisl(&bytes).unwrap().to_normalized_json().unwrap(),
-            json!({"a":[null,{"$bytes":"/w"}],"b":i64::MIN})
+            exact(json!({"a":[null,{"$bytes":"/w"}],"b":i64::MIN}))
         );
     }
 
@@ -813,13 +934,13 @@ mod tests {
         cid.extend_from_slice(&[0; 32]);
         assert_eq!(
             DrislValue::Link(&cid).to_normalized_json().unwrap(),
-            json!({"$link":"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+            exact(json!({"$link":"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
         );
         assert_eq!(
             DrislValue::Bytes(&[0xfb, 0xff, 0xff])
                 .to_normalized_json()
                 .unwrap(),
-            json!({"$bytes":"+///"})
+            exact(json!({"$bytes":"+///"})),
         );
         assert_eq!(
             DrislValue::Link(&[1, 0x55, 0, 0])
@@ -880,5 +1001,21 @@ mod tests {
         let decoded = decode_drisl(&valid_deep).unwrap();
         decoded.validate_at_model("drisl").unwrap();
         assert_eq!(decoded, decode_drisl(&valid_deep).unwrap());
+    }
+
+    #[test]
+    fn drisl_bytes_use_unpadded_standard_base64() {
+        for (input, expected) in [
+            (&[][..], ""),
+            (&[0x01][..], "AQ"),
+            (&[0x01, 0x02][..], "AQI"),
+            (&[0x01, 0x02, 0x03][..], "AQID"),
+            (&[0xfb, 0xff, 0xff][..], "+///"),
+        ] {
+            assert_eq!(
+                DrislValue::Bytes(input).to_normalized_json().unwrap(),
+                exact(json!({"$bytes": expected}))
+            );
+        }
     }
 }

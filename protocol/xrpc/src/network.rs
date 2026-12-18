@@ -2,10 +2,10 @@ use neco_sha2::{Sha256, Sha256Error};
 use necoherence::network_effect::{
     network_attempts, observe, observe_start, prepare, send_command, AttemptIdentity, AttemptInput,
     CommandStep, HostConfiguration, HttpWireInstruction, NetworkFailure, NetworkState, NetworkStep,
-    NetworkTerminal, PrepareStep,
+    NetworkTerminal, PrepareStep, StartedAttempt,
 };
 use necoherence::request_progression::{ExecutionHandle, RequestIdentity};
-use necoherence_http_adapter::UreqHttpAdapter;
+use necoherence_http_adapter::{UnknownExecution, UreqHttpAdapter};
 use std::sync::Arc;
 use std::thread;
 
@@ -29,6 +29,15 @@ pub struct OperationExecution {
 pub enum ExecutionFailure {
     Reducer(NetworkFailure),
     InstructionDigest(Sha256Error),
+    StartedMismatch {
+        expected: StartedAttempt,
+        actual: StartedAttempt,
+    },
+    Observe {
+        attempt: AttemptIdentity,
+        source: UnknownExecution,
+    },
+    UnexpectedStep,
 }
 
 impl std::fmt::Display for ExecutionFailure {
@@ -36,6 +45,15 @@ impl std::fmt::Display for ExecutionFailure {
         match self {
             Self::Reducer(failure) => write!(f, "network execution reducer failed: {failure:?}"),
             Self::InstructionDigest(error) => write!(f, "instruction digest failed: {error}"),
+            Self::StartedMismatch { expected, actual } => write!(
+                f,
+                "started attempt mismatch: expected {:?}, got {:?}",
+                expected.prepared.input.attempt, actual.prepared.input.attempt
+            ),
+            Self::Observe { attempt, source } => {
+                write!(f, "host observation failed for {attempt:?}: {source}")
+            }
+            Self::UnexpectedStep => write!(f, "unexpected network reducer step"),
         }
     }
 }
@@ -43,8 +61,9 @@ impl std::fmt::Display for ExecutionFailure {
 impl std::error::Error for ExecutionFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Reducer(_) => None,
+            Self::Reducer(_) | Self::StartedMismatch { .. } | Self::UnexpectedStep => None,
             Self::InstructionDigest(error) => Some(error),
+            Self::Observe { source, .. } => Some(source),
         }
     }
 }
@@ -140,21 +159,21 @@ impl OperationExecutor for HttpHostAdapter {
             NetworkStep::Rejected(_, failure) => return Err(ExecutionFailure::Reducer(failure)),
             NetworkStep::Pending(_, _)
             | NetworkStep::Late(_, _, _)
-            | NetworkStep::Duplicate(_, _, _) => {
-                unreachable!("observe_start returns Started, Terminal, or Rejected")
-            }
+            | NetworkStep::Duplicate(_, _, _) => return Err(ExecutionFailure::UnexpectedStep),
         };
         loop {
-            let observation = self.adapter.observe(&started).map_err(|_| {
-                ExecutionFailure::Reducer(NetworkFailure::UnknownAttempt {
-                    attempt: attempt.clone(),
-                })
-            })?;
+            let observation =
+                self.adapter
+                    .observe(&started)
+                    .map_err(|source| ExecutionFailure::Observe {
+                        attempt: attempt.clone(),
+                        source,
+                    })?;
             match observe(state, observation) {
                 NetworkStep::Pending(next, next_started)
                 | NetworkStep::Started(next, next_started) => {
+                    check_started_sequence(&started, &next_started)?;
                     state = next;
-                    debug_assert_eq!(next_started, started);
                     thread::yield_now();
                 }
                 NetworkStep::Terminal(next, settled) => {
@@ -172,10 +191,24 @@ impl OperationExecutor for HttpHostAdapter {
                     return Err(ExecutionFailure::Reducer(failure));
                 }
                 NetworkStep::Late(_, _, _) | NetworkStep::Duplicate(_, _, _) => {
-                    unreachable!("the first delivered observation settles the attempt")
+                    return Err(ExecutionFailure::UnexpectedStep);
                 }
             }
         }
+    }
+}
+
+pub fn check_started_sequence(
+    expected: &StartedAttempt,
+    actual: &StartedAttempt,
+) -> Result<(), ExecutionFailure> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(ExecutionFailure::StartedMismatch {
+            expected: expected.clone(),
+            actual: actual.clone(),
+        })
     }
 }
 
@@ -222,15 +255,94 @@ pub fn instruction_digest(instruction: &HttpWireInstruction) -> Result<String, E
     append_field(&mut bytes, &instruction.body);
     let digest = Sha256::digest(&bytes).map_err(ExecutionFailure::InstructionDigest)?;
     let mut encoded = String::with_capacity(digest.len() * 2);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     for byte in digest {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        encoded.push(hex_digit(byte >> 4));
+        encoded.push(hex_digit(byte & 0x0f));
     }
     Ok(encoded)
+}
+
+fn hex_digit(nibble: u8) -> char {
+    match nibble & 0x0f {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        9 => '9',
+        10 => 'a',
+        11 => 'b',
+        12 => 'c',
+        13 => 'd',
+        14 => 'e',
+        _ => 'f',
+    }
 }
 
 fn append_field(target: &mut Vec<u8>, value: &[u8]) {
     target.extend_from_slice(&(value.len() as u64).to_be_bytes());
     target.extend_from_slice(value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use necoherence::network_effect::{AttemptChain, PreparedAttempt};
+
+    fn started_attempt(handle_value: &str) -> StartedAttempt {
+        let input = AttemptInput {
+            attempt: AttemptIdentity {
+                logical: RequestIdentity {
+                    kind: "com.example.test".to_owned(),
+                    provenance: "test".to_owned(),
+                    revision: 0u8.into(),
+                },
+                ordinal: 0u8.into(),
+            },
+            instruction: HttpWireInstruction {
+                method: "GET".to_owned(),
+                target: "https://example.com/xrpc/com.example.test".to_owned(),
+                headers: vec![],
+                body: vec![],
+            },
+            deadline: None,
+            configuration: HostConfiguration {
+                request_body_limit: 4096u16.into(),
+                response_body_limit: 4096u16.into(),
+                cancellation: None,
+                monotonic_clock: None,
+            },
+        };
+        StartedAttempt {
+            prepared: PreparedAttempt {
+                input: Arc::new(input),
+                chain: AttemptChain::Root,
+            },
+            handle: ExecutionHandle {
+                value: handle_value.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn network_sequence_failure_names_condition() {
+        let expected = started_attempt("handle-1");
+        let actual = started_attempt("handle-2");
+        let failure = check_started_sequence(&expected, &actual).unwrap_err();
+        assert!(std::error::Error::source(&failure).is_none());
+        match failure {
+            ExecutionFailure::StartedMismatch {
+                expected: got_expected,
+                actual: got_actual,
+            } => {
+                assert_eq!(got_expected, expected);
+                assert_eq!(got_actual, actual);
+            }
+            other => panic!("unexpected failure variant: {other:?}"),
+        }
+    }
 }

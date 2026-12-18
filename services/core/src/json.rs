@@ -48,7 +48,9 @@ impl JsonValueExt for JsonValue {
 
     fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Num(value) => u64::try_from(value).ok(),
+            Self::Int(value) => necoherence::Natural::try_from_integer(value)
+                .ok()
+                .and_then(|nat| u64::try_from(&nat).ok()),
             _ => None,
         }
     }

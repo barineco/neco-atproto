@@ -49,10 +49,12 @@ pub fn handle(
         .hosts()
         .iter()
         .find(|host| host.url == params.hostname)
-        .ok_or_else(|| XrpcErrorResponse {
-            status: 404,
-            error: Some("HostNotFound".into()),
-            message: Some("host not found".into()),
+        .ok_or_else(|| {
+            XrpcErrorResponse::new(
+                404,
+                Some("HostNotFound".into()),
+                Some("host not found".into()),
+            )
         })?;
 
     Ok(GetHostStatusOutput {
@@ -71,10 +73,10 @@ pub(crate) fn host_json(
 ) -> JsonValue {
     let mut fields = vec![("hostname".to_owned(), JsonValue::Str(hostname.to_owned()))];
     if let Some(value) = seq {
-        fields.push(("seq".to_owned(), JsonValue::Num((value).into())));
+        fields.push(("seq".to_owned(), JsonValue::Int((value).into())));
     }
     if let Some(value) = account_count {
-        fields.push(("accountCount".to_owned(), JsonValue::Num((value).into())));
+        fields.push(("accountCount".to_owned(), JsonValue::Int((value).into())));
     }
     if let Some(value) = status {
         fields.push(("status".to_owned(), JsonValue::Str(value.to_owned())));

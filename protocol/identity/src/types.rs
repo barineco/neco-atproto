@@ -1,6 +1,7 @@
 use crate::did_key::ParsedDidKey;
 use crate::failure::IdentityFailure;
 use neco_atproto_core::{Did, Handle};
+use necoherence::exact_json::JsonValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
@@ -9,22 +10,22 @@ pub enum SourceKind {
     Plc,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DidDocument {
     pub(crate) id: Did,
-    pub(crate) raw: serde_json::Value,
+    pub(crate) raw: JsonValue,
     pub(crate) origin: String,
     pub(crate) source: SourceKind,
     pub(crate) claimed_handle: Option<Handle>,
     pub(crate) pds_endpoint: Result<Option<String>, IdentityFailure>,
-    pub(crate) signing_key: Option<ParsedDidKey>,
+    pub(crate) signing_key: Result<Option<ParsedDidKey>, IdentityFailure>,
 }
 
 impl DidDocument {
     pub fn id(&self) -> &Did {
         &self.id
     }
-    pub fn raw(&self) -> &serde_json::Value {
+    pub fn raw(&self) -> &JsonValue {
         &self.raw
     }
     pub fn origin(&self) -> &str {
@@ -39,12 +40,12 @@ impl DidDocument {
     pub fn pds_endpoint(&self) -> Result<Option<&str>, &IdentityFailure> {
         self.pds_endpoint.as_ref().map(|v| v.as_deref())
     }
-    pub fn signing_key(&self) -> Option<&ParsedDidKey> {
-        self.signing_key.as_ref()
+    pub fn signing_key(&self) -> Result<Option<&ParsedDidKey>, &IdentityFailure> {
+        self.signing_key.as_ref().map(|v| v.as_ref())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum HandleStatus {
     Verified(Handle),
     Invalid {
@@ -53,7 +54,7 @@ pub enum HandleStatus {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct IdentityInfo {
     pub(crate) did_doc: DidDocument,
     pub(crate) handle_status: HandleStatus,

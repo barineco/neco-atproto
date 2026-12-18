@@ -1,0 +1,8 @@
+name = "visibility_ok"
+version = "0.1.0"
+target = "erlang"
+
+[dependencies]
+gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+neco_atproto = { path = "../.." }
+necoherence = ">= 0.4.0 and < 0.6.0"

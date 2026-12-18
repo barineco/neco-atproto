@@ -18,7 +18,7 @@ pub enum ApplyWriteAction {
     Delete,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum MutationError {
     MissingRecordCid,
     MissingRecordBlock(Cid),
@@ -34,7 +34,10 @@ pub enum MutationError {
         proposed: Tid,
     },
     EmptyBatch,
-    PublishFailed,
+    PublishFailed {
+        condition: &'static str,
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     ForeignRepository {
         expected: String,
         actual: String,
@@ -85,7 +88,10 @@ impl std::fmt::Display for MutationError {
                 proposed.as_str()
             ),
             Self::EmptyBatch => f.write_str("writes must contain a mutation"),
-            Self::PublishFailed => f.write_str("repository publication failed"),
+            Self::PublishFailed { condition, source } => match source {
+                Some(source) => write!(f, "repository publication failed ({condition}): {source}"),
+                None => write!(f, "repository publication failed: {condition}"),
+            },
             Self::ForeignRepository { expected, actual } => write!(
                 f,
                 "repository differs: expected {expected}, actual {actual}"
@@ -124,10 +130,121 @@ impl std::error::Error for MutationError {
             Self::InvalidRepositoryPath(cause) => Some(cause),
             Self::RecordAdmission { cause, .. } => Some(cause.as_ref()),
             Self::RecordValidationRejected { reason, .. } => Some(reason),
+            Self::PublishFailed { source, .. } => source.as_deref().map(|cause| cause as _),
             _ => None,
         }
     }
 }
+
+impl PartialEq for MutationError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::MissingRecordCid, Self::MissingRecordCid) => true,
+            (Self::MissingRecordBlock(left), Self::MissingRecordBlock(right)) => left == right,
+            (Self::RecordBlockCidMismatch(left), Self::RecordBlockCidMismatch(right)) => {
+                left == right
+            }
+            (Self::CidComputeFailed(left), Self::CidComputeFailed(right)) => left == right,
+            (Self::RecordAlreadyExists, Self::RecordAlreadyExists) => true,
+            (Self::RecordMissing, Self::RecordMissing) => true,
+            (Self::MstFailed(left), Self::MstFailed(right)) => left == right,
+            (Self::SignFailed(left), Self::SignFailed(right)) => left == right,
+            (Self::CommitInitFailed(left), Self::CommitInitFailed(right)) => left == right,
+            (
+                Self::RevisionNotIncreasing {
+                    previous: left_prev,
+                    proposed: left_prop,
+                },
+                Self::RevisionNotIncreasing {
+                    previous: right_prev,
+                    proposed: right_prop,
+                },
+            ) => left_prev == right_prev && left_prop == right_prop,
+            (Self::EmptyBatch, Self::EmptyBatch) => true,
+            (
+                Self::PublishFailed {
+                    condition: left_condition,
+                    source: left_source,
+                },
+                Self::PublishFailed {
+                    condition: right_condition,
+                    source: right_source,
+                },
+            ) => {
+                left_condition == right_condition && left_source.is_some() == right_source.is_some()
+            }
+            (
+                Self::ForeignRepository {
+                    expected: left_expected,
+                    actual: left_actual,
+                },
+                Self::ForeignRepository {
+                    expected: right_expected,
+                    actual: right_actual,
+                },
+            ) => left_expected == right_expected && left_actual == right_actual,
+            (
+                Self::Store {
+                    operation: left_op,
+                    cid: left_cid,
+                    cause: left_cause,
+                },
+                Self::Store {
+                    operation: right_op,
+                    cid: right_cid,
+                    cause: right_cause,
+                },
+            ) => left_op == right_op && left_cid == right_cid && left_cause == right_cause,
+            (Self::InvalidRepositoryPath(left), Self::InvalidRepositoryPath(right)) => {
+                left == right
+            }
+            (
+                Self::RecordAdmission {
+                    path: left_path,
+                    cause: left_cause,
+                },
+                Self::RecordAdmission {
+                    path: right_path,
+                    cause: right_cause,
+                },
+            ) => left_path == right_path && left_cause == right_cause,
+            (Self::UnknownRecordSchema(left), Self::UnknownRecordSchema(right)) => left == right,
+            (
+                Self::RecordValidationRejected {
+                    collection: left_collection,
+                    reason: left_reason,
+                },
+                Self::RecordValidationRejected {
+                    collection: right_collection,
+                    reason: right_reason,
+                },
+            ) => left_collection == right_collection && left_reason == right_reason,
+            (
+                Self::InvalidSwap {
+                    expected: left_expected,
+                    actual: left_actual,
+                },
+                Self::InvalidSwap {
+                    expected: right_expected,
+                    actual: right_actual,
+                },
+            ) => left_expected == right_expected && left_actual == right_actual,
+            (
+                Self::InvalidSwapCommit {
+                    expected: left_expected,
+                    actual: left_actual,
+                },
+                Self::InvalidSwapCommit {
+                    expected: right_expected,
+                    actual: right_actual,
+                },
+            ) => left_expected == right_expected && left_actual == right_actual,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MutationError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedRepositoryMutation {
@@ -421,8 +538,8 @@ impl MutationBatch {
 
         let mut candidate = CandidateBlockStore::new(store);
         for (cid, bytes) in record_blocks {
-            let parsed = neco_cid::Cid::from_multibase(cid.as_str())
-                .map_err(|_| MutationError::RecordBlockCidMismatch(cid.clone()))?;
+            let parsed = crate::cid_bridge::core_cid_to_binary(cid)
+                .map_err(MutationError::CidComputeFailed)?;
             let actual = compute_cid(parsed.codec(), bytes)
                 .map_err(MutationError::CidComputeFailed)?
                 .to_multibase(Base::Base32Lower);
@@ -431,13 +548,16 @@ impl MutationBatch {
             }
             candidate
                 .write_block(cid.clone(), bytes.clone())
-                .map_err(|_| MutationError::PublishFailed)?;
+                .map_err(|cause| MutationError::PublishFailed {
+                    condition: "stage record block",
+                    source: Some(Box::new(cause)),
+                })?;
         }
 
         let mut records = match current_commit {
-            Some((_, commit)) => {
-                MstWalker::new(&candidate, &DagCborMstDecoder).verified_map(commit.data())?
-            }
+            Some((_, commit)) => MstWalker::new(&candidate, &DagCborMstDecoder)
+                .verified_map(commit.data())
+                .map_err(MutationError::MstFailed)?,
             None => std::collections::BTreeMap::new(),
         };
         for path in records.keys() {
@@ -487,9 +607,11 @@ impl MutationBatch {
             }
         }
 
-        let new_root = MstWriter::new(&mut candidate).build_map(&records)?;
+        let new_root = MstWriter::new(&mut candidate)
+            .build_map(&records)
+            .map_err(MutationError::MstFailed)?;
         let final_diff = crate::mst_diff::diff_maps(previous_records, records);
-        let commit = CommitData::new(
+        let commit = crate::commit_data::UnsignedCommitData::new(
             did.to_owned(),
             revision.as_str().to_owned(),
             new_root,
@@ -497,7 +619,8 @@ impl MutationBatch {
         )
         .map_err(MutationError::CommitInitFailed)?;
 
-        let signed = sign_commit(signer, &commit, &mut candidate)?;
+        let signed =
+            sign_commit(signer, &commit, &mut candidate).map_err(MutationError::SignFailed)?;
         let (signed_commit, signed_commit_cid) = signed;
         Ok(PreparedRepositoryMutation {
             staged_blocks: candidate.into_staged(),
@@ -506,18 +629,6 @@ impl MutationBatch {
             base_head: current_commit_cid.cloned(),
             final_diff,
         })
-    }
-}
-
-impl From<MstError> for MutationError {
-    fn from(value: MstError) -> Self {
-        Self::MstFailed(value)
-    }
-}
-
-impl From<CommitSignError> for MutationError {
-    fn from(value: CommitSignError) -> Self {
-        Self::SignFailed(value)
     }
 }
 
@@ -551,7 +662,7 @@ fn validate_swap_commit(expected: Option<&Cid>, actual: Option<&Cid>) -> Result<
 mod tests {
     use super::{MutationBatch, MutationError, RepoWrite};
     use crate::blockstore::{BlockStore, MemoryBlockStore};
-    use crate::commit_data::CommitData;
+    use crate::commit_data::{CommitData, UnsignedCommitData};
     use crate::commit_sign::SecpCommitSigner;
     use crate::commit_verify::{verify_commit_signature, SigningKey};
     use crate::dag_cbor_mst::DagCborMstDecoder;
@@ -650,7 +761,12 @@ mod tests {
 
         assert_eq!(next_commit.did().as_str(), did);
         assert_eq!(next_commit.prev(), None);
-        verify_commit_signature(&next_commit, &SigningKey::K256(public)).expect("verify");
+        let key = SigningKey::new(
+            neco_atproto_identity::KeyAlgorithm::Secp256k1,
+            &public.to_sec1_bytes(),
+        )
+        .expect("key");
+        verify_commit_signature(&next_commit, &key).expect("verify");
 
         let stored_commit = store
             .read_block(&next_commit_cid)
@@ -702,7 +818,7 @@ mod tests {
                     .insert(None, &mst_key(&post), cid_for_record(b"initial-post"))
                     .expect("insert")
             };
-            let commit = CommitData::new(did.into(), "3k7c4o5j7z2ac".into(), root, None)
+            let commit = UnsignedCommitData::new(did.into(), "3k7c4o5j7z2ac".into(), root, None)
                 .expect("valid commit");
             let (commit, commit_cid) =
                 crate::commit_sign::sign_commit(&signer, &commit, &mut store).expect("sign");
@@ -749,48 +865,5 @@ mod tests {
             ),
         ]))
         .unwrap()
-    }
-
-    #[test]
-    fn adoption_retains_signed_commit_encoding_cause() {
-        let root = Cid::new(
-            neco_cid::Cid::compute(neco_cid::Codec::DagCbor, b"root")
-                .unwrap()
-                .to_multibase(neco_cid::Base::Base32Lower),
-        )
-        .unwrap();
-        let cid = Cid::new(
-            neco_cid::Cid::compute(neco_cid::Codec::DagCbor, b"commit")
-                .unwrap()
-                .to_multibase(neco_cid::Base::Base32Lower),
-        )
-        .unwrap();
-        let commit = CommitData::new(
-            "did:plc:alice".into(),
-            neco_atproto_core::Tid::next(None, 1, 0)
-                .unwrap()
-                .as_str()
-                .into(),
-            root,
-            None,
-        )
-        .unwrap()
-        .with_sig(vec![1; 63]);
-        let publication = super::PreparedRepositoryMutation {
-            staged_blocks: Vec::new(),
-            signed_commit: commit,
-            signed_commit_cid: cid,
-            base_head: None,
-            final_diff: Vec::new(),
-        }
-        .into_publication();
-        let mut manager = crate::CommitManager::new(MemoryBlockStore::new(), "did:plc:alice", None);
-        assert!(matches!(
-            manager.adopt_published(&publication),
-            Err(MutationError::SignFailed(crate::CommitSignError::Encode(
-                crate::CommitEncodeError::SignatureLength(63)
-            )))
-        ));
-        assert!(manager.head().is_none());
     }
 }

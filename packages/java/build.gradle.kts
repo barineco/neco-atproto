@@ -4,13 +4,13 @@ plugins {
 }
 
 group = "io.github.barineco"
-version = "0.3.1"
+version = "0.4.0"
 
 repositories { mavenCentral() }
 dependencies {
     implementation("com.fasterxml.jackson.core:jackson-databind:2.18.2")
-    implementation("io.github.barineco:necoherence:0.4.0")
-    implementation("io.github.barineco:necoherence-http-adapter:0.4.0")
+    implementation("io.github.barineco:necoherence:0.5.0")
+    implementation("io.github.barineco:necoherence-http-adapter:0.5.0")
 }
 
 java {

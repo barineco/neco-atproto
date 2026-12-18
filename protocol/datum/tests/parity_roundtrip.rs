@@ -3,8 +3,9 @@ use neco_atproto_datum::{
     MemoryParityStore, ParityCommitHook, ParityConfig, ParityGroup, ParityStore,
     RecoveringBlockStore,
 };
+use neco_atproto_identity::EcdsaSignature;
 use neco_atproto_repo::blockstore::{BlockStore, BlockStoreError, MemoryBlockStore};
-use neco_atproto_repo::commit_data::CommitData;
+use neco_atproto_repo::commit_data::UnsignedCommitData;
 use neco_atproto_repo::commit_manager::{CommitEvent, CommitHook, RepoOp};
 use neco_atproto_repo::mst::compute_key_depth;
 use neco_atproto_repo::MstWriter;
@@ -24,13 +25,14 @@ fn make_commit_event(records: &[(String, Cid)], root_cid: Cid) -> CommitEvent {
     CommitEvent {
         commit_cid: raw_cid(b"commit"),
         prev: None,
-        commit: CommitData::new(
+        commit: UnsignedCommitData::new(
             "did:plc:test".to_owned(),
             "2222222222222".to_owned(),
             root_cid,
             None,
         )
-        .expect("valid commit data"),
+        .expect("valid commit data")
+        .with_sig(EcdsaSignature::from_array([0; 64])),
         ops: records
             .iter()
             .map(|(path, cid)| RepoOp::Create {

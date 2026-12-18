@@ -25,6 +25,15 @@ use neco_atproto_pds::signing::{
 };
 use neco_atproto_pds::PdsBuilder;
 
+fn exact_to_serde(value: &necoherence::exact_json::JsonValue) -> serde_json::Value {
+    let encoded = necoherence::semantic_codegen_runtime::encode_json(value).expect("encode json");
+    serde_json::from_str(&encoded).expect("decode serde json")
+}
+
+fn serde_to_exact(value: &serde_json::Value) -> necoherence::exact_json::JsonValue {
+    necoherence::exact_json::parse_json_text(&value.to_string()).expect("parse exact json")
+}
+
 #[test]
 fn account_availability_controls_standard_repository_operations() {
     let did = Did::new("did:plc:accountavailabilityfixture").expect("did");
@@ -185,7 +194,7 @@ impl RepositoryKeyPort for FixtureKeyPort {
             .expect("bound mutex")
             .contains(did.as_str())
         {
-            return Err(RepositorySigningFailure::KeyUnavailable);
+            return Err(RepositorySigningFailure::key_unavailable());
         }
         Ok(self.public())
     }
@@ -196,14 +205,14 @@ impl RepositoryKeyPort for FixtureKeyPort {
         unsigned_commit: &neco_atproto_repo::VerifiedUnsignedCommit,
     ) -> Result<[u8; 64], RepositorySigningFailure> {
         if unsigned_commit.did() != did {
-            return Err(RepositorySigningFailure::RepositoryDidMismatch);
+            return Err(RepositorySigningFailure::repository_did_mismatch());
         }
         self.secret
             .lock()
             .expect("key mutex")
             .sign_ecdsa_prehash(unsigned_commit.prehash().expect("prehash"))
             .map(|signature| signature.to_bytes())
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)
     }
 }
 
@@ -266,6 +275,23 @@ impl PlcDirectoryPort for FixturePlcDirectory {
                 )
             })
     }
+
+    fn audit_cids(&self, did: &Did) -> Result<Vec<String>, IdentityFailure> {
+        Ok(self
+            .states
+            .lock()
+            .expect("directory states")
+            .get(did.as_str())
+            .map(|state| {
+                let order = state.directory_assumption().operation_order();
+                if order.is_empty() {
+                    vec![state.cid().as_str().to_owned()]
+                } else {
+                    order.iter().map(|cid| cid.as_str().to_owned()).collect()
+                }
+            })
+            .unwrap_or_default())
+    }
 }
 
 #[derive(Clone)]
@@ -310,12 +336,22 @@ impl IdentityTransport for FixtureResolver {
     }
     fn resolve_did(&mut self, did: &Did) -> Result<ResolutionObservation, IdentityFailure> {
         fn observe_document(
-            raw: &serde_json::Value,
+            raw: &necoherence::exact_json::JsonValue,
         ) -> Result<ResolutionObservation, IdentityFailure> {
+            let encoded =
+                necoherence::semantic_codegen_runtime::encode_json(raw).map_err(|_| {
+                    IdentityFailure::new(
+                        IdentityFailureKind::MalformedResponse,
+                        "pds_identity",
+                        "services/pds/tests/account_lifecycle.rs",
+                        "identity",
+                        "MalformedResponse",
+                    )
+                })?;
             Ok(ResolutionObservation::new(
                 "resolve_did",
                 "fixture-directory",
-                raw.to_string().into_bytes(),
+                encoded.into_bytes(),
                 SourceKind::Fixture,
             ))
         }
@@ -388,7 +424,10 @@ fn spawn_with_delivery(
     }
     let app = builder.build_file().expect("production PDS");
     let durable = app.persistent_state().expect("durable state");
-    thread::spawn(move || app.serve_listener(listener).expect("serve"));
+    thread::spawn(move || {
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve")
+    });
     (endpoint, durable)
 }
 
@@ -786,7 +825,7 @@ fn plc_email_token_signing_submission_and_identity_event_follow_current_state() 
     let data = tempfile::tempdir().unwrap();
     let directory = FixturePlcDirectory::default();
     let delivery = Arc::new(CapturingEmailTokens::default());
-    let (endpoint, _durable) =
+    let (endpoint, durable) =
         spawn_with_delivery(data.path(), directory.clone(), Some(delivery.clone()));
     let created = post_json(
         &endpoint,
@@ -814,7 +853,8 @@ fn plc_email_token_signing_submission_and_identity_event_follow_current_state() 
         .unwrap()
         .did_key()
         .to_owned();
-    let signing_key = previous.operation().raw()["verificationMethods"]["atproto"].clone();
+    let signing_key =
+        exact_to_serde(previous.operation().raw())["verificationMethods"]["atproto"].clone();
     assert_ne!(signing_key, serde_json::json!(rotation_key));
     assert_eq!(
         recommended,
@@ -858,9 +898,12 @@ fn plc_email_token_signing_submission_and_identity_event_follow_current_state() 
     let operation =
         serde_json::from_slice::<serde_json::Value>(&response.1).unwrap()["operation"].clone();
     assert_eq!(operation["prev"], previous.cid().as_str());
-    let verified =
-        SignedPlcOperation::decode_update(operation.clone(), &previous, "signed route response")
-            .unwrap();
+    let verified = SignedPlcOperation::decode_update(
+        serde_to_exact(&operation),
+        &previous,
+        "signed route response",
+    )
+    .unwrap();
     assert_eq!(verified.signer_index(), 0);
     assert_invalid_response(
         post_json(
@@ -948,14 +991,7 @@ fn plc_email_token_signing_submission_and_identity_event_follow_current_state() 
     let document = resolver.resolve_did(&did).unwrap();
     let document: serde_json::Value = serde_json::from_slice(document.raw()).unwrap();
     assert_eq!(document["alsoKnownAs"][1], "https://example.test/new-alias");
-    let log =
-        neco_atproto_pds::event_log::FileEventLogStore::open(data.path().join("events")).unwrap();
-    let events: Vec<neco_atproto_pds::persistent_state::DurableEvent> =
-        neco_atproto_pds::storage_ports::EventLogStore::all_events(&log)
-            .unwrap()
-            .into_iter()
-            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
-            .collect();
+    let events = durable.all_events().unwrap();
     let event = events.last().unwrap();
     assert_eq!(event.kind(), "#identity");
     let stale = post_json(
@@ -989,8 +1025,8 @@ fn plc_email_token_signing_submission_and_identity_event_follow_current_state() 
         String::from_utf8_lossy(&submitted.1)
     );
     assert_eq!(
-        directory.current_state(&did).unwrap().operation().raw(),
-        &recommended_operation
+        exact_to_serde(directory.current_state(&did).unwrap().operation().raw()),
+        recommended_operation
     );
 }
 
@@ -1043,11 +1079,14 @@ impl RecoveryPlcDirectory {
             for raw in entries {
                 let operation = match &state {
                     Some(previous) => SignedPlcOperation::decode_update(
-                        raw.clone(),
+                        serde_to_exact(raw),
                         previous,
                         "recovery directory",
                     ),
-                    None => SignedPlcOperation::decode_genesis(raw.clone(), "recovery directory"),
+                    None => SignedPlcOperation::decode_genesis(
+                        serde_to_exact(raw),
+                        "recovery directory",
+                    ),
                 }
                 .unwrap();
                 state = Some(
@@ -1091,7 +1130,7 @@ impl PlcDirectoryPort for RecoveryPlcDirectory {
         operations
             .entry(did.as_str().to_owned())
             .or_default()
-            .push(operation.raw().clone());
+            .push(exact_to_serde(operation.raw()));
         std::fs::write(&self.path, serde_json::to_vec(&*operations).unwrap()).unwrap();
         if update && self.crash_point.as_deref() == Some("after_send") {
             std::process::exit(86);
@@ -1101,6 +1140,10 @@ impl PlcDirectoryPort for RecoveryPlcDirectory {
 
     fn current_state(&self, did: &Did) -> Result<VerifiedPlcState, IdentityFailure> {
         self.directory.current_state(did)
+    }
+
+    fn audit_cids(&self, did: &Did) -> Result<Vec<String>, IdentityFailure> {
+        self.directory.audit_cids(did)
     }
 }
 
@@ -1177,7 +1220,10 @@ fn plc_update_crash_child() {
         Some(std::env::var("B3_PLC_CRASH_POINT").unwrap()),
     );
     let app = recovery_app(&data, &endpoint, &directory).unwrap();
-    thread::spawn(move || app.serve_listener(listener).unwrap());
+    thread::spawn(move || {
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .unwrap()
+    });
     let created = post_json(
         &endpoint,
         "com.atproto.server.createAccount",
@@ -1193,7 +1239,7 @@ fn plc_update_crash_child() {
         .rotation_key(signer.did_key())
         .verification_method(
             "atproto",
-            previous.operation().raw()["verificationMethods"]["atproto"]
+            exact_to_serde(previous.operation().raw())["verificationMethods"]["atproto"]
                 .as_str()
                 .unwrap(),
         )
@@ -1208,7 +1254,7 @@ fn plc_update_crash_child() {
         &endpoint,
         "com.atproto.identity.submitPlcOperation",
         Some(&access),
-        &serde_json::json!({"operation":operation.raw()}).to_string(),
+        &serde_json::json!({"operation":exact_to_serde(operation.raw())}).to_string(),
     );
     panic!("PLC update interruption was not reached");
 }
@@ -1241,7 +1287,7 @@ fn interrupted_plc_updates_reconcile_directory_before_startup_authority_checks()
         let document = current.document().unwrap();
         let revision = neco_cid::Cid::compute(
             neco_cid::Codec::Raw,
-            &serde_json::to_vec(document.raw()).unwrap(),
+            &serde_json::to_vec(&exact_to_serde(document.raw())).unwrap(),
         )
         .expect("CID")
         .to_multibase(neco_cid::Base::Base32Lower);
@@ -1275,7 +1321,7 @@ fn interrupted_plc_update_rejects_an_unexpected_directory_cid_with_typed_cause()
     let did = Did::new(&pending.did).unwrap();
     let directory = RecoveryPlcDirectory::open(data.path().join("external-plc.json"), None);
     let current = directory.current_state(&did).unwrap();
-    let mut raw = current.operation().raw().clone();
+    let mut raw = exact_to_serde(current.operation().raw());
     raw.as_object_mut().unwrap().remove("sig");
     raw["prev"] = serde_json::json!(current.cid().as_str());
     raw["alsoKnownAs"] = serde_json::json!([
@@ -1283,10 +1329,13 @@ fn interrupted_plc_update_rejects_an_unexpected_directory_cid_with_typed_cause()
         "https://example.test/another-update"
     ]);
     let signer = PdsSigningKey::from_bytes([0x42; 32]).unwrap();
-    let next = neco_atproto_identity::plc::UnsignedPlcOperation::new(raw, "external update")
-        .unwrap()
-        .sign_update(&signer, &current)
-        .unwrap();
+    let next = neco_atproto_identity::plc::UnsignedPlcOperation::new(
+        serde_to_exact(&raw),
+        "external update",
+    )
+    .unwrap()
+    .sign_update(&signer, &current)
+    .unwrap();
     directory.submit_operation(&did, &next).unwrap();
     let endpoint = std::fs::read_to_string(data.path().join("endpoint")).unwrap();
     let error = match recovery_app(data.path(), &endpoint, &directory) {

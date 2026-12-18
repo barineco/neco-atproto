@@ -3,17 +3,21 @@
 use crate::blockstore::BlockStore;
 use crate::cid_bridge::{binary_cid_to_core, compute_cid, CidBridgeError};
 use crate::commit_data::{
-    encode_signed_commit, encode_unsigned_commit, CommitData, CommitEncodeError,
+    encode_signed_commit, encode_unsigned_commit_data, CommitData, CommitEncodeError,
+    UnsignedCommitData,
 };
 use core::fmt;
 use neco_atproto_core::{Cid, Did, Tid};
+use neco_atproto_identity::EcdsaSignature;
 use neco_cid::Codec;
 use neco_sha2::{Sha256, Sha256Error};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CommitSignError {
     EncodeFailed,
-    SignFailed,
+    SignFailed {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     StoreFailed,
     InvalidCid(CidBridgeError),
     Prehash(Sha256Error),
@@ -26,11 +30,58 @@ pub enum CommitSignError {
     P256(neco_p256::P256Error),
 }
 
+impl CommitSignError {
+    pub fn sign_failed() -> Self {
+        Self::SignFailed { source: None }
+    }
+
+    pub fn sign_failed_with_source(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::SignFailed {
+            source: Some(Box::new(source)),
+        }
+    }
+}
+
+impl PartialEq for CommitSignError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::EncodeFailed, Self::EncodeFailed) => true,
+            (Self::SignFailed { source: left }, Self::SignFailed { source: right }) => {
+                left.is_some() == right.is_some()
+            }
+            (Self::StoreFailed, Self::StoreFailed) => true,
+            (Self::InvalidCid(left), Self::InvalidCid(right)) => left == right,
+            (Self::Prehash(left), Self::Prehash(right)) => left == right,
+            (Self::Encode(left), Self::Encode(right)) => left == right,
+            (
+                Self::Store {
+                    cid: left_cid,
+                    cause: left_cause,
+                },
+                Self::Store {
+                    cid: right_cid,
+                    cause: right_cause,
+                },
+            ) => left_cid == right_cid && left_cause == right_cause,
+            (Self::K256(left), Self::K256(right)) => left == right,
+            (Self::P256(left), Self::P256(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CommitSignError {}
+
 impl fmt::Display for CommitSignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EncodeFailed => f.write_str("failed to encode commit"),
-            Self::SignFailed => f.write_str("failed to sign commit"),
+            Self::SignFailed {
+                source: Some(source),
+            } => {
+                write!(f, "failed to sign commit: {source}")
+            }
+            Self::SignFailed { source: None } => f.write_str("failed to sign commit"),
             Self::StoreFailed => f.write_str("failed to store commit block"),
             Self::InvalidCid(error) => write!(f, "invalid CID: {error}"),
             Self::Prehash(cause) => write!(f, "sign commit prehash: {cause}"),
@@ -45,6 +96,9 @@ impl fmt::Display for CommitSignError {
 impl std::error::Error for CommitSignError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::SignFailed { source } => source
+                .as_deref()
+                .map(|err| err as &(dyn std::error::Error + 'static)),
             Self::InvalidCid(cause) => Some(cause),
             Self::Prehash(cause) => Some(cause),
             Self::Encode(cause) => Some(cause),
@@ -72,8 +126,8 @@ pub struct VerifiedUnsignedCommit {
 }
 
 impl VerifiedUnsignedCommit {
-    pub fn new(commit: &CommitData) -> Result<Self, CommitSignError> {
-        let bytes = encode_unsigned_commit(commit)?;
+    pub fn new(commit: &UnsignedCommitData) -> Result<Self, CommitSignError> {
+        let bytes = encode_unsigned_commit_data(commit).map_err(CommitSignError::Encode)?;
         Ok(Self {
             did: commit.did().clone(),
             rev: commit.rev().clone(),
@@ -170,15 +224,15 @@ impl CommitSigner for P256CommitSigner {
 
 pub fn sign_commit<S: BlockStore>(
     signer: &dyn CommitSigner,
-    commit: &CommitData,
+    commit: &UnsignedCommitData,
     store: &mut S,
 ) -> Result<(CommitData, Cid), CommitSignError> {
     let unsigned_commit = VerifiedUnsignedCommit::new(commit)?;
     let signature = signer.sign(&unsigned_commit)?;
-    let signed_commit = commit.with_sig(signature.to_vec());
-    let signed_bytes = encode_signed_commit(&signed_commit)?;
-    let binary = compute_cid(Codec::DagCbor, &signed_bytes)?;
-    let cid = binary_cid_to_core(&binary)?;
+    let signed_commit = commit.with_sig(EcdsaSignature::from_array(signature));
+    let signed_bytes = encode_signed_commit(&signed_commit).map_err(CommitSignError::Encode)?;
+    let binary = compute_cid(Codec::DagCbor, &signed_bytes).map_err(CommitSignError::InvalidCid)?;
+    let cid = binary_cid_to_core(&binary).map_err(CommitSignError::InvalidCid)?;
 
     store
         .write_block(cid.clone(), signed_bytes)
@@ -190,25 +244,14 @@ pub fn sign_commit<S: BlockStore>(
     Ok((signed_commit, cid))
 }
 
-impl From<CommitEncodeError> for CommitSignError {
-    fn from(value: CommitEncodeError) -> Self {
-        Self::Encode(value)
-    }
-}
-
-impl From<CidBridgeError> for CommitSignError {
-    fn from(value: CidBridgeError) -> Self {
-        Self::InvalidCid(value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{sign_commit, SecpCommitSigner};
     use crate::blockstore::{BlockStore, MemoryBlockStore};
-    use crate::commit_data::CommitData;
+    use crate::commit_data::{CommitData, UnsignedCommitData};
     use crate::commit_verify::{verify_commit_signature, SigningKey};
     use neco_atproto_core::Cid;
+    use neco_atproto_identity::KeyAlgorithm;
     use neco_cid::{Base, Codec};
 
     fn raw_cid(seed: &[u8]) -> Cid {
@@ -225,7 +268,7 @@ mod tests {
         let secret = neco_secp::SecretKey::from_bytes([7; 32]).expect("secret");
         let signer = SecpCommitSigner::new(secret);
         let public = signer.public_key().expect("public");
-        let commit = CommitData::new(
+        let commit = UnsignedCommitData::new(
             "did:plc:alice123".into(),
             "3k7c4o5j7z2ab".into(),
             raw_cid(b"commit-sign-data"),
@@ -242,6 +285,7 @@ mod tests {
         let decoded = CommitData::decode(&stored).expect("decode");
 
         assert_eq!(decoded, signed_commit);
-        verify_commit_signature(&signed_commit, &SigningKey::K256(public)).expect("verify");
+        let key = SigningKey::new(KeyAlgorithm::Secp256k1, &public.to_sec1_bytes()).expect("key");
+        verify_commit_signature(&signed_commit, &key).expect("verify");
     }
 }

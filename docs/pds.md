@@ -74,23 +74,38 @@
 
 ### 管理 API とヘルスエンドポイント
 
-外部ダッシュボードや運用ツールからサーバー状態・アカウント・招待コード・リポジトリを操作するため、公開ヘルスエンドポイント 1 種と Admin Basic 認証必須の管理エンドポイント 9 種を提供します。
+外部ダッシュボードや運用ツールからサーバー状態・アカウント・招待コード・リポジトリを操作するため、公開ヘルスエンドポイント 1 種と管理エンドポイント 9 種を提供します。管理エンドポイントでは Basic または管理者 DPoP の認証が必要です。
 
 | エンドポイント | メソッド | 認証 | 役割 |
 |---|---|---|---|
 | `/xrpc/_health` | GET | なし | サーバー稼働確認とバージョン返却 |
-| `/xrpc/com.atproto.admin.getAccountInfo` | GET | Admin Basic | 単一アカウントの状態・リビジョン・セッション対件数を取得 |
-| `/xrpc/neco.pds.admin.listAccounts` | GET | Admin Basic | DID 昇順でアカウント一覧をページネーション取得 |
-| `/xrpc/com.atproto.admin.updateSubjectStatus` | POST | Admin Basic | AT Protocol 標準形式でテイクダウン・非アクティブ化・復帰を実行 |
-| `/xrpc/neco.pds.admin.updateAccountStatus` | POST | Admin Basic | アカウントの有効化・一時停止・テイクダウンを実行 |
-| `/xrpc/com.atproto.server.createInviteCode` | POST | Admin Basic | ランダム招待コードを発行して永続化 |
-| `/xrpc/neco.pds.admin.listInviteCodes` | GET | Admin Basic | 発行済み招待コード一覧と使用履歴を返却 |
-| `/xrpc/com.atproto.admin.disableInviteCodes` | POST | Admin Basic | 指定コードまたは紐付けアカウントの招待コードを無効化 |
-| `/xrpc/neco.pds.admin.listRepos` | GET | Admin Basic | DID 昇順でリポジトリ先頭・状態一覧をページネーション取得 |
-| `/xrpc/neco.pds.admin.getServerStats` | GET | Admin Basic | アカウント・リポジトリ・ブロブ・firehose・ストレージ・招待の統計を返却 |
+| `/xrpc/com.atproto.admin.getAccountInfo` | GET | 管理者認証 | 単一アカウントの必須 `indexedAt`・状態・リビジョン・セッション対件数を取得 |
+| `/xrpc/neco.pds.admin.listAccounts` | GET | 管理者認証 | DID 昇順でアカウント一覧 ( 必須 `indexedAt` を含む ) をページネーション取得 |
+| `/xrpc/com.atproto.admin.updateSubjectStatus` | POST | 管理者認証 | テイクダウンと非アクティブ化を個別または同時に受け付け、遷移後の状態を返却 |
+| `/xrpc/neco.pds.admin.updateAccountStatus` | POST | 管理者認証 | アカウントの有効化・一時停止・テイクダウンを実行し、遷移後の状態と活性を返却 |
+| `/xrpc/com.atproto.server.createInviteCode` | POST | 管理者認証 | ランダム招待コードを発行して永続化 |
+| `/xrpc/neco.pds.admin.listInviteCodes` | GET | 管理者認証 | 発行済み招待コード一覧と使用履歴 ( 各項目の状態付き ) を返却 |
+| `/xrpc/com.atproto.admin.disableInviteCodes` | POST | 管理者認証 | 指定コードまたは紐付けアカウントの招待コードを無効化 |
+| `/xrpc/neco.pds.admin.listRepos` | GET | 管理者認証 | DID 昇順でリポジトリ先頭・状態一覧をページネーション取得 |
+| `/xrpc/neco.pds.admin.getServerStats` | GET | 管理者認証 | アカウント 5 区分と合計を含むサーバー統計を返却 |
 
-- 認証境界: 管理者パスワード ( `PdsBuilder::admin_password` ) が設定されている場合のみ、ユーザー名 `admin` の認証情報を定数時間比較で検証し、未設定時は全管理経路を 401 で拒否
-- 招待コード必須化: `PdsBuilder::invite_code_required` を有効にすると、サーバー情報応答で必須フラグが真になり、アカウント作成時は DID 生成前の事前検証とアカウント永続化トランザクション内での原子的消費を実行
+- 認証要件: 管理者パスワード設定 ( `PdsBuilder::admin_password` ) がある場合は、利用者名 `admin` の認証情報を定数時間比較で検証
+- 管理者登録: `PdsBuilder::admin_did` または `admin_dids` で許可対象を登録し、未設定の認証方式は 401 で拒否
+- 権限の検証: 専用スコープ `neco:pds.admin` と管理者の一致を、認可・トークン交換・更新・API 実行の 4 箇所で検証
+- 管理経路の拒否応答: スコープ不足は 403 の `insufficient_scope`、非管理者は 403 の `AdminAuthorizationRequired` で拒否
+- 認可とトークンの拒否: 認可経路の非管理者は 403、トークン交換と更新の権限剥奪は 400 の `invalid_grant` で拒否
+- 状態遷移レシート: 管理者 DPoP の遷移では、`actor_capability_identity` へ `oauth_capability_identity` の値を保存
+- アカウント一覧の作成時刻: `getAccountInfo` などのアカウント情報応答では作成時刻の `indexedAt` を必須の文字列で返却
+- 統計のアカウント区分: `getServerStats` の合計は以下 5 区分の総和
+  - 活性: `active`
+  - 一時停止: `suspended`
+  - テイクダウン: `takendown`
+  - 非アクティブ: `deactivated`
+  - 削除済み: `deleted`
+- 招待コードの使用状態: `listInviteCodes` の使用履歴は以下いずれかの `state` を返却
+  - 予約中: `reserved`
+  - 消費済み: `consumed`
+- 招待コード必須化: `PdsBuilder::invite_code_required` を有効にすると、サーバー情報応答で必須フラグが真になり、アカウント作成では操作の準備時に予約し、確定時に消費済みへ更新 ( 提出前の取り消し時は予約を返却 )
 
 ### OAuth 2.0 認可サーバー
 
@@ -101,9 +116,15 @@
 | `/.well-known/oauth-protected-resource` | GET | 保護リソースメタデータを返却 |
 | `/.well-known/oauth-authorization-server` | GET | 認可サーバーメタデータを返却 |
 | `/oauth/par` | POST | 事前認可要求を受理し 201 で応答 |
-| `/oauth/authorize` | GET / POST | ログイン・同意フォームを表示し認可コードを発行または拒否 |
+| `/oauth/authorize` | GET / POST | 2 ステップの認可画面を表示し認可コードを発行または拒否 |
 | `/oauth/token` | POST | 認可コード交換とリフレッシュ更新を実行 |
 | `/oauth/revoke` | POST | 指定した OAuth トークン対を失効 |
+
+認可経路の `/oauth/authorize` は 2 ステップ構成であり、サインインの第 1 段階を経て同意の第 2 段階へ遷移する仕組みです。
+
+- ブラウザ束縛: 同意段階へ進む際に同一ブラウザへ束縛する `HttpOnly` クッキーを発行し、別セッションからの閲覧と承認を拒否
+- 埋め込み抑止: 認可画面の応答ヘッダへ `frame-ancestors 'none'` を付与し、他サイトからの埋め込みを禁止
+- 失効時の整理: アカウント失効時は、同意待ちの `Consent` 段階にある PAR を一括で原子削除
 
 認可サーバーおよび DPoP 認証付き XRPC の応答は、成功時とエラー時の双方で最新のノンスを応答ヘッダへ付与します。
 
@@ -111,18 +132,21 @@
 cargo run -p neco-atproto-pds --example local_oauth_demo
 ```
 
-## 永続ストレージとクラッシュ回復
+## 永続ストレージと原子的な確定
 
-ファイル永続化モードでは、指定ディレクトリ配下へ 4 領域の永続ストレージと署名鍵領域を分離して保存します。
+ファイル永続化モードでは、指定ディレクトリ配下へ 3 領域の永続ストレージと署名鍵領域を分離して保存します。
 
-- メタデータストア ( `redb` ): `pds-meta.redb` ( アカウント可用性・ハンドルおよびセッションの副次索引・利用者設定・リポジトリ先頭・ブロブメタ情報・返信通知・イベント識別子索引・取り込み候補と欠落ブロブ一覧・署名鍵参照・DID 観測記録・操作完了記録・各ジャーナル・OAuth 状態用 5 テーブル・招待コードテーブル )
+- メタデータストア ( redb ): `pds-meta.redb`
+  - アカウントと認可状態: アカウント可用性・ハンドルおよびセッションの副次索引・利用者設定・OAuth 状態用 5 テーブル・招待コードテーブル
+  - リポジトリとイベント状態: リポジトリ先頭・ブロブメタ情報・返信通知・イベント識別子索引・取り込み候補と欠落ブロブ一覧・イベント本体の表 `events`
+  - 鍵と記録: 署名鍵参照・DID 観測記録・操作完了記録
 - リポジトリブロックストア ( 2 文字プレフィクスシャード ): `repository-blocks/` ( MST およびレコードブロック )
 - ブロブストア ( 2 文字プレフィクスシャード ): `blobs/` ( ブロブ実体 )
-- 永続イベントログ: `events/` ( イベント CAR ペイロード )
+- イベント本体: `pds-meta.redb` の表 `events` ( イベント CAR ペイロード ) 。旧スキーマ ( 版 7 ) の events ディレクトリは、起動時に一度だけこの表へ取り込みます。
 - 署名鍵ディレクトリ: `repository-keys/`
-- 現在のスキーマ版: `PDS_STORAGE_SCHEMA_VERSION = 7`
-- ジャーナルによる回復: リポジトリ更新、アカウント状態遷移、PLC 初期作成、および PLC 更新のそれぞれに段階的なジャーナルを持ち、異常終了後の再起動時に未完了トランザクションを照合・回復
-- 旧スキーマ拒否: 未対応のスキーマ版や `pds-state.json` のみの旧形式ディレクトリは起動時に `UnsupportedSchemaVersion` として拒否
+- 現在のスキーマ版: `PDS_STORAGE_SCHEMA_VERSION = 8`
+- 原子的な確定: リポジトリ更新とアカウント状態遷移では、先頭状態・イベント・索引・アカウント状態を単一の redb 書き込みトランザクションでまとめて確定します。確定の前に異常終了した場合は、確定途中の変更は破棄されて既存の状態だけが保たれ、同じ要求を再実行すれば確定できます。確定の前に書かれたブロックは内容のハッシュを鍵とするため、再実行後も状態の整合が保たれます。PLC の初期作成と更新は、保留中の意図の段を起動時に回復します。
+- 旧スキーマの移行: 版 7 のディレクトリは、起動時に一度だけ版 8 へ移行します。移行の際、残っていた旧い journal は毎回の起動時に冪等に検査して完了させます。移行の処理は 0.5.0 で削除し、0.5.0 では版 7 のディレクトリを `UnsupportedSchemaVersion` として拒否します。未対応のスキーマ版や `pds-state.json` のみの旧形式ディレクトリは、起動時に `UnsupportedSchemaVersion` として拒否します。旧い記録のうち復号に失敗するものがあると、起動は失敗の位置 ( offset ) と seq を示して拒否します。完全な記録の境界の後に余剰バイト列が残る場合も、起動は位置 ( offset ) と残りのバイト長を示して拒否します。これらの場合は、サービスを止め、版 7 のディレクトリの複製を保存してから、バックアップから復元するか、`events` ディレクトリの `events.log` の該当位置の内容を確かめて境界まで末尾を切り詰めてから、起動し直します。
 
 ## firehose とカーソル再送
 

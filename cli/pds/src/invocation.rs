@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use std::{fmt, num::ParseIntError, path::PathBuf};
 
 use neco_atproto_pds::local_runtime::canonical_endpoint;
 
-use crate::command_table::{self, Command};
+use crate::command_table::{self, DirectCommand};
 
 #[derive(Debug)]
 pub enum Invocation {
@@ -34,151 +34,271 @@ pub struct CreateAccountInvocation {
     pub host_supplied: bool,
 }
 
-pub fn parse(arguments: &[String]) -> Result<Invocation, String> {
+#[derive(Debug)]
+pub enum InvocationFailure {
+    InvalidPort {
+        value: String,
+        source: ParseIntError,
+    },
+    MissingArgument {
+        argument: &'static str,
+    },
+    UnknownCommand {
+        command: String,
+    },
+    UnknownFlag {
+        command: &'static str,
+        flag: String,
+    },
+    InvalidStorage,
+    MissingRequiredArgument {
+        detail: &'static str,
+    },
+    UnexpectedArgument {
+        command: &'static str,
+    },
+    UnsupportedInNonInteractive {
+        command: String,
+    },
+}
+
+impl fmt::Display for InvocationFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPort { value, source } => {
+                write!(formatter, "--port requires u16 ({value}): {source}")
+            }
+            Self::MissingArgument { argument } => match *argument {
+                "--port" => formatter.write_str("--port requires N"),
+                "--data-dir" => formatter.write_str("--data-dir requires PATH"),
+                "--handle" => formatter.write_str("--handle requires H"),
+                "--host" => formatter.write_str("--host requires URL"),
+                other => write!(formatter, "{other} requires an argument"),
+            },
+            Self::UnknownCommand { command } => write!(formatter, "unknown command: {command}"),
+            Self::UnknownFlag { command, flag } => {
+                write!(formatter, "unknown {command} option: {flag}")
+            }
+            Self::InvalidStorage => formatter.write_str("--memory cannot use --data-dir"),
+            Self::MissingRequiredArgument { detail } => formatter.write_str(detail),
+            Self::UnexpectedArgument { command } => {
+                write!(formatter, "{command} accepts no arguments")
+            }
+            Self::UnsupportedInNonInteractive { command } => {
+                write!(
+                    formatter,
+                    "{command} is unsupported in non-interactive mode"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvocationFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidPort { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum ServeParsed {
+    Serve(ServeInvocation),
+    Help,
+}
+
+pub(crate) enum CreateAccountParsed {
+    CreateAccount(CreateAccountInvocation),
+    Help,
+}
+
+pub fn parse(arguments: &[String]) -> Result<Invocation, InvocationFailure> {
     parse_with_terminal(arguments, false)
 }
 
-pub fn parse_with_terminal(arguments: &[String], interactive: bool) -> Result<Invocation, String> {
-    let Some(command) = arguments.first().map(String::as_str) else {
+pub fn parse_with_terminal(
+    arguments: &[String],
+    interactive: bool,
+) -> Result<Invocation, InvocationFailure> {
+    let Some((command, rest)) = arguments.split_first() else {
         return Ok(if interactive {
             Invocation::Repl
         } else {
             Invocation::Help
         });
     };
-    let declaration = command_table::find(command)
-        .filter(|item| item.direct)
-        .ok_or_else(|| format!("unknown command: {command}"))?;
-    match declaration.command {
-        Command::Serve => parse_serve(&arguments[1..]),
-        Command::CreateAccount => parse_create_account(&arguments[1..]),
-        Command::Repl => {
-            if arguments.len() == 1 {
-                Ok(Invocation::Repl)
-            } else if arguments.len() == 2 && matches!(arguments[1].as_str(), "--help" | "-h") {
-                Ok(Invocation::Help)
-            } else {
-                Err("repl accepts no arguments".into())
-            }
+    let declaration = command_table::find_direct(command.as_str()).ok_or_else(|| {
+        InvocationFailure::UnknownCommand {
+            command: command.clone(),
         }
-        Command::Completions => {
-            if arguments.len() == 2 && arguments[1] == "fish" {
-                Ok(Invocation::CompletionsFish)
-            } else if arguments.len() == 2 && matches!(arguments[1].as_str(), "--help" | "-h") {
-                Ok(Invocation::Help)
-            } else {
-                Err("completions requires fish".into())
-            }
-        }
-        Command::Version => {
-            if arguments.len() == 1 {
+    })?;
+    match declaration {
+        DirectCommand::Serve => parse_serve(rest),
+        DirectCommand::CreateAccount => parse_create_account(rest),
+        DirectCommand::Repl => match rest {
+            [] => Ok(Invocation::Repl),
+            [flag] if matches!(flag.as_str(), "--help" | "-h") => Ok(Invocation::Help),
+            _ => Err(InvocationFailure::UnexpectedArgument { command: "repl" }),
+        },
+        DirectCommand::Completions => match rest {
+            [value] if value == "fish" => Ok(Invocation::CompletionsFish),
+            [flag] if matches!(flag.as_str(), "--help" | "-h") => Ok(Invocation::Help),
+            _ => Err(InvocationFailure::MissingRequiredArgument {
+                detail: "completions requires fish",
+            }),
+        },
+        DirectCommand::Version => {
+            if rest.is_empty() {
                 Ok(Invocation::Version)
             } else {
-                Err("version accepts no arguments".into())
+                Err(InvocationFailure::UnexpectedArgument { command: "version" })
             }
         }
-        Command::Help => {
-            if arguments.len() == 1 {
+        DirectCommand::Help => {
+            if rest.is_empty() {
                 Ok(Invocation::Help)
             } else {
-                Err("help accepts no arguments".into())
+                Err(InvocationFailure::UnexpectedArgument { command: "help" })
             }
-        }
-        Command::Status | Command::Stop | Command::Exit => {
-            unreachable!("REPL-only commands are excluded above")
         }
     }
 }
 
-fn parse_serve(arguments: &[String]) -> Result<Invocation, String> {
+pub(crate) fn parse_serve_arguments(
+    arguments: &[String],
+) -> Result<ServeParsed, InvocationFailure> {
     let mut port = 2583;
     let mut data_dir = None;
     let mut memory = false;
     let mut verbose = false;
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
+    let mut iterator = arguments.iter();
+    while let Some(argument) = iterator.next() {
+        match argument.as_str() {
             "--port" => {
-                index += 1;
-                let value = arguments.get(index).ok_or("--port requires N")?;
-                port = value.parse().map_err(|_| "--port requires u16")?;
+                let value = iterator
+                    .next()
+                    .ok_or(InvocationFailure::MissingArgument { argument: "--port" })?;
+                port = value
+                    .parse()
+                    .map_err(|source| InvocationFailure::InvalidPort {
+                        value: value.clone(),
+                        source,
+                    })?;
             }
             "--data-dir" => {
-                index += 1;
-                data_dir = Some(PathBuf::from(
-                    arguments.get(index).ok_or("--data-dir requires PATH")?,
-                ));
+                let value = iterator.next().ok_or(InvocationFailure::MissingArgument {
+                    argument: "--data-dir",
+                })?;
+                data_dir = Some(PathBuf::from(value));
             }
             "--memory" => memory = true,
             "--verbose" | "-v" => verbose = true,
-            "--help" | "-h" => return Ok(Invocation::Help),
-            option => return Err(format!("unknown serve option: {option}")),
+            "--help" | "-h" => return Ok(ServeParsed::Help),
+            option => {
+                return Err(InvocationFailure::UnknownFlag {
+                    command: "serve",
+                    flag: option.to_owned(),
+                })
+            }
         }
-        index += 1;
     }
     if memory && data_dir.is_some() {
-        return Err("--memory cannot use --data-dir".into());
+        return Err(InvocationFailure::InvalidStorage);
     }
     let storage = if memory {
         Storage::Memory
     } else {
-        Storage::File(data_dir.unwrap_or_else(default_state_path))
+        let path = match data_dir {
+            Some(path) => path,
+            None => default_state_path(),
+        };
+        Storage::File(path)
     };
-    Ok(Invocation::Serve(ServeInvocation {
+    Ok(ServeParsed::Serve(ServeInvocation {
         port,
         storage,
         verbose,
     }))
 }
 
-fn parse_create_account(arguments: &[String]) -> Result<Invocation, String> {
+fn parse_serve(arguments: &[String]) -> Result<Invocation, InvocationFailure> {
+    match parse_serve_arguments(arguments)? {
+        ServeParsed::Serve(value) => Ok(Invocation::Serve(value)),
+        ServeParsed::Help => Ok(Invocation::Help),
+    }
+}
+
+pub(crate) fn parse_create_account_arguments(
+    arguments: &[String],
+) -> Result<CreateAccountParsed, InvocationFailure> {
     let mut handle = None;
     let mut host = canonical_endpoint(([127, 0, 0, 1], 2583).into());
     let mut host_supplied = false;
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
+    let mut iterator = arguments.iter();
+    while let Some(argument) = iterator.next() {
+        match argument.as_str() {
             "--handle" => {
-                index += 1;
-                handle = Some(arguments.get(index).ok_or("--handle requires H")?.clone());
+                let value = iterator.next().ok_or(InvocationFailure::MissingArgument {
+                    argument: "--handle",
+                })?;
+                handle = Some(value.clone());
             }
             "--host" => {
-                index += 1;
-                host = arguments.get(index).ok_or("--host requires URL")?.clone();
+                let value = iterator
+                    .next()
+                    .ok_or(InvocationFailure::MissingArgument { argument: "--host" })?;
+                host = value.clone();
                 host_supplied = true;
             }
-            "--help" | "-h" => return Ok(Invocation::Help),
-            option => return Err(format!("unknown create-account option: {option}")),
+            "--help" | "-h" => return Ok(CreateAccountParsed::Help),
+            option => {
+                return Err(InvocationFailure::UnknownFlag {
+                    command: "create-account",
+                    flag: option.to_owned(),
+                })
+            }
         }
-        index += 1;
     }
-    let handle = handle.ok_or("create-account requires --handle H")?;
+    let handle = handle.ok_or(InvocationFailure::MissingRequiredArgument {
+        detail: "create-account requires --handle H",
+    })?;
     if !handle.contains('.') {
-        return Err(
-            "create-account handle requires a TLD suffix; a locally started PDS for development has no delegated domain, so use <name>.test (e.g. alice.test)"
-                .into(),
-        );
+        return Err(InvocationFailure::MissingRequiredArgument {
+            detail: "create-account handle requires a TLD suffix; a locally started PDS for development has no delegated domain, so use <name>.test (e.g. alice.test)",
+        });
     }
-    Ok(Invocation::CreateAccount(CreateAccountInvocation {
-        handle,
-        host,
-        host_supplied,
-    }))
+    Ok(CreateAccountParsed::CreateAccount(
+        CreateAccountInvocation {
+            handle,
+            host,
+            host_supplied,
+        },
+    ))
+}
+
+fn parse_create_account(arguments: &[String]) -> Result<Invocation, InvocationFailure> {
+    match parse_create_account_arguments(arguments)? {
+        CreateAccountParsed::CreateAccount(value) => Ok(Invocation::CreateAccount(value)),
+        CreateAccountParsed::Help => Ok(Invocation::Help),
+    }
 }
 
 pub fn default_state_path() -> PathBuf {
     if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(path).join("necosystems/neco-atproto/pds");
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|path| path.join(".local/state/necosystems/neco-atproto/pds"))
-        .unwrap_or_else(|| PathBuf::from(".local/state/necosystems/neco-atproto/pds"))
+    match std::env::var_os("HOME") {
+        Some(path) => PathBuf::from(path).join(".local/state/necosystems/neco-atproto/pds"),
+        None => PathBuf::from(".local/state/necosystems/neco-atproto/pds"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{default_state_path, parse, parse_with_terminal, Invocation, Storage};
+    use super::{
+        default_state_path, parse, parse_with_terminal, Invocation, InvocationFailure, Storage,
+    };
     use neco_atproto_pds::local_runtime::canonical_endpoint;
     use std::path::PathBuf;
 
@@ -228,8 +348,13 @@ mod tests {
     fn create_account_requires_a_tld_suffix() {
         let error = parse(&["create-account".into(), "--handle".into(), "alice".into()])
             .expect_err("a handle without a TLD suffix is rejected before any request");
-        assert!(error.contains("TLD suffix"), "{error}");
-        assert!(error.contains("alice.test"), "{error}");
+        assert!(matches!(
+            error,
+            InvocationFailure::MissingRequiredArgument { .. }
+        ));
+        let rendered = error.to_string();
+        assert!(rendered.contains("TLD suffix"), "{rendered}");
+        assert!(rendered.contains("alice.test"), "{rendered}");
     }
 
     #[test]
@@ -251,6 +376,26 @@ mod tests {
             "/tmp/pds".into(),
         ])
         .expect_err("memory and file storage are exclusive");
-        assert_eq!(error, "--memory cannot use --data-dir");
+        assert!(matches!(error, InvocationFailure::InvalidStorage));
+        assert_eq!(error.to_string(), "--memory cannot use --data-dir");
+    }
+
+    #[test]
+    fn invocation_port_failure_keeps_parse_source() {
+        let failure = parse(&["serve".into(), "--port".into(), "abc".into()]).unwrap_err();
+        assert!(matches!(failure, InvocationFailure::InvalidPort { .. }));
+        let source = std::error::Error::source(&failure)
+            .and_then(|err| err.downcast_ref::<std::num::ParseIntError>());
+        assert!(source.is_some());
+    }
+
+    #[test]
+    fn invocation_missing_argument_names_condition() {
+        let failure = parse(&["serve".into(), "--port".into()]).unwrap_err();
+        assert!(matches!(
+            failure,
+            InvocationFailure::MissingArgument { argument: "--port" }
+        ));
+        assert!(std::error::Error::source(&failure).is_none());
     }
 }

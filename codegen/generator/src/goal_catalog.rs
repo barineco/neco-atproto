@@ -12,8 +12,9 @@ use std::{
 };
 
 fn require_text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value[key]
-        .as_str()
+    value
+        .get(key)
+        .and_then(Value::as_str)
         .ok_or_else(|| Failure::new(key, Condition::Schema, "catalog string", value.clone()))
 }
 fn absent(identity: &str, kind: &str) -> Failure {
@@ -36,9 +37,11 @@ fn produced(site: &str, fields: &[String]) -> Value {
 }
 
 pub fn derive_catalog(declaration: &Value, selection: &Value) -> Result<Value> {
-    let spec = &declaration["goal_catalog"];
-    let excluded: BTreeSet<_> = spec["defaults"]["exclude"]
-        .as_array()
+    let spec = declaration.get("goal_catalog").unwrap_or(&Value::Null);
+    let excluded: BTreeSet<_> = spec
+        .get("defaults")
+        .and_then(|defaults| defaults.get("exclude"))
+        .and_then(Value::as_array)
         .ok_or_else(|| absent("exclude", "default exclusions"))?
         .iter()
         .map(|value| {
@@ -47,8 +50,9 @@ pub fn derive_catalog(declaration: &Value, selection: &Value) -> Result<Value> {
                 .ok_or_else(|| absent("exclude", "operation identity"))
         })
         .collect::<Result<_>>()?;
-    let rows = selection["operations"]
-        .as_array()
+    let rows = selection
+        .get("operations")
+        .and_then(Value::as_array)
         .ok_or_else(|| absent("operations", "SDK selection"))?;
     let mut identities = BTreeSet::new();
     let mut recipes = BTreeMap::new();
@@ -66,8 +70,10 @@ pub fn derive_catalog(declaration: &Value, selection: &Value) -> Result<Value> {
             continue;
         }
         let recipe = format!("{identity}.default");
-        let effect = spec["credential_effects"][identity]
-            .as_str()
+        let effect = spec
+            .get("credential_effects")
+            .and_then(|effects| effects.get(identity))
+            .and_then(Value::as_str)
             .unwrap_or("none");
         recipes.insert(recipe.clone(),json!({"goal":identity,"id":recipe,"sites":[{"id":"operation","operation":identity}],"return":{"site":"operation","path":[]},"effects":{"operation":effect}}));
     }
@@ -76,15 +82,17 @@ pub fn derive_catalog(declaration: &Value, selection: &Value) -> Result<Value> {
             return Err(absent(identity, "excluded SDK operation"));
         }
     }
-    for recipe in spec["recipes"]
-        .as_array()
+    for recipe in spec
+        .get("recipes")
+        .and_then(Value::as_array)
         .ok_or_else(|| absent("recipes", "composite declaration"))?
     {
         let id = require_text(recipe, "id")?;
         require_text(recipe, "goal")?;
         let mut sites = BTreeSet::new();
-        for site in recipe["sites"]
-            .as_array()
+        for site in recipe
+            .get("sites")
+            .and_then(Value::as_array)
             .ok_or_else(|| absent(id, "recipe sites"))?
         {
             let sid = require_text(site, "id")?;
@@ -101,7 +109,7 @@ pub fn derive_catalog(declaration: &Value, selection: &Value) -> Result<Value> {
                 return Err(absent(operation, "selected SDK operation"));
             }
         }
-        let returned = require_text(&recipe["return"], "site")?;
+        let returned = require_text(recipe.get("return").unwrap_or(&Value::Null), "site")?;
         if !sites.contains(returned) {
             return Err(absent(returned, "return site"));
         }
@@ -116,10 +124,10 @@ pub fn derive_catalog(declaration: &Value, selection: &Value) -> Result<Value> {
     }
     let goals: BTreeSet<_> = recipes
         .values()
-        .filter_map(|recipe| recipe["goal"].as_str())
+        .filter_map(|recipe| recipe.get("goal").and_then(Value::as_str))
         .collect();
     Ok(
-        json!({"identity":spec["identity"],"goals":goals,"recipes":recipes.into_values().collect::<Vec<_>>() }),
+        json!({"identity":spec.get("identity"),"goals":goals,"recipes":recipes.into_values().collect::<Vec<_>>() }),
     )
 }
 fn resolve_shape<'a>(prepared: &'a solve::PreparedLibrary, id: &str) -> Result<&'a Value> {
@@ -137,12 +145,15 @@ fn resolve_shape<'a>(prepared: &'a solve::PreparedLibrary, id: &str) -> Result<&
         let node = prepared
             .node(current)
             .ok_or_else(|| absent(current, "TypeId"))?;
-        if node["shape"]["tag"] == "Alias" {
-            current = node["shape"]["fields"]["target"]
-                .as_str()
+        let shape = node.get("shape").unwrap_or(&Value::Null);
+        if shape.get("tag").and_then(Value::as_str) == Some("Alias") {
+            current = shape
+                .get("fields")
+                .and_then(|fields| fields.get("target"))
+                .and_then(Value::as_str)
                 .ok_or_else(|| absent(current, "alias target"))?;
         } else {
-            return Ok(&node["shape"]);
+            return Ok(shape);
         }
     }
 }
@@ -154,9 +165,15 @@ fn projected_type(
     let mut current = id.to_owned();
     for field in fields {
         let shape = resolve_shape(prepared, &current)?;
-        let member = shape["value"]["fields"]
-            .as_array()
-            .and_then(|members| members.iter().find(|member| member["wire_name"] == *field))
+        let member = shape
+            .get("value")
+            .and_then(|value| value.get("fields"))
+            .and_then(Value::as_array)
+            .and_then(|members| {
+                members.iter().find(|member| {
+                    member.get("wire_name").and_then(Value::as_str) == Some(field.as_str())
+                })
+            })
             .ok_or_else(|| {
                 Failure::new(
                     &current,
@@ -165,7 +182,7 @@ fn projected_type(
                     field.as_str(),
                 )
             })?;
-        current = require_text(&member["slot"], "type_id")?.into();
+        current = require_text(member.get("slot").unwrap_or(&Value::Null), "type_id")?.into();
     }
     Ok(current)
 }
@@ -173,7 +190,12 @@ fn operation<'a>(prepared: &'a solve::PreparedLibrary, identity: &str) -> Result
     let definition = prepared
         .definition(identity)
         .ok_or_else(|| absent(identity, "operation DefinitionId"))?;
-    if definition["shape"]["tag"] != "Operation" {
+    if definition
+        .get("shape")
+        .and_then(|shape| shape.get("tag"))
+        .and_then(Value::as_str)
+        != Some("Operation")
+    {
         return Err(Failure::new(
             identity,
             Condition::Schema,
@@ -185,12 +207,26 @@ fn operation<'a>(prepared: &'a solve::PreparedLibrary, identity: &str) -> Result
 }
 fn output_type(prepared: &solve::PreparedLibrary, identity: &str) -> Result<String> {
     let definition = operation(prepared, identity)?;
-    definition["shape"]["value"]["outcomes"]
-        .as_array()
-        .and_then(|values| values.iter().find(|value| value["id"] == "success"))
-        .and_then(|value| value["value_ports"].as_array())
-        .and_then(|ports| ports.iter().find(|port| port["id"] == "output"))
-        .and_then(|port| port["contract"]["type_id"].as_str())
+    definition
+        .get("shape")
+        .and_then(|shape| shape.get("value"))
+        .and_then(|value| value.get("outcomes"))
+        .and_then(Value::as_array)
+        .and_then(|values| {
+            values
+                .iter()
+                .find(|value| value.get("id").and_then(Value::as_str) == Some("success"))
+        })
+        .and_then(|value| value.get("value_ports"))
+        .and_then(Value::as_array)
+        .and_then(|ports| {
+            ports
+                .iter()
+                .find(|port| port.get("id").and_then(Value::as_str) == Some("output"))
+        })
+        .and_then(|port| port.get("contract"))
+        .and_then(|contract| contract.get("type_id"))
+        .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| absent(identity, "success output TypeId"))
 }
@@ -205,8 +241,9 @@ pub fn problem_with(
 ) -> Result<(Value, Value)> {
     let basis = &prepared.base_basis;
     let id = require_text(recipe, "id")?;
-    let sites = recipe["sites"]
-        .as_array()
+    let sites = recipe
+        .get("sites")
+        .and_then(Value::as_array)
         .ok_or_else(|| absent(id, "sites"))?;
     let site_operations: BTreeMap<_, _> = sites
         .iter()
@@ -229,27 +266,42 @@ pub fn problem_with(
         let sid = require_text(site, "id")?;
         let oid = require_text(site, "operation")?;
         let definition = operation(prepared, oid)?;
-        let contract = &definition["shape"]["value"];
-        let reference = json!({"identity":definition["wire_identity"],"revision":library.revision,"content_digest":basis["graph_sha256"]});
+        let contract = definition
+            .get("shape")
+            .and_then(|shape| shape.get("value"))
+            .unwrap_or(&Value::Null);
+        let reference = json!({"identity":definition.get("wire_identity"),"revision":library.revision,"content_digest":basis.get("graph_sha256")});
         let mut ports = Vec::new();
         let mut metadata_ports = Vec::new();
-        for port in contract["inputs"]
-            .as_array()
+        for port in contract
+            .get("inputs")
+            .and_then(Value::as_array)
             .ok_or_else(|| absent(oid, "input ports"))?
         {
             let pid = require_text(port, "id")?;
-            let tid = require_text(&port["contract"], "type_id")?;
+            let port_contract = port.get("contract").unwrap_or(&Value::Null);
+            let tid = require_text(port_contract, "type_id")?;
             let aid = format!("{sid}.{pid}");
-            let binding = &site["ports"][pid];
-            let constraint = if resolve_shape(prepared, tid)?["tag"] == "Unit" {
-                inputs.push(json!({"id":aid,"contract":port["contract"],"source":{"tag":"SuppliedValue","value":{"tag":"Present","value":{"tag":"Null"}}},"resource":null}));
+            let binding = site
+                .get("ports")
+                .and_then(|ports| ports.get(pid))
+                .unwrap_or(&Value::Null);
+            let constraint = if resolve_shape(prepared, tid)?
+                .get("tag")
+                .and_then(Value::as_str)
+                == Some("Unit")
+            {
+                inputs.push(json!({"id":aid,"contract":port_contract,"source":{"tag":"SuppliedValue","value":{"tag":"Present","value":{"tag":"Null"}}},"resource":null}));
                 initial(&aid)
-            } else if let Some(fields) = binding["construct"].as_object() {
+            } else if let Some(fields) = binding.get("construct").and_then(Value::as_object) {
                 let mut field_constraints = Vec::new();
                 for (field, source) in fields {
-                    let constraint = if let Some(input) = source["initial"].as_str() {
-                        let from = source["type_from"]
-                            .as_array()
+                    let constraint = if let Some(input) =
+                        source.get("initial").and_then(Value::as_str)
+                    {
+                        let from = source
+                            .get("type_from")
+                            .and_then(Value::as_array)
                             .ok_or_else(|| absent(input, "initial source type reference"))?;
                         let from_op = from
                             .first()
@@ -282,15 +334,20 @@ pub fn problem_with(
                             &output_type(prepared, from_op)?,
                             &field_path,
                         )?;
-                        if !inputs.iter().any(|value| value["id"] == input) {
+                        if !inputs
+                            .iter()
+                            .any(|value| value.get("id").and_then(Value::as_str) == Some(input))
+                        {
                             inputs.push(json!({"id":input,"contract":slot(&source_type),"source":{"tag":"Argument"},"resource":null}));
                             arguments.push(json!({"id":input,"type_id":source_type,"kind":"SelectedSessionDid"}));
                         }
                         initial(input)
                     } else {
                         let producer = require_text(source, "site")?;
-                        let fields: Vec<String> =
-                            serde_json::from_value(source["path"].clone()).map_err(failed)?;
+                        let fields: Vec<String> = serde_json::from_value(
+                            source.get("path").cloned().unwrap_or(Value::Null),
+                        )
+                        .map_err(failed)?;
                         let producer_operation = site_operations
                             .get(producer)
                             .ok_or_else(|| absent(producer, "produced site"))?;
@@ -309,43 +366,61 @@ pub fn problem_with(
                 constructions.push(json!({"identity":format!("{id}:{aid}"),"type_id":tid,"nested_fields":[],"field_constraints":field_constraints}));
                 json!({"tag":"AnyCompatible"})
             } else {
-                inputs.push(json!({"id":aid,"contract":port["contract"],"source":{"tag":"Argument"},"resource":null}));
-                arguments.push(json!({"id":aid,"type_id":tid,"kind":"Native","ownership":recipe["input_ownership"][&aid]}));
+                inputs.push(json!({"id":aid,"contract":port_contract,"source":{"tag":"Argument"},"resource":null}));
+                arguments.push(json!({"id":aid,"type_id":tid,"kind":"Native","ownership":recipe.get("input_ownership").and_then(|ownership|ownership.get(&aid))}));
                 initial(&aid)
             };
-            ports.push(json!({"id":pid,"contract":port["contract"],"source_constraint":constraint,"resource_requirement":null}));
-            metadata_ports
-                .push(json!({"id":pid,"type_id":tid,"kind":resolve_shape(prepared,tid)?["tag"]}));
+            ports.push(json!({"id":pid,"contract":port_contract,"source_constraint":constraint,"resource_requirement":null}));
+            metadata_ports.push(
+                json!({"id":pid,"type_id":tid,"kind":resolve_shape(prepared,tid)?.get("tag")}),
+            );
         }
-        let mut outcomes = contract["outcomes"]
-            .as_array()
+        let mut outcomes = contract
+            .get("outcomes")
+            .and_then(Value::as_array)
             .ok_or_else(|| absent(oid, "outcomes"))?
             .clone();
         for outcome in &mut outcomes {
-            for port in outcome["value_ports"]
-                .as_array_mut()
+            for port in outcome
+                .get_mut("value_ports")
+                .and_then(Value::as_array_mut)
                 .ok_or_else(|| absent(oid, "output ports"))?
             {
-                port["resource_production"] = Value::Null;
+                port.as_object_mut()
+                    .ok_or_else(|| absent(oid, "output port object"))?
+                    .insert("resource_production".into(), Value::Null);
             }
-            if outcome["form"]["tag"] == "DeclaredFailure"
-                && outcome["cause"]["tag"] == "ValueContract"
+            if outcome
+                .get("form")
+                .and_then(|form| form.get("tag"))
+                .and_then(Value::as_str)
+                == Some("DeclaredFailure")
+                && outcome
+                    .get("cause")
+                    .and_then(|cause| cause.get("tag"))
+                    .and_then(Value::as_str)
+                    == Some("ValueContract")
             {
-                for port in outcome["value_ports"]
-                    .as_array()
+                for port in outcome
+                    .get("value_ports")
+                    .and_then(Value::as_array)
                     .ok_or_else(|| absent(oid, "declared failure ports"))?
                 {
-                    failures.push(json!({"id":format!("{sid}:{}:{}",outcome["id"].as_str().unwrap_or(""),port["id"].as_str().unwrap_or("")),"origin":{"tag":"Function","fields":{"function":reference,"outcome":outcome["id"]}},"contract":port["contract"],"final_resources":[]}));
+                    let outcome_id = outcome.get("id").and_then(Value::as_str).unwrap_or("");
+                    let port_id = port.get("id").and_then(Value::as_str).unwrap_or("");
+                    failures.push(json!({"id":format!("{sid}:{outcome_id}:{port_id}"),"origin":{"tag":"Function","fields":{"function":reference,"outcome":outcome.get("id")}},"contract":port.get("contract"),"final_resources":[]}));
                 }
             }
         }
-        functions.push(json!({"reference":reference,"form":{"tag":"Operation","value":oid},"effect":contract["effect"],"inputs":ports,"outcomes":outcomes,"resource_inputs":[],"assumption_ref":format!("{id}:{sid}"),"handles_failure":null}));
+        functions.push(json!({"reference":reference,"form":{"tag":"Operation","value":oid},"effect":contract.get("effect"),"inputs":ports,"outcomes":outcomes,"resource_inputs":[],"assumption_ref":format!("{id}:{sid}"),"handles_failure":null}));
         invocations.push(json!({"id":sid,"function":reference}));
-        metadata_sites.push(json!({"id":sid,"operation":oid,"inputs":metadata_ports,"output":output_type(prepared,oid)?,"effect":recipe["effects"][sid]}));
+        metadata_sites.push(json!({"id":sid,"operation":oid,"inputs":metadata_ports,"output":output_type(prepared,oid)?,"effect":recipe.get("effects").and_then(|effects|effects.get(sid))}));
     }
-    let returned = require_text(&recipe["return"], "site")?;
+    let recipe_return = recipe.get("return").unwrap_or(&Value::Null);
+    let returned = require_text(recipe_return, "site")?;
     let fields: Vec<String> =
-        serde_json::from_value(recipe["return"]["path"].clone()).map_err(failed)?;
+        serde_json::from_value(recipe_return.get("path").cloned().unwrap_or(Value::Null))
+            .map_err(failed)?;
     let returned_operation = site_operations
         .get(returned)
         .ok_or_else(|| absent(returned, "return site"))?;
@@ -357,8 +432,8 @@ pub fn problem_with(
             projections.push(projection)
         }
     }
-    let problem = json!({"identity":id,"revision":library.revision,"basis":basis,"signatures":functions,"initial_inputs":inputs,"initial_resources":[],"goal":{"outputs":[{"id":"output","contract":slot(&returned_type),"source_constraint":produced(returned,&fields)}],"failures":failures,"final_resources":[]},"invocation_domain":{"identity":id,"revision":library.revision,"sites":invocations,"permitted_projections":projections,"permitted_constructions":constructions,"permitted_transforms":[],"guards":[]},"allowed_effects":[{"tag":"HttpRequestResponse"}],"explicit_order":recipe["explicit_order"].as_array().cloned().unwrap_or_default(),"selection_policy":{"tag":"RequireUnique"},"bounds":solve::bounds_json(&necoherence::semantic_composition::SearchBounds::default())?});
-    let metadata = json!({"goal":recipe["goal"],"id":id,"arguments":arguments,"sites":metadata_sites,"return_type":returned_type,"return_source":{"site":returned,"outcome":"success","port":"output","path":fields},"input_ownership":recipe["input_ownership"]});
+    let problem = json!({"identity":id,"revision":library.revision,"basis":basis,"signatures":functions,"initial_inputs":inputs,"initial_resources":[],"goal":{"outputs":[{"id":"output","contract":slot(&returned_type),"source_constraint":produced(returned,&fields)}],"failures":failures,"final_resources":[]},"invocation_domain":{"identity":id,"revision":library.revision,"sites":invocations,"permitted_projections":projections,"permitted_constructions":constructions,"permitted_transforms":[],"guards":[]},"allowed_effects":[{"tag":"HttpRequestResponse"}],"explicit_order":recipe.get("explicit_order").and_then(Value::as_array).cloned().unwrap_or_default(),"selection_policy":{"tag":"RequireUnique"},"bounds":solve::bounds_json(&necoherence::semantic_composition::SearchBounds::default())?});
+    let metadata = json!({"goal":recipe.get("goal"),"id":id,"arguments":arguments,"sites":metadata_sites,"return_type":returned_type,"return_source":{"site":returned,"outcome":"success","port":"output","path":fields},"input_ownership":recipe.get("input_ownership")});
     Ok((problem, metadata))
 }
 pub fn render_catalog(
@@ -378,12 +453,15 @@ pub fn render_catalog(
     let catalog = derive_catalog(&declaration, &selection)?;
     let prepared_lib = solve::PreparedLibrary::new(library)?;
     std::fs::create_dir_all(output).map_err(failed)?;
-    let selected: Vec<(usize, &Value)> = catalog["recipes"]
-        .as_array()
+    let selected: Vec<(usize, &Value)> = catalog
+        .get("recipes")
+        .and_then(Value::as_array)
         .ok_or_else(|| absent("recipes", "catalog"))?
         .iter()
         .enumerate()
-        .filter(|(_, recipe)| only.is_none_or(|only| recipe["id"].as_str() == Some(only)))
+        .filter(|(_, recipe)| {
+            only.is_none_or(|only| recipe.get("id").and_then(Value::as_str) == Some(only))
+        })
         .collect();
     if selected.is_empty() {
         return Err(absent(
@@ -448,7 +526,7 @@ pub fn render_catalog(
         rows.sort_by_key(|(pos, _)| *pos);
         rows.into_iter().map(|(_, meta)| meta).collect()
     };
-    let result = json!({"identity":catalog["identity"],"goals":catalog["goals"],"recipes":results,"selection_sha256":input::digest(include_bytes!("../declarations/sdk-selection.json"),false),"solver_sha256":input::digest(include_bytes!("../declarations/solver.json"),false)});
+    let result = json!({"identity":catalog.get("identity"),"goals":catalog.get("goals"),"recipes":results,"selection_sha256":input::digest(include_bytes!("../declarations/sdk-selection.json"),false),"solver_sha256":input::digest(include_bytes!("../declarations/solver.json"),false)});
     std::fs::write(
         output.join("catalog.json"),
         serde_json::to_vec_pretty(&result).map_err(failed)?,
@@ -468,11 +546,13 @@ fn render_one_recipe(
     let id = require_text(recipe, "id")?;
     let (problem, mut metadata) = problem_with(library, prepared_lib, recipe)?;
     if metadata_only {
-        metadata["module"] = json!(format!("recipe_{index}"));
+        if let Some(object) = metadata.as_object_mut() {
+            object.insert("module".into(), json!(format!("recipe_{index}")));
+        }
         return Ok(metadata);
     }
     let (checked, admitted_pair) = solve::evaluate_problem_with(library, prepared_lib, problem)?;
-    if checked["classification"] != "Solved" {
+    if checked.get("classification").and_then(Value::as_str) != Some("Solved") {
         return Err(Failure::new(
             id,
             Condition::Schema,
@@ -486,7 +566,7 @@ fn render_one_recipe(
         .prepare_admission()
         .map_err(failed)?
         .ok_or_else(|| failed("admitted recipe composition absent"))?;
-    let composition = checked["composition"].clone();
+    let composition = checked.get("composition").cloned().unwrap_or(Value::Null);
     let composition_bytes = crate::signature_exchange::canonical_bytes(&composition);
     let stem = format!("recipe_{index}");
     std::fs::write(
@@ -504,10 +584,24 @@ fn render_one_recipe(
         wire::encode_expected_signature_basis(&expected).map_err(failed)?,
     )
     .map_err(failed)?;
-    metadata["module"] = json!(stem);
-    metadata["basis"] = checked["basis"].clone();
-    metadata["expected_basis"] = checked["expected_basis"].clone();
-    metadata["composition_sha256"] = json!(input::digest(&composition_bytes, false));
+    if let Some(object) = metadata.as_object_mut() {
+        object.insert("module".into(), json!(stem));
+        object.insert(
+            "basis".into(),
+            checked.get("basis").cloned().unwrap_or(Value::Null),
+        );
+        object.insert(
+            "expected_basis".into(),
+            checked
+                .get("expected_basis")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        object.insert(
+            "composition_sha256".into(),
+            json!(input::digest(&composition_bytes, false)),
+        );
+    }
     Ok(metadata)
 }
 #[cfg(test)]

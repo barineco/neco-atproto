@@ -3,12 +3,14 @@ package neco.atproto.goals;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import necoherence.semantic.ExactJson;
+import necoherence.semantic.SemanticTypes;
+import necoherence.semantic.SemanticValues;
 
 public final class GoalsSmoke {
     private GoalsSmoke() {}
@@ -76,7 +78,16 @@ public final class GoalsSmoke {
         equal(profileSeen, List.of("login", "profile"));
 
         List<String> videoSeen = new ArrayList<>();
-        String b64 = Base64.getEncoder().encodeToString("video-bytes".getBytes(StandardCharsets.UTF_8));
+        SemanticTypes.BytesPolicy bytesPolicy = new SemanticTypes.BytesPolicy(
+                new SemanticTypes.ProfileRef(
+                        "atproto-data-model",
+                        "1",
+                        "fd9932c6520dec75975131d25ad0d5624c4f8979e035ee15eee9381008c95af2"),
+                true,
+                SemanticTypes.BytesAlphabet.STANDARD,
+                true,
+                Optional.of("binary"));
+        String b64 = SemanticValues.base64Encode(bytesPolicy, "video-bytes".getBytes(StandardCharsets.UTF_8));
         Goals.GoalResult video = Goals.executeRecipe(
                 "video.upload.status",
                 Map.of(

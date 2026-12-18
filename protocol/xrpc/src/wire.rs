@@ -11,13 +11,14 @@ impl XrpcOrigin {
     }
 
     pub fn parse_for(endpoint: &str, operation: &str) -> Result<Self, XrpcFailure> {
-        let url = url::Url::parse(endpoint).map_err(|_| {
+        let url = url::Url::parse(endpoint).map_err(|cause| {
             XrpcFailure::new(
                 XrpcFailureKind::Input,
                 operation,
                 "endpoint-input",
                 "invalid endpoint URL",
             )
+            .with_url_parse_error(cause)
         })?;
         let origin = if url.host_str().is_some() {
             url.origin().ascii_serialization()

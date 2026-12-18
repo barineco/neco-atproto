@@ -9,5 +9,5 @@
 - [ゴール・レシピと基盤構成](goals-and-foundations.md): ゴールとレシピの仕組み、および necoherence・neco-quotient との関係
 - [五言語 SDK の対応](languages.md): 五言語のモジュール対応表、実行環境要件、および Rust 固有拡張
 - [Lexicon のコード生成](codegen.md): 対象スキーマの範囲、外部 upstream ファイルの取得手順、生成物の一覧
-- [PDS の仕様](pds.md): エンドポイント一覧、永続スキーマ版 6、および PLC 更新と firehose 再送
+- [PDS の仕様](pds.md): エンドポイント一覧、永続スキーマ版 8、および PLC 更新と firehose 再送
 - [検証と信頼根拠](verification.md): 相互運用テスト、暗号・符号化の差分検証、境界ファジングの再現手順

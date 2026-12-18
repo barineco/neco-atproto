@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import { bytesToHex, decodeCar, decodeDrisl, decodeFrame, decodeMessage, normalizeCar, normalizeFrame, normalizeMessage, normalizedJsonString, toAtDataModel, type DecodeFailure, type MessageFailure, type RawStreamFrame } from '../dist/lib.js';
 
@@ -215,5 +216,33 @@ describe('stream dispatch and AT data model', () => {
     const converted = toAtDataModel(objectValue);
     if (converted.kind === 'failure') throw new Error(converted.condition);
     expect(normalizedJsonString(converted.value)).toBe('{"value":' + '['.repeat(depth) + 'null' + ']'.repeat(depth) + '}');
+  });
+});
+
+describe('CAR vector fixture verification (FI-8 Vector)', () => {
+  test('decodes external carv1-basic fixture and fails non-zero when missing', () => {
+    const fixtureDir = new URL('../../../codegen/inputs/protocol/sources/ipld/specs/transport/car/fixture/carv1-basic/', import.meta.url);
+    const carUrl = new URL('carv1-basic.car', fixtureDir);
+    const jsonUrl = new URL('carv1-basic.json', fixtureDir);
+    if (!existsSync(carUrl) || !existsSync(jsonUrl)) {
+      throw new Error('carv1-basic fixture missing; run python3 codegen/scripts/fetch-sources.py --group car-fixture');
+    }
+    const carBytes = new Uint8Array(readFileSync(carUrl));
+    const metadata = JSON.parse(readFileSync(jsonUrl, 'utf8')) as {
+      readonly header: { readonly roots: readonly { readonly '/': string }[] };
+      readonly blocks: readonly { readonly offset: number; readonly length: number; readonly blockOffset: number; readonly blockLength: number }[];
+    };
+    const decoded = decodeCar(carBytes, limits);
+    expect(decoded.kind).toBe('car');
+    if (decoded.kind !== 'car') throw new Error('expected CAR envelope');
+    expect(decoded.roots.length).toBe(metadata.header.roots.length);
+    expect(decoded.blocks.length).toBe(metadata.blocks.length);
+    for (let i = 0; i < metadata.blocks.length; i += 1) {
+      const actual = decoded.blocks[i]!;
+      const expected = metadata.blocks[i]!;
+      expect(actual.offset).toBe(expected.offset);
+      expect(actual.length).toBe(expected.length);
+      expect(actual.data).toEqual(carBytes.subarray(expected.blockOffset, expected.blockOffset + expected.blockLength));
+    }
   });
 });

@@ -4,9 +4,11 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use neco_atproto::oauth::{
-    oauth_begin, oauth_complete, oauth_refresh, oauth_resource, OAuthClient, OAuthExecutionControl,
-    OAuthHttpClient, OAuthLoginSubject, OAuthNetwork, OAuthResourceRequest, OAuthSessionStore,
-    OAuthStoreFailure, OAuthStoreKey, OAuthStoredBytes,
+    oauth_begin, oauth_complete, oauth_refresh, oauth_resource,
+    slot::{Occupant, RefreshLockGuard, SessionRevision, Versioned},
+    store::{NonceKey, PendingKey},
+    DpopNonce, OAuthClient, OAuthExecutionControl, OAuthHttpClient, OAuthLoginSubject,
+    OAuthNetwork, OAuthResourceRequest, OAuthSessionStore, OAuthStoreFailure, OAuthStoredBytes,
 };
 use neco_atproto_core::{AtIdentifier, Did};
 use neco_atproto_identity::failure::{IdentityFailure, IdentityFailureKind};
@@ -19,11 +21,6 @@ use neco_atproto_pds::{LocalPdsLaunch, LocalPdsRuntime, LocalPdsStorage, Running
 use necoherence::network_effect::HostConfiguration;
 use serde_json::{json, Value};
 use url::Url;
-
-const P256_ORDER: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
-];
 
 const P256_PRIME: [u64; 4] = [
     0xffff_ffff_ffff_ffff,
@@ -39,27 +36,91 @@ const P256_CURVE_B: [u64; 4] = [
     0x5ac6_35d8_aa3a_93e7,
 ];
 
-#[derive(Default)]
 struct MemoryOAuthStore {
-    entries: BTreeMap<OAuthStoreKey, OAuthStoredBytes>,
+    pending: BTreeMap<PendingKey, OAuthStoredBytes>,
+    active: Versioned<Occupant>,
+    nonces: BTreeMap<NonceKey, DpopNonce>,
+}
+
+impl Default for MemoryOAuthStore {
+    fn default() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            active: Versioned::new(SessionRevision::new(1, 1), Occupant::Vacant),
+            nonces: BTreeMap::new(),
+        }
+    }
 }
 
 impl OAuthSessionStore for MemoryOAuthStore {
-    fn load(&mut self, key: &OAuthStoreKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
-        Ok(self.entries.get(key).cloned())
+    fn load(&mut self, key: &PendingKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
+        Ok(self.pending.get(key).cloned())
     }
 
     fn save(
         &mut self,
-        key: &OAuthStoreKey,
+        key: &PendingKey,
         bytes: &OAuthStoredBytes,
     ) -> Result<(), OAuthStoreFailure> {
-        self.entries.insert(key.clone(), bytes.clone());
+        self.pending.insert(key.clone(), bytes.clone());
         Ok(())
     }
 
-    fn remove(&mut self, key: &OAuthStoreKey) -> Result<(), OAuthStoreFailure> {
-        self.entries.remove(key);
+    fn remove(&mut self, key: &PendingKey) -> Result<(), OAuthStoreFailure> {
+        self.pending.remove(key);
+        Ok(())
+    }
+
+    fn read_active(&mut self) -> Result<Versioned<Occupant>, OAuthStoreFailure> {
+        Ok(self.active.clone())
+    }
+
+    fn replace_active(
+        &mut self,
+        expected: SessionRevision,
+        next: Occupant,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        let next_rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+        self.active = Versioned::new(next_rev, next);
+        Ok(next_rev)
+    }
+
+    fn clear_active(
+        &mut self,
+        expected: SessionRevision,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        match self.active.value {
+            Occupant::Vacant => Ok(expected),
+            Occupant::Session(_) => {
+                let next_rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+                self.active = Versioned::new(next_rev, Occupant::Vacant);
+                Ok(next_rev)
+            }
+        }
+    }
+
+    fn lock_refresh(&mut self, _: Duration) -> Result<RefreshLockGuard, OAuthStoreFailure> {
+        Ok(RefreshLockGuard::new(|| {}))
+    }
+
+    fn read_nonce(&mut self, key: &NonceKey) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+        Ok(self.nonces.get(key).cloned())
+    }
+
+    fn write_nonce(&mut self, key: &NonceKey, nonce: &DpopNonce) -> Result<(), OAuthStoreFailure> {
+        self.nonces.insert(key.clone(), nonce.clone());
         Ok(())
     }
 }
@@ -105,8 +166,9 @@ impl IdentityTransport for StaticDidTransport {
 
 fn extract_access_token(session: &neco_atproto::credentials::StoredSession) -> String {
     let v: Value = serde_json::from_slice(session.encode().unwrap().as_bytes()).unwrap();
-    v["credential"]["access"]
+    v["session"]["credential"]["access"]
         .as_str()
+        .or_else(|| v["credential"]["access"].as_str())
         .or_else(|| v["credential"]["OAuthDpop"]["access"].as_str())
         .expect("encoded OAuthDpop access token")
         .to_owned()
@@ -279,35 +341,108 @@ fn form_encode(pairs: &[(&str, &str)]) -> Vec<u8> {
     ser.finish().into_bytes()
 }
 
+fn extract_consent_cookie_pair(resp: &RawHttpResponse) -> String {
+    let raw = resp
+        .header("set-cookie")
+        .expect("Set-Cookie header expected");
+    let pair = raw
+        .split(';')
+        .next()
+        .expect("cookie name=value pair")
+        .trim();
+    assert!(
+        pair.starts_with("neco_oauth_consent_"),
+        "unexpected Set-Cookie header: {raw}"
+    );
+    pair.to_owned()
+}
+
+fn assert_no_store_headers(resp: &RawHttpResponse) {
+    assert_eq!(
+        resp.header("cache-control"),
+        Some("no-store"),
+        "cache-control: no-store must be set"
+    );
+    assert_eq!(
+        resp.header("pragma"),
+        Some("no-cache"),
+        "pragma: no-cache must be set"
+    );
+}
+
+fn assert_html_security_headers(resp: &RawHttpResponse) {
+    assert_no_store_headers(resp);
+    assert_eq!(
+        resp.header("content-security-policy"),
+        Some("frame-ancestors 'none'"),
+        "CSP frame-ancestors 'none' must be set on HTML response"
+    );
+    assert_eq!(
+        resp.header("x-frame-options"),
+        Some("DENY"),
+        "X-Frame-Options: DENY must be set on HTML response"
+    );
+}
+
 fn complete_browser_consent(
-    authorize_url: &Url,
+    authorize_url: &str,
     identifier: &str,
     password: &str,
     decision: &str,
 ) -> RawHttpResponse {
-    let get_resp = http_request("GET", authorize_url.as_str(), &[], &[]);
+    let get_resp = http_request("GET", authorize_url, &[], &[]);
     assert_eq!(get_resp.status, 200, "GET /oauth/authorize must return 200");
-    let html = String::from_utf8(get_resp.body).expect("utf8 html");
-    let client_id = extract_hidden_input(&html, "client_id");
-    let request_uri = extract_hidden_input(&html, "request_uri");
-    let csrf_token = extract_hidden_input(&html, "csrf_token");
+    assert_html_security_headers(&get_resp);
+    let step1_html = String::from_utf8(get_resp.body).expect("utf8 html");
+    let client_id = extract_hidden_input(&step1_html, "client_id");
+    let request_uri = extract_hidden_input(&step1_html, "request_uri");
+    let step1_csrf = extract_hidden_input(&step1_html, "csrf_token");
 
-    let mut post_url = authorize_url.clone();
+    let mut post_url = Url::parse(authorize_url).expect("authorize URL");
     post_url.set_query(None);
-    let body = form_encode(&[
+    let signin_body = form_encode(&[
         ("client_id", &client_id),
         ("request_uri", &request_uri),
-        ("csrf_token", &csrf_token),
+        ("csrf_token", &step1_csrf),
         ("identifier", identifier),
         ("password", password),
-        ("decision", decision),
+        ("decision", "signin"),
     ]);
-    http_request(
+    let signin_resp = http_request(
         "POST",
         post_url.as_str(),
         &[("content-type", "application/x-www-form-urlencoded")],
-        &body,
-    )
+        &signin_body,
+    );
+    assert_html_security_headers(&signin_resp);
+    if signin_resp.status != 200 {
+        return signin_resp;
+    }
+    let cookie = extract_consent_cookie_pair(&signin_resp);
+    let step2_html = String::from_utf8(signin_resp.body).expect("utf8 step2 html");
+    let step2_csrf = extract_hidden_input(&step2_html, "csrf_token");
+    assert_ne!(
+        step2_csrf, step1_csrf,
+        "csrf_token must rotate on transition to consent"
+    );
+
+    let step2_body = form_encode(&[
+        ("client_id", &client_id),
+        ("request_uri", &request_uri),
+        ("csrf_token", &step2_csrf),
+        ("decision", decision),
+    ]);
+    let step2_resp = http_request(
+        "POST",
+        post_url.as_str(),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &cookie),
+        ],
+        &step2_body,
+    );
+    assert_no_store_headers(&step2_resp);
+    step2_resp
 }
 
 fn current_unix_secs() -> u64 {
@@ -426,23 +561,6 @@ fn decompress_p256(compressed: &[u8; 33]) -> ([u8; 32], [u8; 32]) {
     (x_bytes, u256_to_be(&y))
 }
 
-fn sub_be_256(lhs: &[u8; 32], rhs: &[u8; 32]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let mut borrow = 0u16;
-    for i in (0..32).rev() {
-        let a = u16::from(lhs[i]);
-        let b = u16::from(rhs[i]) + borrow;
-        if a >= b {
-            out[i] = (a - b) as u8;
-            borrow = 0;
-        } else {
-            out[i] = (a + 256 - b) as u8;
-            borrow = 1;
-        }
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn sign_dpop_jwt(
     secret: &neco_p256::SecretKey,
@@ -483,10 +601,10 @@ fn sign_dpop_jwt(
     let digest = neco_sha2::Sha256::digest(input.as_bytes()).unwrap();
     let mut sig = secret.sign_ecdsa_prehash(digest).unwrap().to_bytes();
     if force_high_s {
-        let mut s = [0u8; 32];
-        s.copy_from_slice(&sig[32..]);
-        let high_s = sub_be_256(&P256_ORDER, &s);
-        sig[32..].copy_from_slice(&high_s);
+        sig = neco_atproto_identity::test_support::into_high_s(
+            &sig,
+            &neco_atproto_identity::test_support::P256_ORDER,
+        );
     }
     format!("{input}.{}", neco_base64::encode_url(&sig))
 }
@@ -497,10 +615,13 @@ fn sha256_b64url(bytes: &[u8]) -> String {
 }
 
 fn start_memory_pds() -> RunningLocalPds {
-    let pds = LocalPdsRuntime::start(LocalPdsLaunch {
-        bind: "127.0.0.1:0".parse().unwrap(),
-        storage: LocalPdsStorage::Memory,
-    })
+    let pds = LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            storage: LocalPdsStorage::Memory,
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
     .expect("start local memory PDS");
     wait_ready(pds.endpoint());
     pds
@@ -520,7 +641,7 @@ fn public_client_e2e_interop_begin_complete_resource_refresh_and_revoke() {
     let mut http = dev_http_client();
     let mut store = MemoryOAuthStore::default();
     let client = OAuthClient::loopback(
-        Url::parse("http://127.0.0.1:9101/callback").unwrap(),
+        neco_atproto::HttpUrl::parse("http://127.0.0.1:9101/callback").unwrap(),
         vec!["atproto".into(), "transition:generic".into()],
     )
     .unwrap();
@@ -536,7 +657,7 @@ fn public_client_e2e_interop_begin_complete_resource_refresh_and_revoke() {
     .expect("oauth_begin must succeed against local PDS");
 
     let consent = complete_browser_consent(
-        &authorization.authorization_url,
+        authorization.authorization_url.as_str(),
         "alice.test",
         "alice-secret-pw",
         "approve",
@@ -569,7 +690,8 @@ fn public_client_e2e_interop_begin_complete_resource_refresh_and_revoke() {
     let create_req = OAuthResourceRequest::new(
         OAuthNetwork::Development,
         "POST",
-        Url::parse(&format!("{endpoint}/xrpc/com.atproto.repo.createRecord")).unwrap(),
+        neco_atproto::HttpUrl::parse(&format!("{endpoint}/xrpc/com.atproto.repo.createRecord"))
+            .unwrap(),
         vec![("content-type".into(), "application/json".into())],
         create_body,
     )
@@ -604,7 +726,8 @@ fn public_client_e2e_interop_begin_complete_resource_refresh_and_revoke() {
     let invalid_req = OAuthResourceRequest::new(
         OAuthNetwork::Development,
         "POST",
-        Url::parse(&format!("{endpoint}/xrpc/com.atproto.repo.createRecord")).unwrap(),
+        neco_atproto::HttpUrl::parse(&format!("{endpoint}/xrpc/com.atproto.repo.createRecord"))
+            .unwrap(),
         vec![("content-type".into(), "application/json".into())],
         invalid_body,
     )
@@ -623,13 +746,16 @@ fn public_client_e2e_interop_begin_complete_resource_refresh_and_revoke() {
         .any(|(k, _)| k.eq_ignore_ascii_case("dpop-nonce")));
 
     let refreshed = oauth_refresh(&mut http, &mut store, OAuthExecutionControl::default())
-        .expect("oauth_refresh must rotate tokens");
+        .expect("oauth_refresh must rotate tokens")
+        .accepted()
+        .expect("oauth_refresh must accept");
     assert_eq!(refreshed.binding().did().as_str(), did);
 
     let after_refresh_req = OAuthResourceRequest::new(
         OAuthNetwork::Development,
         "GET",
-        Url::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession")).unwrap(),
+        neco_atproto::HttpUrl::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession"))
+            .unwrap(),
         vec![],
         vec![],
     )
@@ -651,12 +777,14 @@ fn public_client_e2e_interop_begin_complete_resource_refresh_and_revoke() {
         &form_encode(&[("token", &access_token)]),
     );
     assert_eq!(revoke_resp.status, 200);
+    assert_no_store_headers(&revoke_resp);
     assert!(revoke_resp.header("dpop-nonce").is_some());
 
     let after_revoke_req = OAuthResourceRequest::new(
         OAuthNetwork::Development,
         "GET",
-        Url::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession")).unwrap(),
+        neco_atproto::HttpUrl::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession"))
+            .unwrap(),
         vec![],
         vec![],
     )
@@ -910,7 +1038,8 @@ fn high_s_signature_and_security_invariants_are_enforced_over_http() {
         .append_pair("client_id", client_id)
         .append_pair("request_uri", &request_uri);
 
-    let wrong_pw = complete_browser_consent(&auth_url, "bob.test", "wrong-password", "approve");
+    let wrong_pw =
+        complete_browser_consent(auth_url.as_str(), "bob.test", "wrong-password", "approve");
     assert_eq!(wrong_pw.status, 401);
 
     let csrf_bad_body = form_encode(&[
@@ -930,7 +1059,8 @@ fn high_s_signature_and_security_invariants_are_enforced_over_http() {
     assert_eq!(csrf_bad.status, 400);
     assert_eq!(csrf_bad.json()["error"], "invalid_request");
 
-    let deny_resp = complete_browser_consent(&auth_url, "bob.test", "bob-secret-pw", "deny");
+    let deny_resp =
+        complete_browser_consent(auth_url.as_str(), "bob.test", "bob-secret-pw", "deny");
     assert_eq!(deny_resp.status, 303);
     let deny_loc = Url::parse(deny_resp.header("location").unwrap()).unwrap();
     let deny_pairs: BTreeMap<String, String> = deny_loc
@@ -978,7 +1108,7 @@ fn high_s_signature_and_security_invariants_are_enforced_over_http() {
         .append_pair("client_id", client_id)
         .append_pair("request_uri", &req_uri_2);
     let approve_resp =
-        complete_browser_consent(&auth_url_2, "bob.test", "bob-secret-pw", "approve");
+        complete_browser_consent(auth_url_2.as_str(), "bob.test", "bob-secret-pw", "approve");
     assert_eq!(approve_resp.status, 303);
     let approve_loc = Url::parse(approve_resp.header("location").unwrap()).unwrap();
     let code = approve_loc
@@ -1045,7 +1175,8 @@ fn high_s_signature_and_security_invariants_are_enforced_over_http() {
         .query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("request_uri", &req_uri_3);
-    let approve_3 = complete_browser_consent(&auth_url_3, "bob.test", "bob-secret-pw", "approve");
+    let approve_3 =
+        complete_browser_consent(auth_url_3.as_str(), "bob.test", "bob-secret-pw", "approve");
     let code_3 = Url::parse(approve_3.header("location").unwrap())
         .unwrap()
         .query_pairs()
@@ -1114,7 +1245,8 @@ fn high_s_signature_and_security_invariants_are_enforced_over_http() {
         .query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("request_uri", &req_uri_4);
-    let approve_4 = complete_browser_consent(&auth_url_4, "bob.test", "bob-secret-pw", "approve");
+    let approve_4 =
+        complete_browser_consent(auth_url_4.as_str(), "bob.test", "bob-secret-pw", "approve");
     let code_4 = Url::parse(approve_4.header("location").unwrap())
         .unwrap()
         .query_pairs()
@@ -1309,7 +1441,8 @@ fn high_s_signature_and_security_invariants_are_enforced_over_http() {
         .query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("request_uri", &req_uri_5);
-    let approve_5 = complete_browser_consent(&auth_url_5, "bob.test", "bob-secret-pw", "approve");
+    let approve_5 =
+        complete_browser_consent(auth_url_5.as_str(), "bob.test", "bob-secret-pw", "approve");
     let code_5 = Url::parse(approve_5.header("location").unwrap())
         .unwrap()
         .query_pairs()
@@ -1376,7 +1509,8 @@ fn high_s_signature_and_security_invariants_are_enforced_over_http() {
         .query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("request_uri", &req_uri_6);
-    let approve_6 = complete_browser_consent(&auth_url_6, "bob.test", "bob-secret-pw", "approve");
+    let approve_6 =
+        complete_browser_consent(auth_url_6.as_str(), "bob.test", "bob-secret-pw", "approve");
     let code_6 = Url::parse(approve_6.header("location").unwrap())
         .unwrap()
         .query_pairs()
@@ -1519,10 +1653,13 @@ fn redb_file_storage_restores_tokens_revocations_and_jti_replay_across_restart()
     };
     let bind: SocketAddr = format!("127.0.0.1:{free_port}").parse().unwrap();
 
-    let pds = LocalPdsRuntime::start(LocalPdsLaunch {
-        bind,
-        storage: LocalPdsStorage::File(dir.path().to_path_buf()),
-    })
+    let pds = LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind,
+            storage: LocalPdsStorage::File(dir.path().to_path_buf()),
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
     .expect("start file PDS");
     wait_ready(pds.endpoint());
     let endpoint = pds.endpoint().to_owned();
@@ -1531,7 +1668,7 @@ fn redb_file_storage_restores_tokens_revocations_and_jti_replay_across_restart()
     let mut http = dev_http_client();
     let mut store = MemoryOAuthStore::default();
     let client = OAuthClient::loopback(
-        Url::parse("http://127.0.0.1:9103/callback").unwrap(),
+        neco_atproto::HttpUrl::parse("http://127.0.0.1:9103/callback").unwrap(),
         vec!["atproto".into()],
     )
     .unwrap();
@@ -1545,7 +1682,7 @@ fn redb_file_storage_restores_tokens_revocations_and_jti_replay_across_restart()
     )
     .unwrap();
     let consent = complete_browser_consent(
-        &auth.authorization_url,
+        auth.authorization_url.as_str(),
         "persist.test",
         "persist-secret-pw",
         "approve",
@@ -1621,7 +1758,7 @@ fn redb_file_storage_restores_tokens_revocations_and_jti_replay_across_restart()
     )
     .unwrap();
     let revoked_consent = complete_browser_consent(
-        &revoked_auth.authorization_url,
+        revoked_auth.authorization_url.as_str(),
         "persist.test",
         "persist-secret-pw",
         "approve",
@@ -1646,17 +1783,21 @@ fn redb_file_storage_restores_tokens_revocations_and_jti_replay_across_restart()
 
     stop_pds(pds);
 
-    let restarted = LocalPdsRuntime::start(LocalPdsLaunch {
-        bind,
-        storage: LocalPdsStorage::File(dir.path().to_path_buf()),
-    })
+    let restarted = LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind,
+            storage: LocalPdsStorage::File(dir.path().to_path_buf()),
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
     .expect("restart file PDS");
     wait_ready(restarted.endpoint());
 
     let get_session_req = OAuthResourceRequest::new(
         OAuthNetwork::Development,
         "GET",
-        Url::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession")).unwrap(),
+        neco_atproto::HttpUrl::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession"))
+            .unwrap(),
         vec![],
         vec![],
     )
@@ -1671,7 +1812,9 @@ fn redb_file_storage_restores_tokens_revocations_and_jti_replay_across_restart()
     assert_eq!(after_restart.status, 200);
 
     let refreshed = oauth_refresh(&mut http, &mut store, OAuthExecutionControl::default())
-        .expect("refresh_token must work after redb restart");
+        .expect("refresh_token must work after redb restart")
+        .accepted()
+        .expect("refresh_token must accept after redb restart");
     assert_eq!(refreshed.binding().did().as_str(), did);
 
     let revoked_after_restart = oauth_resource(
@@ -1680,7 +1823,8 @@ fn redb_file_storage_restores_tokens_revocations_and_jti_replay_across_restart()
         OAuthResourceRequest::new(
             OAuthNetwork::Development,
             "GET",
-            Url::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession")).unwrap(),
+            neco_atproto::HttpUrl::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession"))
+                .unwrap(),
             vec![],
             vec![],
         )
@@ -1720,12 +1864,12 @@ fn orthogonality_revoking_client_a_does_not_affect_client_b_other_user_or_bearer
     let bob_subject = build_login_subject(&endpoint, &bob_did, "bob-orth.test");
 
     let client_a = OAuthClient::loopback(
-        Url::parse("http://127.0.0.1:9201/cb").unwrap(),
+        neco_atproto::HttpUrl::parse("http://127.0.0.1:9201/cb").unwrap(),
         vec!["atproto".into()],
     )
     .unwrap();
     let client_b = OAuthClient::loopback(
-        Url::parse("http://127.0.0.1:9202/cb").unwrap(),
+        neco_atproto::HttpUrl::parse("http://127.0.0.1:9202/cb").unwrap(),
         vec!["atproto".into()],
     )
     .unwrap();
@@ -1741,7 +1885,7 @@ fn orthogonality_revoking_client_a_does_not_affect_client_b_other_user_or_bearer
     .unwrap();
     let cb_a = Url::parse(
         complete_browser_consent(
-            &auth_a.authorization_url,
+            auth_a.authorization_url.as_str(),
             "alice-orth.test",
             "alice-pw",
             "approve",
@@ -1770,7 +1914,7 @@ fn orthogonality_revoking_client_a_does_not_affect_client_b_other_user_or_bearer
     .unwrap();
     let cb_b = Url::parse(
         complete_browser_consent(
-            &auth_b.authorization_url,
+            auth_b.authorization_url.as_str(),
             "alice-orth.test",
             "alice-pw",
             "approve",
@@ -1799,7 +1943,7 @@ fn orthogonality_revoking_client_a_does_not_affect_client_b_other_user_or_bearer
     .unwrap();
     let cb_bob = Url::parse(
         complete_browser_consent(
-            &auth_bob.authorization_url,
+            auth_bob.authorization_url.as_str(),
             "bob-orth.test",
             "bob-pw",
             "approve",
@@ -1827,7 +1971,8 @@ fn orthogonality_revoking_client_a_does_not_affect_client_b_other_user_or_bearer
     assert_eq!(revoke_a.status, 200);
 
     let session_url =
-        Url::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession")).unwrap();
+        neco_atproto::HttpUrl::parse(&format!("{endpoint}/xrpc/com.atproto.server.getSession"))
+            .unwrap();
 
     let res_a = oauth_resource(
         &mut http,
@@ -1989,20 +2134,40 @@ fn issue_auth_code_raw(
     password: &str,
     jti: &str,
 ) -> (String, String) {
-    let (request_uri, csrf_token, next_nonce) =
+    let (request_uri, step1_csrf, next_nonce) =
         create_par_and_get_csrf(endpoint, secret, client_id, redirect_uri, challenge, jti);
+    let signin_body = form_encode(&[
+        ("client_id", client_id),
+        ("request_uri", &request_uri),
+        ("csrf_token", &step1_csrf),
+        ("identifier", handle),
+        ("password", password),
+        ("decision", "signin"),
+    ]);
+    let signin_resp = http_request(
+        "POST",
+        &format!("{endpoint}/oauth/authorize"),
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &signin_body,
+    );
+    assert_eq!(signin_resp.status, 200);
+    let cookie = extract_consent_cookie_pair(&signin_resp);
+    let step2_html = String::from_utf8(signin_resp.body).unwrap();
+    let step2_csrf = extract_hidden_input(&step2_html, "csrf_token");
+
     let post_body = form_encode(&[
         ("client_id", client_id),
         ("request_uri", &request_uri),
-        ("csrf_token", &csrf_token),
-        ("identifier", handle),
-        ("password", password),
+        ("csrf_token", &step2_csrf),
         ("decision", "approve"),
     ]);
     let post_resp = http_request(
         "POST",
         &format!("{endpoint}/oauth/authorize"),
-        &[("content-type", "application/x-www-form-urlencoded")],
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &cookie),
+        ],
         &post_body,
     );
     assert_eq!(post_resp.status, 303);
@@ -2300,7 +2465,7 @@ fn concurrent_authorize_approve_vs_deny_allows_exactly_one_winner() {
     let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
     let challenge = sha256_b64url(verifier.as_bytes());
 
-    let (request_uri, csrf_token, _nonce) = create_par_and_get_csrf(
+    let (request_uri, step1_csrf, _nonce) = create_par_and_get_csrf(
         &endpoint,
         &secret,
         client_id,
@@ -2308,28 +2473,47 @@ fn concurrent_authorize_approve_vs_deny_allows_exactly_one_winner() {
         &challenge,
         "jti-conc-auth-par",
     );
+    let auth_url = format!("{endpoint}/oauth/authorize");
+    let signin_resp = http_request(
+        "POST",
+        &auth_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step1_csrf),
+            ("identifier", "conc-auth.test"),
+            ("password", "conc-pw-4"),
+            ("decision", "signin"),
+        ]),
+    );
+    assert_eq!(signin_resp.status, 200);
+    let consent_cookie = extract_consent_cookie_pair(&signin_resp);
+    let step2_html = String::from_utf8(signin_resp.body).unwrap();
+    let step2_csrf = extract_hidden_input(&step2_html, "csrf_token");
 
     let decisions = ["approve", "deny", "approve", "deny"];
     let barrier = Arc::new(Barrier::new(decisions.len()));
-    let auth_url = format!("{endpoint}/oauth/authorize");
     let mut handles = Vec::new();
     for decision in decisions {
         let body = form_encode(&[
             ("client_id", client_id),
             ("request_uri", &request_uri),
-            ("csrf_token", &csrf_token),
-            ("identifier", "conc-auth.test"),
-            ("password", "conc-pw-4"),
+            ("csrf_token", &step2_csrf),
             ("decision", decision),
         ]);
         let barrier = Arc::clone(&barrier);
         let url = auth_url.clone();
+        let cookie = consent_cookie.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             http_request(
                 "POST",
                 &url,
-                &[("content-type", "application/x-www-form-urlencoded")],
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("cookie", &cookie),
+                ],
                 &body,
             )
         }));
@@ -2354,12 +2538,15 @@ fn concurrent_authorize_approve_vs_deny_allows_exactly_one_winner() {
 }
 
 #[test]
+#[cfg(feature = "test-fixtures")]
 fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
     use neco_atproto_identity::plc::{SignedPlcOperation, VerifiedPlcState};
     use neco_atproto_pds::api::PdsSigningKey;
     use neco_atproto_pds::plc_directory::PlcDirectoryPort;
     use neco_atproto_pds::signing::FileRepositoryKeyPort;
-    use neco_atproto_pds::storage_ports::{TABLE_OAUTH_AUTH_CODES, TABLE_OAUTH_TOKENS};
+    use neco_atproto_pds::storage_ports::{
+        TABLE_OAUTH_AUTH_CODES, TABLE_OAUTH_PAR_REQUESTS, TABLE_OAUTH_TOKENS,
+    };
     use neco_atproto_pds::{EmailTokenDeliveryPort, EmailTokenPurpose, PdsBuilder};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2401,6 +2588,23 @@ fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
                     )
                 })
         }
+
+        fn audit_cids(&self, did: &Did) -> Result<Vec<String>, IdentityFailure> {
+            Ok(self
+                .states
+                .lock()
+                .unwrap()
+                .get(did.as_str())
+                .map(|state| {
+                    let order = state.directory_assumption().operation_order();
+                    if order.is_empty() {
+                        vec![state.cid().as_str().to_owned()]
+                    } else {
+                        order.iter().map(|cid| cid.as_str().to_owned()).collect()
+                    }
+                })
+                .unwrap_or_default())
+        }
     }
 
     impl IdentityTransport for LifecyclePlc {
@@ -2419,10 +2623,11 @@ fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
 
         fn resolve_did(&mut self, did: &Did) -> Result<ResolutionObservation, IdentityFailure> {
             let doc = self.current_state(did)?.document()?;
+            let encoded = necoherence::semantic_codegen_runtime::encode_json(doc.raw()).unwrap();
             Ok(ResolutionObservation::new(
                 "resolve_did",
                 "lifecycle-plc",
-                serde_json::to_vec(doc.raw()).unwrap(),
+                encoded.into_bytes(),
                 SourceKind::Plc,
             ))
         }
@@ -2475,7 +2680,11 @@ fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let server_thread = std::thread::spawn(move || {
-        let _ = app.serve_listener_until_stopped(listener, stop_flag);
+        let _ = app.serve_listener_until_stopped(
+            listener,
+            stop_flag,
+            neco_atproto_pds::stderr_connection_failure_sink(),
+        );
     });
     wait_ready(&endpoint);
 
@@ -2546,6 +2755,29 @@ fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
             &password,
             &format!("jti-life-par-pending-{idx}"),
         );
+
+        let (consent_par_uri, consent_step1_csrf, _) = create_par_and_get_csrf(
+            &endpoint,
+            &secret,
+            client_id,
+            redirect_uri,
+            &challenge,
+            &format!("jti-life-par-consent-{idx}"),
+        );
+        let consent_signin = http_request(
+            "POST",
+            &format!("{endpoint}/oauth/authorize"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            &form_encode(&[
+                ("client_id", client_id),
+                ("request_uri", &consent_par_uri),
+                ("csrf_token", &consent_step1_csrf),
+                ("identifier", &handle),
+                ("password", &password),
+                ("decision", "signin"),
+            ]),
+        );
+        assert_eq!(consent_signin.status, 200);
 
         match *transition {
             "suspend" | "takedown" => {
@@ -2643,6 +2875,29 @@ fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
         assert!(
             remaining_codes.is_empty(),
             "TABLE_OAUTH_AUTH_CODES must be empty for {did} after {transition}"
+        );
+
+        let remaining_pars: Vec<_> = persistent_state
+            .metadata()
+            .list_kv(TABLE_OAUTH_PAR_REQUESTS)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, bytes)| {
+                serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("stage")
+                            .and_then(|stage| stage.get("subject"))
+                            .and_then(|subject| subject.get("did"))
+                            .and_then(Value::as_str)
+                            .map(|d| d == did)
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            remaining_pars.is_empty(),
+            "TABLE_OAUTH_PAR_REQUESTS must not retain Consent PAR for {did} after {transition}"
         );
 
         let pending_ex_proof = sign_dpop_jwt(
@@ -2773,7 +3028,7 @@ fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
             ("csrf_token", &new_csrf),
             ("identifier", &handle),
             ("password", &password),
-            ("decision", "approve"),
+            ("decision", "signin"),
         ]);
         let new_auth_resp = http_request(
             "POST",
@@ -2790,4 +3045,1323 @@ fn account_lifecycle_transitions_revoke_oauth_codes_tokens_and_block_login() {
     stop.store(true, Ordering::Release);
     let _ = TcpStream::connect(addr);
     let _ = server_thread.join();
+}
+
+#[test]
+fn authorize_two_step_security_invariants_and_switch_flow() {
+    let pds = start_memory_pds();
+    let endpoint = pds.endpoint().to_owned();
+    let (alice_did, _bearer) = create_account(&endpoint, "two-step.test", "two-step-pw");
+
+    let secret = neco_p256::SecretKey::generate().unwrap();
+    let redirect_uri = "http://127.0.0.1:9401/cb";
+    let client_id =
+        "http://localhost/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9401%2Fcb&scope=atproto";
+    let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    let challenge = sha256_b64url(verifier.as_bytes());
+    let auth_post_url = format!("{endpoint}/oauth/authorize");
+
+    let (cancel_req_uri, cancel_csrf, _) = create_par_and_get_csrf(
+        &endpoint,
+        &secret,
+        client_id,
+        redirect_uri,
+        &challenge,
+        "jti-2step-cancel",
+    );
+    let cancel_resp = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &cancel_req_uri),
+            ("csrf_token", &cancel_csrf),
+            ("decision", "deny"),
+        ]),
+    );
+    assert_eq!(cancel_resp.status, 303);
+    assert_no_store_headers(&cancel_resp);
+    assert!(cancel_resp
+        .header("set-cookie")
+        .is_some_and(|v| v.contains("Max-Age=0")));
+    assert!(cancel_resp
+        .header("location")
+        .is_some_and(|v| v.contains("error=access_denied")));
+
+    let (request_uri, step1_csrf, _) = create_par_and_get_csrf(
+        &endpoint,
+        &secret,
+        client_id,
+        redirect_uri,
+        &challenge,
+        "jti-2step-main",
+    );
+    let mut auth_get_url = Url::parse(&auth_post_url).unwrap();
+    auth_get_url
+        .query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("request_uri", &request_uri);
+
+    let direct_approve = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step1_csrf),
+            ("identifier", "two-step.test"),
+            ("password", "two-step-pw"),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(direct_approve.status, 400);
+    assert_eq!(direct_approve.json()["error"], "invalid_request");
+
+    let missing_decision = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step1_csrf),
+            ("identifier", "two-step.test"),
+            ("password", "two-step-pw"),
+        ]),
+    );
+    assert_eq!(missing_decision.status, 400);
+    assert_eq!(missing_decision.json()["error"], "invalid_request");
+
+    let unknown_decision = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step1_csrf),
+            ("decision", "unexpected"),
+        ]),
+    );
+    assert_eq!(unknown_decision.status, 400);
+    assert_eq!(unknown_decision.json()["error"], "invalid_request");
+
+    let switch_on_signin = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step1_csrf),
+            ("decision", "switch"),
+        ]),
+    );
+    assert_eq!(switch_on_signin.status, 400);
+    assert_eq!(switch_on_signin.json()["error"], "invalid_request");
+
+    let signin_resp = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step1_csrf),
+            ("identifier", "two-step.test"),
+            ("password", "two-step-pw"),
+            ("decision", "signin"),
+        ]),
+    );
+    assert_eq!(signin_resp.status, 200);
+    assert_html_security_headers(&signin_resp);
+    let raw_set_cookie = signin_resp.header("set-cookie").expect("set-cookie");
+    assert!(raw_set_cookie.contains("HttpOnly"));
+    assert!(raw_set_cookie.contains("SameSite=Lax"));
+    assert!(raw_set_cookie.contains("Path=/oauth/authorize"));
+    assert!(raw_set_cookie.contains("Max-Age=300"));
+    let cookie = extract_consent_cookie_pair(&signin_resp);
+    let cookie_name = cookie.split_once('=').unwrap().0.to_owned();
+    let step2_html = String::from_utf8(signin_resp.body).unwrap();
+    assert!(step2_html.contains("Step 2 of 2 · Review permissions"));
+    assert!(step2_html.contains("@two-step.test"));
+    assert!(step2_html.contains(&alice_did));
+    assert!(!step2_html.contains("<code"));
+    let step2_csrf = extract_hidden_input(&step2_html, "csrf_token");
+    assert_ne!(step2_csrf, step1_csrf);
+
+    let signin_on_consent = http_request(
+        "POST",
+        &auth_post_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &cookie),
+        ],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step2_csrf),
+            ("identifier", "two-step.test"),
+            ("password", "two-step-pw"),
+            ("decision", "signin"),
+        ]),
+    );
+    assert_eq!(signin_on_consent.status, 400);
+    assert_eq!(signin_on_consent.json()["error"], "invalid_request");
+
+    let reuse_step1_csrf = http_request(
+        "POST",
+        &auth_post_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &cookie),
+        ],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step1_csrf),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(reuse_step1_csrf.status, 400);
+    assert_eq!(reuse_step1_csrf.json()["error"], "invalid_request");
+
+    let same_browser_get = http_request("GET", auth_get_url.as_str(), &[("cookie", &cookie)], &[]);
+    assert_eq!(same_browser_get.status, 200);
+    assert_html_security_headers(&same_browser_get);
+    let same_browser_html = String::from_utf8(same_browser_get.body).unwrap();
+    assert!(same_browser_html.contains("Step 2 of 2 · Review permissions"));
+    assert!(same_browser_html.contains("@two-step.test"));
+
+    let approve_no_cookie = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step2_csrf),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(approve_no_cookie.status, 400);
+    assert_eq!(approve_no_cookie.json()["error"], "invalid_request");
+
+    let approve_wrong_cookie = http_request(
+        "POST",
+        &auth_post_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &format!("{cookie_name}=forged-token")),
+        ],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step2_csrf),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(approve_wrong_cookie.status, 400);
+    assert_eq!(approve_wrong_cookie.json()["error"], "invalid_request");
+
+    let switch_no_cookie = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step2_csrf),
+            ("decision", "switch"),
+        ]),
+    );
+    assert_eq!(switch_no_cookie.status, 400);
+    assert_eq!(switch_no_cookie.json()["error"], "invalid_request");
+
+    let deny_no_cookie = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step2_csrf),
+            ("decision", "deny"),
+        ]),
+    );
+    assert_eq!(deny_no_cookie.status, 400);
+    assert_eq!(deny_no_cookie.json()["error"], "invalid_request");
+
+    let dup_cookie_approve = http_request(
+        "POST",
+        &auth_post_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &format!("{cookie}; {cookie_name}=shadow")),
+        ],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step2_csrf),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(dup_cookie_approve.status, 400);
+    assert_eq!(dup_cookie_approve.json()["error"], "invalid_request");
+
+    for wrong_headers in [
+        Vec::<(&str, &str)>::new(),
+        vec![("cookie", "neco_oauth_consent_0000000000000000=wrong")],
+    ] {
+        let other_browser_get = http_request("GET", auth_get_url.as_str(), &wrong_headers, &[]);
+        assert_eq!(other_browser_get.status, 400);
+        assert_html_security_headers(&other_browser_get);
+        assert!(
+            other_browser_get.header("set-cookie").is_none(),
+            "non-destructive GET mismatch must not clear any cookie"
+        );
+        let mismatch_html = String::from_utf8(other_browser_get.body).unwrap();
+        assert!(!mismatch_html.contains("@two-step.test"));
+        assert!(!mismatch_html.contains(&alice_did));
+        assert!(!mismatch_html.contains(&step2_csrf));
+        assert!(!mismatch_html.contains("csrf_token"));
+        assert!(!mismatch_html.contains("<code"));
+    }
+
+    let switch_resp = http_request(
+        "POST",
+        &auth_post_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &cookie),
+        ],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step2_csrf),
+            ("decision", "switch"),
+        ]),
+    );
+    assert_eq!(switch_resp.status, 200);
+    assert_html_security_headers(&switch_resp);
+    assert!(switch_resp
+        .header("set-cookie")
+        .is_some_and(|v| v.starts_with(&format!("{cookie_name}=")) && v.contains("Max-Age=0")));
+    let after_switch_html = String::from_utf8(switch_resp.body).unwrap();
+    assert!(after_switch_html.contains("Step 1 of 2 · Sign in"));
+    let csrf_after_switch = extract_hidden_input(&after_switch_html, "csrf_token");
+    assert_ne!(csrf_after_switch, step2_csrf);
+
+    let stale_approve = http_request(
+        "POST",
+        &auth_post_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &cookie),
+        ],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &step2_csrf),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(stale_approve.status, 400);
+
+    let (tab_b_uri, tab_b_csrf1, _) = create_par_and_get_csrf(
+        &endpoint,
+        &secret,
+        client_id,
+        redirect_uri,
+        &challenge,
+        "jti-2step-tab-b",
+    );
+    let tab_b_signin = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &tab_b_uri),
+            ("csrf_token", &tab_b_csrf1),
+            ("identifier", "two-step.test"),
+            ("password", "two-step-pw"),
+            ("decision", "signin"),
+        ]),
+    );
+    assert_eq!(tab_b_signin.status, 200);
+    let tab_b_cookie = extract_consent_cookie_pair(&tab_b_signin);
+    let tab_b_csrf2 =
+        extract_hidden_input(&String::from_utf8(tab_b_signin.body).unwrap(), "csrf_token");
+
+    let final_signin = http_request(
+        "POST",
+        &auth_post_url,
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &csrf_after_switch),
+            ("identifier", "two-step.test"),
+            ("password", "two-step-pw"),
+            ("decision", "signin"),
+        ]),
+    );
+    assert_eq!(final_signin.status, 200);
+    let final_cookie = extract_consent_cookie_pair(&final_signin);
+    assert_ne!(
+        final_cookie.split_once('=').unwrap().0,
+        tab_b_cookie.split_once('=').unwrap().0
+    );
+    let final_csrf =
+        extract_hidden_input(&String::from_utf8(final_signin.body).unwrap(), "csrf_token");
+
+    let combined_cookies = format!("{final_cookie}; {tab_b_cookie}");
+    let approve_ok = http_request(
+        "POST",
+        &auth_post_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &combined_cookies),
+        ],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &request_uri),
+            ("csrf_token", &final_csrf),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(approve_ok.status, 303);
+    assert_no_store_headers(&approve_ok);
+    assert!(approve_ok
+        .header("set-cookie")
+        .is_some_and(|v| v.starts_with(&format!("{cookie_name}=")) && v.contains("Max-Age=0")));
+    assert!(approve_ok
+        .header("location")
+        .is_some_and(|v| v.contains("code=")));
+
+    let tab_b_approve = http_request(
+        "POST",
+        &auth_post_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &tab_b_cookie),
+        ],
+        &form_encode(&[
+            ("client_id", client_id),
+            ("request_uri", &tab_b_uri),
+            ("csrf_token", &tab_b_csrf2),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(tab_b_approve.status, 303);
+    assert!(tab_b_approve
+        .header("location")
+        .is_some_and(|v| v.contains("code=")));
+
+    stop_pds(pds);
+}
+
+#[test]
+fn authorize_step2_approve_rejects_account_suspended_or_deactivated_after_step1() {
+    let pds = LocalPdsRuntime::start_with_admin_password(
+        LocalPdsLaunch {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            storage: LocalPdsStorage::Memory,
+        },
+        "pw-admin",
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
+    .expect("start PDS");
+    wait_ready(pds.endpoint());
+    let endpoint = pds.endpoint().to_owned();
+    let admin_basic = format!("Basic {}", neco_base64::encode(b"admin:pw-admin"));
+    let secret = neco_p256::SecretKey::generate().unwrap();
+    let redirect_uri = "http://127.0.0.1:9402/cb";
+    let client_id =
+        "http://localhost/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9402%2Fcb&scope=atproto";
+    let challenge =
+        sha256_b64url(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~");
+
+    for (idx, mode) in ["suspend", "deactivate"].iter().enumerate() {
+        let handle = format!("mid-{mode}.test");
+        let password = format!("mid-{mode}-pw");
+        let (did, bearer_jwt) = create_account(&endpoint, &handle, &password);
+        let (request_uri, step1_csrf, _) = create_par_and_get_csrf(
+            &endpoint,
+            &secret,
+            client_id,
+            redirect_uri,
+            &challenge,
+            &format!("jti-mid-{idx}"),
+        );
+        let signin = http_request(
+            "POST",
+            &format!("{endpoint}/oauth/authorize"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            &form_encode(&[
+                ("client_id", client_id),
+                ("request_uri", &request_uri),
+                ("csrf_token", &step1_csrf),
+                ("identifier", &handle),
+                ("password", &password),
+                ("decision", "signin"),
+            ]),
+        );
+        assert_eq!(signin.status, 200);
+        let cookie = extract_consent_cookie_pair(&signin);
+        let step2_csrf =
+            extract_hidden_input(&String::from_utf8(signin.body).unwrap(), "csrf_token");
+
+        if *mode == "suspend" {
+            let resp = http_request(
+                "POST",
+                &format!("{endpoint}/xrpc/neco.pds.admin.updateAccountStatus"),
+                &[
+                    ("content-type", "application/json"),
+                    ("authorization", &admin_basic),
+                ],
+                &serde_json::to_vec(&json!({ "did": did, "action": "suspend" })).unwrap(),
+            );
+            assert_eq!(resp.status, 200);
+
+            let reactivate = http_request(
+                "POST",
+                &format!("{endpoint}/xrpc/neco.pds.admin.updateAccountStatus"),
+                &[
+                    ("content-type", "application/json"),
+                    ("authorization", &admin_basic),
+                ],
+                &serde_json::to_vec(&json!({ "did": did, "action": "activate" })).unwrap(),
+            );
+            assert_eq!(reactivate.status, 200);
+        } else {
+            let resp = http_request(
+                "POST",
+                &format!("{endpoint}/xrpc/com.atproto.server.deactivateAccount"),
+                &[
+                    ("content-type", "application/json"),
+                    ("authorization", &format!("Bearer {bearer_jwt}")),
+                ],
+                b"{}",
+            );
+            assert_eq!(resp.status, 200);
+        }
+
+        let approve = http_request(
+            "POST",
+            &format!("{endpoint}/oauth/authorize"),
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("cookie", &cookie),
+            ],
+            &form_encode(&[
+                ("client_id", client_id),
+                ("request_uri", &request_uri),
+                ("csrf_token", &step2_csrf),
+                ("decision", "approve"),
+            ]),
+        );
+        assert_eq!(
+            approve.status,
+            400,
+            "Consent PAR must be atomically revoked during {mode} (even after reactivate): {}",
+            String::from_utf8_lossy(&approve.body)
+        );
+        assert_eq!(approve.json()["error"], "invalid_request");
+        assert_no_store_headers(&approve);
+    }
+
+    stop_pds(pds);
+}
+
+#[cfg(feature = "test-fixtures")]
+#[allow(clippy::too_many_arguments)]
+fn call_dpop_endpoint(
+    secret: &neco_p256::SecretKey,
+    method: &str,
+    url: &str,
+    access_token: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+    nonce: &mut Option<String>,
+    jti_prefix: &str,
+) -> RawHttpResponse {
+    let parsed = Url::parse(url).unwrap();
+    let mut htu = parsed.clone();
+    htu.set_query(None);
+    let htu_str = htu.as_str().to_owned();
+    let ath = sha256_b64url(access_token.as_bytes());
+    let auth = format!("DPoP {access_token}");
+
+    for attempt in 0..2 {
+        let proof = sign_dpop_jwt(
+            secret,
+            method,
+            &htu_str,
+            current_unix_secs(),
+            &format!("{jti_prefix}-{attempt}"),
+            nonce.as_deref(),
+            Some(&ath),
+            false,
+        );
+        let mut headers = vec![("authorization", auth.as_str()), ("dpop", proof.as_str())];
+        if let Some(ct) = content_type {
+            headers.push(("content-type", ct));
+        }
+        let resp = http_request(method, url, &headers, body);
+        if let Some(fresh) = resp.header("dpop-nonce") {
+            *nonce = Some(fresh.to_owned());
+        }
+        if resp.status == 401
+            && resp
+                .header("www-authenticate")
+                .is_some_and(|v| v.contains("use_dpop_nonce"))
+            && attempt == 0
+        {
+            continue;
+        }
+        return resp;
+    }
+    unreachable!()
+}
+
+#[test]
+#[cfg(feature = "test-fixtures")]
+fn admin_oauth_dpop_dual_auth_scope_and_revocation_e2e() {
+    use neco_atproto_pds::AdminSettings;
+    use neco_atproto_pds::ADMIN_OAUTH_SCOPE;
+
+    assert_eq!(ADMIN_OAUTH_SCOPE, "neco:pds.admin");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let free_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let bind: SocketAddr = format!("127.0.0.1:{free_port}").parse().unwrap();
+
+    let pds = LocalPdsRuntime::start_with_admin_password(
+        LocalPdsLaunch {
+            bind,
+            storage: LocalPdsStorage::File(dir.path().to_path_buf()),
+        },
+        "basic-admin-secret",
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
+    .expect("start file PDS");
+    wait_ready(pds.endpoint());
+    let endpoint = pds.endpoint().to_owned();
+    let basic_auth = format!("Basic {}", neco_base64::encode(b"admin:basic-admin-secret"));
+
+    let (demo_did, demo_bearer) = create_account(&endpoint, "demo.test", "demo-password");
+    let (admin_did, _admin_bearer) = create_account(&endpoint, "admin.test", "admin-password");
+    let (backup_admin_did, _) = create_account(&endpoint, "backup-admin.test", "backup-password");
+
+    let meta_before = http_request(
+        "GET",
+        &format!("{endpoint}/.well-known/oauth-authorization-server"),
+        &[],
+        &[],
+    );
+    assert_eq!(meta_before.status, 200);
+    let scopes_before = meta_before.json()["scopes_supported"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!scopes_before.iter().any(|s| s == ADMIN_OAUTH_SCOPE));
+
+    let basic_stats = http_request(
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &[("authorization", &basic_auth)],
+        &[],
+    );
+    assert_eq!(basic_stats.status, 200);
+
+    let bearer_stats = http_request(
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &[("authorization", &format!("Bearer {demo_bearer}"))],
+        &[],
+    );
+    assert_eq!(bearer_stats.status, 401);
+
+    let unauth_stats = http_request(
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &[],
+        &[],
+    );
+    assert_eq!(unauth_stats.status, 401);
+
+    let dpop_when_empty = http_request(
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &[("authorization", "DPoP fake-token")],
+        &[],
+    );
+    assert_eq!(dpop_when_empty.status, 401);
+    assert_eq!(dpop_when_empty.json()["error"], "AuthenticationRequired");
+    assert_no_store_headers(&dpop_when_empty);
+    assert!(dpop_when_empty.header("dpop-nonce").is_some());
+    assert_eq!(
+        dpop_when_empty.header("www-authenticate"),
+        Some("DPoP error=\"invalid_token\"")
+    );
+
+    pds.grant_admin_did(Did::new(&admin_did).unwrap())
+        .expect("grant admin DID");
+
+    let dpop_empty_token = http_request(
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &[("authorization", "DPoP   ")],
+        &[],
+    );
+    assert_eq!(dpop_empty_token.status, 401);
+    assert_eq!(dpop_empty_token.json()["error"], "AuthenticationRequired");
+    assert_no_store_headers(&dpop_empty_token);
+    assert!(dpop_empty_token.header("dpop-nonce").is_some());
+    assert_eq!(
+        dpop_empty_token.header("www-authenticate"),
+        Some("DPoP error=\"invalid_token\"")
+    );
+
+    let meta_after = http_request(
+        "GET",
+        &format!("{endpoint}/.well-known/oauth-authorization-server"),
+        &[],
+        &[],
+    );
+    assert_eq!(meta_after.status, 200);
+    let scopes_after = meta_after.json()["scopes_supported"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(scopes_after.iter().any(|s| s == ADMIN_OAUTH_SCOPE));
+
+    let mut http = dev_http_client();
+    let admin_client = OAuthClient::loopback(
+        neco_atproto::HttpUrl::parse("http://127.0.0.1:9450/cb").unwrap(),
+        vec!["atproto".into(), ADMIN_OAUTH_SCOPE.into()],
+    )
+    .unwrap();
+
+    let mut demo_store = MemoryOAuthStore::default();
+    let demo_begin = oauth_begin(
+        &mut http,
+        &mut demo_store,
+        build_login_subject(&endpoint, &demo_did, "demo.test"),
+        admin_client.clone(),
+        OAuthExecutionControl::default(),
+    )
+    .expect("demo PAR succeeds before authentication");
+    let demo_step1 = complete_browser_consent(
+        demo_begin.authorization_url.as_str(),
+        "demo.test",
+        "demo-password",
+        "approve",
+    );
+    assert_eq!(demo_step1.status, 403);
+    assert!(demo_step1.header("set-cookie").is_none());
+    let demo_err_html = String::from_utf8(demo_step1.body).unwrap();
+    assert!(
+        demo_err_html.contains("This account does not have administrator privileges on this PDS.")
+    );
+    assert!(demo_err_html.contains("Step 1 of 2 · Sign in"));
+
+    let mut normal_store = MemoryOAuthStore::default();
+    let normal_client = OAuthClient::loopback(
+        neco_atproto::HttpUrl::parse("http://127.0.0.1:9451/cb").unwrap(),
+        vec!["atproto".into(), "transition:generic".into()],
+    )
+    .unwrap();
+    let normal_begin = oauth_begin(
+        &mut http,
+        &mut normal_store,
+        build_login_subject(&endpoint, &admin_did, "admin.test"),
+        normal_client,
+        OAuthExecutionControl::default(),
+    )
+    .unwrap();
+    let normal_consent = complete_browser_consent(
+        normal_begin.authorization_url.as_str(),
+        "admin.test",
+        "admin-password",
+        "approve",
+    );
+    assert_eq!(normal_consent.status, 303);
+    let normal_cb = Url::parse(normal_consent.header("location").unwrap()).unwrap();
+    let _normal_session = oauth_complete(
+        &mut http,
+        &mut normal_store,
+        &normal_begin.pending,
+        normal_cb.query().unwrap(),
+        OAuthExecutionControl::default(),
+    )
+    .unwrap();
+    let insufficient_resp = oauth_resource(
+        &mut http,
+        &mut normal_store,
+        OAuthResourceRequest::new(
+            OAuthNetwork::Development,
+            "GET",
+            neco_atproto::HttpUrl::parse(&format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"))
+                .unwrap(),
+            vec![],
+            vec![],
+        )
+        .unwrap(),
+        OAuthExecutionControl::default(),
+    )
+    .unwrap();
+    assert_eq!(insufficient_resp.status, 403);
+    let insufficient_json: Value = serde_json::from_slice(&insufficient_resp.body).unwrap();
+    assert_eq!(insufficient_json["error"], "insufficient_scope");
+    assert!(insufficient_resp
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("dpop-nonce")));
+    assert!(insufficient_resp.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("www-authenticate")
+            && std::str::from_utf8(v).is_ok_and(|text| {
+                text.contains("insufficient_scope") && text.contains("neco:pds.admin")
+            })
+    }));
+
+    let secret = neco_p256::SecretKey::generate().unwrap();
+    let raw_redirect = "http://127.0.0.1:9452/cb";
+    let raw_client_id = "http://localhost/?redirect_uri=http%3A%2F%2F127.0.0.1%3A9452%2Fcb&scope=atproto+neco%3Apds.admin";
+    let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+    let challenge = sha256_b64url(verifier.as_bytes());
+    let par_url = format!("{endpoint}/oauth/par");
+    let token_url = format!("{endpoint}/oauth/token");
+
+    let mut as_nonce = fetch_as_dpop_nonce(&endpoint, &secret, "jti-adm-e2e-init");
+    let issue_admin_code = |as_nonce: &mut String, jti: &str| -> String {
+        let proof = sign_dpop_jwt(
+            &secret,
+            "POST",
+            &par_url,
+            current_unix_secs(),
+            jti,
+            Some(as_nonce.as_str()),
+            None,
+            false,
+        );
+        let par_resp = http_request(
+            "POST",
+            &par_url,
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("dpop", &proof),
+            ],
+            &form_encode(&[
+                ("response_type", "code"),
+                ("client_id", raw_client_id),
+                ("redirect_uri", raw_redirect),
+                ("scope", "atproto neco:pds.admin"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+            ]),
+        );
+        assert_eq!(par_resp.status, 201);
+        *as_nonce = par_resp.header("dpop-nonce").unwrap().to_owned();
+        let req_uri = par_resp.json()["request_uri"].as_str().unwrap().to_owned();
+        let mut auth_url = Url::parse(&format!("{endpoint}/oauth/authorize")).unwrap();
+        auth_url
+            .query_pairs_mut()
+            .append_pair("client_id", raw_client_id)
+            .append_pair("request_uri", &req_uri);
+        let consent =
+            complete_browser_consent(auth_url.as_str(), "admin.test", "admin-password", "approve");
+        assert_eq!(consent.status, 303);
+        Url::parse(consent.header("location").unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .unwrap()
+    };
+
+    let code = issue_admin_code(&mut as_nonce, "jti-adm-e2e-par-1");
+    let tok_proof = sign_dpop_jwt(
+        &secret,
+        "POST",
+        &token_url,
+        current_unix_secs(),
+        "jti-adm-e2e-tok-1",
+        Some(&as_nonce),
+        None,
+        false,
+    );
+    let tok_resp = http_request(
+        "POST",
+        &token_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("dpop", &tok_proof),
+        ],
+        &form_encode(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", raw_client_id),
+            ("redirect_uri", raw_redirect),
+            ("code", &code),
+            ("code_verifier", verifier),
+        ]),
+    );
+    assert_eq!(tok_resp.status, 200);
+    as_nonce = tok_resp.header("dpop-nonce").unwrap().to_owned();
+    let admin_access = tok_resp.json()["access_token"].as_str().unwrap().to_owned();
+    let admin_refresh = tok_resp.json()["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut rs_nonce: Option<String> = None;
+
+    let stats_resp = call_dpop_endpoint(
+        &secret,
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &admin_access,
+        None,
+        &[],
+        &mut rs_nonce,
+        "jti-adm-stats",
+    );
+    assert_eq!(stats_resp.status, 200);
+    assert!(stats_resp.header("dpop-nonce").is_some());
+    assert_eq!(stats_resp.json()["accounts"]["total"], 3);
+
+    let list_resp = call_dpop_endpoint(
+        &secret,
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.listAccounts?limit=10"),
+        &admin_access,
+        None,
+        &[],
+        &mut rs_nonce,
+        "jti-adm-list",
+    );
+    assert_eq!(list_resp.status, 200);
+    assert!(list_resp.header("dpop-nonce").is_some());
+    assert_eq!(list_resp.json()["accounts"].as_array().unwrap().len(), 3);
+
+    let info_bad = call_dpop_endpoint(
+        &secret,
+        "GET",
+        &format!("{endpoint}/xrpc/com.atproto.admin.getAccountInfo"),
+        &admin_access,
+        None,
+        &[],
+        &mut rs_nonce,
+        "jti-adm-info-bad",
+    );
+    assert_eq!(info_bad.status, 400);
+    assert!(
+        info_bad.header("dpop-nonce").is_some(),
+        "4xx response from admin route must still attach dpop-nonce"
+    );
+
+    let info_ok = call_dpop_endpoint(
+        &secret,
+        "GET",
+        &format!("{endpoint}/xrpc/com.atproto.admin.getAccountInfo?did={demo_did}"),
+        &admin_access,
+        None,
+        &[],
+        &mut rs_nonce,
+        "jti-adm-info-ok",
+    );
+    assert_eq!(info_ok.status, 200);
+    assert!(info_ok.header("dpop-nonce").is_some());
+
+    let invite_resp = call_dpop_endpoint(
+        &secret,
+        "POST",
+        &format!("{endpoint}/xrpc/com.atproto.server.createInviteCode"),
+        &admin_access,
+        Some("application/json"),
+        &serde_json::to_vec(&json!({ "useCount": 2 })).unwrap(),
+        &mut rs_nonce,
+        "jti-adm-invite",
+    );
+    assert_eq!(invite_resp.status, 200);
+    assert!(invite_resp.header("dpop-nonce").is_some());
+    let invite_code = invite_resp.json()["code"].as_str().unwrap().to_owned();
+
+    let list_inv = call_dpop_endpoint(
+        &secret,
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.listInviteCodes"),
+        &admin_access,
+        None,
+        &[],
+        &mut rs_nonce,
+        "jti-adm-list-inv",
+    );
+    assert_eq!(list_inv.status, 200);
+    assert!(list_inv.header("dpop-nonce").is_some());
+
+    let dis_inv = call_dpop_endpoint(
+        &secret,
+        "POST",
+        &format!("{endpoint}/xrpc/com.atproto.admin.disableInviteCodes"),
+        &admin_access,
+        Some("application/json"),
+        &serde_json::to_vec(&json!({ "codes": [invite_code] })).unwrap(),
+        &mut rs_nonce,
+        "jti-adm-dis-inv",
+    );
+    assert_eq!(dis_inv.status, 200);
+    assert!(dis_inv.header("dpop-nonce").is_some());
+
+    let repos_resp = call_dpop_endpoint(
+        &secret,
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.listRepos?limit=10"),
+        &admin_access,
+        None,
+        &[],
+        &mut rs_nonce,
+        "jti-adm-repos",
+    );
+    assert_eq!(repos_resp.status, 200);
+    assert!(repos_resp.header("dpop-nonce").is_some());
+
+    let subj_resp = call_dpop_endpoint(
+        &secret,
+        "POST",
+        &format!("{endpoint}/xrpc/com.atproto.admin.updateSubjectStatus"),
+        &admin_access,
+        Some("application/json"),
+        &serde_json::to_vec(&json!({
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": demo_did },
+            "takedown": { "applied": true }
+        }))
+        .unwrap(),
+        &mut rs_nonce,
+        "jti-adm-subj",
+    );
+    assert_eq!(subj_resp.status, 200);
+    assert!(subj_resp.header("dpop-nonce").is_some());
+
+    let acct_status_resp = call_dpop_endpoint(
+        &secret,
+        "POST",
+        &format!("{endpoint}/xrpc/neco.pds.admin.updateAccountStatus"),
+        &admin_access,
+        Some("application/json"),
+        &serde_json::to_vec(&json!({ "did": demo_did, "action": "activate" })).unwrap(),
+        &mut rs_nonce,
+        "jti-adm-acct",
+    );
+    assert_eq!(acct_status_resp.status, 200);
+    assert!(acct_status_resp.header("dpop-nonce").is_some());
+
+    let pending_admin_code = issue_admin_code(&mut as_nonce, "jti-adm-e2e-par-2");
+
+    let start_admin_step1 = |as_nonce: &mut String, jti: &str| -> (String, String, String) {
+        let proof = sign_dpop_jwt(
+            &secret,
+            "POST",
+            &par_url,
+            current_unix_secs(),
+            jti,
+            Some(as_nonce.as_str()),
+            None,
+            false,
+        );
+        let par_resp = http_request(
+            "POST",
+            &par_url,
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("dpop", &proof),
+            ],
+            &form_encode(&[
+                ("response_type", "code"),
+                ("client_id", raw_client_id),
+                ("redirect_uri", raw_redirect),
+                ("scope", "atproto neco:pds.admin"),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+            ]),
+        );
+        assert_eq!(par_resp.status, 201);
+        *as_nonce = par_resp.header("dpop-nonce").unwrap().to_owned();
+        let req_uri = par_resp.json()["request_uri"].as_str().unwrap().to_owned();
+        let mut auth_url = Url::parse(&format!("{endpoint}/oauth/authorize")).unwrap();
+        auth_url
+            .query_pairs_mut()
+            .append_pair("client_id", raw_client_id)
+            .append_pair("request_uri", &req_uri);
+        let get_resp = http_request("GET", auth_url.as_str(), &[], &[]);
+        assert_eq!(get_resp.status, 200);
+        let csrf1 = extract_hidden_input(&String::from_utf8(get_resp.body).unwrap(), "csrf_token");
+        let signin = http_request(
+            "POST",
+            &format!("{endpoint}/oauth/authorize"),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            &form_encode(&[
+                ("client_id", raw_client_id),
+                ("request_uri", &req_uri),
+                ("csrf_token", &csrf1),
+                ("identifier", "admin.test"),
+                ("password", "admin-password"),
+                ("decision", "signin"),
+            ]),
+        );
+        assert_eq!(signin.status, 200);
+        let cookie = extract_consent_cookie_pair(&signin);
+        let csrf2 = extract_hidden_input(&String::from_utf8(signin.body).unwrap(), "csrf_token");
+        (req_uri, csrf2, cookie)
+    };
+    let (mid_approve_uri, mid_approve_csrf, mid_approve_cookie) =
+        start_admin_step1(&mut as_nonce, "jti-adm-e2e-par-3");
+    let (mid_get_uri, _mid_get_csrf, mid_get_cookie) =
+        start_admin_step1(&mut as_nonce, "jti-adm-e2e-par-4");
+
+    stop_pds(pds);
+
+    let revoked_settings = AdminSettings::new()
+        .password("basic-admin-secret")
+        .admin_dids([Did::new(&backup_admin_did).unwrap()]);
+    let restarted = LocalPdsRuntime::start_with_admin_settings(
+        LocalPdsLaunch {
+            bind,
+            storage: LocalPdsStorage::File(dir.path().to_path_buf()),
+        },
+        revoked_settings,
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
+    .expect("restart file PDS with revoked admin DID");
+    wait_ready(restarted.endpoint());
+
+    let revoked_step2_approve = http_request(
+        "POST",
+        &format!("{endpoint}/oauth/authorize"),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &mid_approve_cookie),
+        ],
+        &form_encode(&[
+            ("client_id", raw_client_id),
+            ("request_uri", &mid_approve_uri),
+            ("csrf_token", &mid_approve_csrf),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(revoked_step2_approve.status, 403);
+    assert_eq!(revoked_step2_approve.json()["error"], "access_denied");
+    assert!(revoked_step2_approve
+        .header("set-cookie")
+        .is_some_and(|v| v.contains("Max-Age=0")));
+
+    let deleted_par_retry = http_request(
+        "POST",
+        &format!("{endpoint}/oauth/authorize"),
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &mid_approve_cookie),
+        ],
+        &form_encode(&[
+            ("client_id", raw_client_id),
+            ("request_uri", &mid_approve_uri),
+            ("csrf_token", &mid_approve_csrf),
+            ("decision", "approve"),
+        ]),
+    );
+    assert_eq!(deleted_par_retry.status, 400);
+    assert_eq!(deleted_par_retry.json()["error"], "invalid_request");
+
+    let mut mid_get_url = Url::parse(&format!("{endpoint}/oauth/authorize")).unwrap();
+    mid_get_url
+        .query_pairs_mut()
+        .append_pair("client_id", raw_client_id)
+        .append_pair("request_uri", &mid_get_uri);
+    let revoked_step2_get = http_request(
+        "GET",
+        mid_get_url.as_str(),
+        &[("cookie", &mid_get_cookie)],
+        &[],
+    );
+    assert_eq!(revoked_step2_get.status, 403);
+    assert_eq!(revoked_step2_get.json()["error"], "access_denied");
+    assert!(revoked_step2_get
+        .header("set-cookie")
+        .is_some_and(|v| v.contains("Max-Age=0")));
+
+    let mut rs_nonce_after: Option<String> = None;
+    let revoked_stats = call_dpop_endpoint(
+        &secret,
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &admin_access,
+        None,
+        &[],
+        &mut rs_nonce_after,
+        "jti-adm-revoked-stats",
+    );
+    assert_eq!(revoked_stats.status, 403);
+    assert_eq!(revoked_stats.json()["error"], "AdminAuthorizationRequired");
+    assert!(revoked_stats.header("dpop-nonce").is_some());
+
+    let as_nonce_after = fetch_as_dpop_nonce(&endpoint, &secret, "jti-adm-revoked-as-init");
+    let revoked_ref_proof = sign_dpop_jwt(
+        &secret,
+        "POST",
+        &token_url,
+        current_unix_secs(),
+        "jti-adm-revoked-ref",
+        Some(&as_nonce_after),
+        None,
+        false,
+    );
+    let revoked_ref = http_request(
+        "POST",
+        &token_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("dpop", &revoked_ref_proof),
+        ],
+        &form_encode(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", raw_client_id),
+            ("refresh_token", &admin_refresh),
+        ]),
+    );
+    assert_eq!(revoked_ref.status, 400);
+    assert_eq!(revoked_ref.json()["error"], "invalid_grant");
+    let as_nonce_after_2 = revoked_ref
+        .header("dpop-nonce")
+        .expect("dpop-nonce on revoked refresh")
+        .to_owned();
+
+    let access_after_consumed_refresh = call_dpop_endpoint(
+        &secret,
+        "GET",
+        &format!("{endpoint}/xrpc/com.atproto.server.getSession"),
+        &admin_access,
+        None,
+        &[],
+        &mut rs_nonce_after,
+        "jti-adm-consumed-access",
+    );
+    assert_eq!(
+        access_after_consumed_refresh.status, 401,
+        "paired access token must be deleted when revoked admin refresh fails"
+    );
+
+    let revoked_code_proof = sign_dpop_jwt(
+        &secret,
+        "POST",
+        &token_url,
+        current_unix_secs(),
+        "jti-adm-revoked-code",
+        Some(&as_nonce_after_2),
+        None,
+        false,
+    );
+    let revoked_code = http_request(
+        "POST",
+        &token_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("dpop", &revoked_code_proof),
+        ],
+        &form_encode(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", raw_client_id),
+            ("redirect_uri", raw_redirect),
+            ("code", &pending_admin_code),
+            ("code_verifier", verifier),
+        ]),
+    );
+    assert_eq!(revoked_code.status, 400);
+    assert_eq!(revoked_code.json()["error"], "invalid_grant");
+    let as_nonce_after_3 = revoked_code
+        .header("dpop-nonce")
+        .expect("dpop-nonce on revoked code")
+        .to_owned();
+
+    restarted
+        .grant_admin_did(Did::new(&admin_did).unwrap())
+        .expect("re-grant admin DID");
+    let regrant_ref_proof = sign_dpop_jwt(
+        &secret,
+        "POST",
+        &token_url,
+        current_unix_secs(),
+        "jti-adm-regrant-ref",
+        Some(&as_nonce_after_3),
+        None,
+        false,
+    );
+    let regrant_ref = http_request(
+        "POST",
+        &token_url,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("dpop", &regrant_ref_proof),
+        ],
+        &form_encode(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", raw_client_id),
+            ("refresh_token", &admin_refresh),
+        ]),
+    );
+    assert_eq!(
+        regrant_ref.status, 400,
+        "consumed refresh token must remain unusable even after re-granting admin DID"
+    );
+    assert_eq!(regrant_ref.json()["error"], "invalid_grant");
+
+    let basic_still_ok = http_request(
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &[("authorization", &basic_auth)],
+        &[],
+    );
+    assert_eq!(basic_still_ok.status, 200);
+
+    let bearer_still_rejected = http_request(
+        "GET",
+        &format!("{endpoint}/xrpc/neco.pds.admin.getServerStats"),
+        &[("authorization", &format!("Bearer {demo_bearer}"))],
+        &[],
+    );
+    assert_eq!(bearer_still_rejected.status, 401);
+
+    stop_pds(restarted);
+
+    let expected_cap =
+        neco_atproto_pds::oauth::service::oauth_capability_identity(&admin_access).unwrap();
+    let metadata =
+        neco_atproto_pds::persistent_state::PersistentStateStore::open(dir.path()).unwrap();
+    let receipt_entries = metadata
+        .metadata()
+        .list_kv(neco_atproto_pds::storage_ports::TABLE_ACCOUNT_TRANSITION_RECEIPTS)
+        .unwrap();
+    let oauth_receipts = receipt_entries
+        .iter()
+        .filter(|(_, bytes)| {
+            serde_json::from_slice::<Value>(bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("actor_capability_identity")
+                        .and_then(Value::as_str)
+                        .map(|cap| cap == expected_cap)
+                })
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(
+        oauth_receipts, 2,
+        "updateSubjectStatus and updateAccountStatus receipts must record OAuth capability identity"
+    );
 }

@@ -61,6 +61,7 @@ pub fn revision(library: Library) -> Result(String, signatures.Failure) { text(l
 pub fn sources(library: Library) -> Result(List(json.JsonValue), signatures.Failure) { items(library.value, "sources") }
 pub fn definitions(library: Library) -> Result(List(json.JsonValue), signatures.Failure) { items(library.value, "definitions") }
 pub fn operations(library: Library) -> Result(List(json.JsonValue), signatures.Failure) { items(library.value, "operations") }
+pub const refresh_auth_operations: List(String) = ["com.atproto.server.deleteSession", "com.atproto.server.refreshSession"]
 pub fn subscriptions(library: Library) -> Result(List(json.JsonValue), signatures.Failure) { items(library.value, "subscriptions") }
 pub fn permission_sets(library: Library) -> Result(List(json.JsonValue), signatures.Failure) { items(library.value, "permission_sets") }
 pub fn external_catalog(library: Library) -> Result(json.JsonValue, signatures.Failure) { field(library.value, "external") }
@@ -146,7 +147,10 @@ fn graph_type_ref(context: lexicon.Context, type_id: String) -> Result(#(validat
   let graph = signatures.checked_graph(lexicon.checked_generation(context))
   case list.find(graph.nodes, fn(node) { node.reference.definition_name == type_id }) {
     Ok(node) -> Ok(#(validation.prepare(graph), node.reference))
-    Error(_) -> Error(runtime.Representation(types.TypeRef(types.SourceRef("", "", "", "", "", None), type_id, []), "unknown type: " <> type_id))
+    Error(_) -> {
+      let reference = types.TypeRef(types.SourceRef("", "", "", "", "", None), type_id, [])
+      Error(runtime.Constraint(validation.Unresolved([types.SemanticObligation(reference, [], types.UnresolvedTypeReason, types.occurrence(reference), graph.profile.reference)])))
+    }
   }
 }
 fn decode_graph_json(type_id: String, context: lexicon.Context, wire: String) -> Result(DecodedValue, lexicon.ValueFailure) {

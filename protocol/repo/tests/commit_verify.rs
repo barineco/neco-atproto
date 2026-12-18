@@ -1,3 +1,4 @@
+use neco_atproto_identity::{DidKeyVerifyFailure, KeyAlgorithm};
 use neco_atproto_repo::commit_data::CommitData;
 use neco_atproto_repo::commit_verify::{verify_commit_signature, CommitVerifyError, SigningKey};
 use neco_cbor::{encode_dag, CborValue};
@@ -65,7 +66,8 @@ fn commit_verify_k256_roundtrip() {
     let signature = secret.sign_ecdsa_prehash(digest).expect("sign");
     let commit = decode_signed_commit(&signature.to_bytes());
 
-    verify_commit_signature(&commit, &SigningKey::K256(public)).expect("verify");
+    let key = SigningKey::new(KeyAlgorithm::Secp256k1, &public.to_sec1_bytes()).unwrap();
+    verify_commit_signature(&commit, &key).expect("verify");
 }
 
 #[test]
@@ -77,7 +79,8 @@ fn commit_verify_p256_roundtrip() {
     let signature = secret.sign_ecdsa_prehash(digest).expect("sign");
     let commit = decode_signed_commit(&signature.to_bytes());
 
-    verify_commit_signature(&commit, &SigningKey::P256(public)).expect("verify");
+    let key = SigningKey::new(KeyAlgorithm::P256, &public.to_sec1_bytes()).unwrap();
+    verify_commit_signature(&commit, &key).expect("verify");
 }
 
 #[test]
@@ -90,9 +93,15 @@ fn commit_verify_rejects_invalid_signature() {
     signature[10] ^= 0x01;
     let commit = decode_signed_commit(&signature);
 
-    let error = verify_commit_signature(&commit, &SigningKey::K256(public)).expect_err("invalid");
+    let key = SigningKey::new(KeyAlgorithm::Secp256k1, &public.to_sec1_bytes()).unwrap();
+    let error = verify_commit_signature(&commit, &key).expect_err("invalid");
 
-    assert!(matches!(error, CommitVerifyError::SignatureMismatch));
+    assert!(matches!(
+        error,
+        CommitVerifyError::Verification(DidKeyVerifyFailure::SignatureMismatch {
+            algorithm: KeyAlgorithm::Secp256k1
+        })
+    ));
 }
 
 #[test]

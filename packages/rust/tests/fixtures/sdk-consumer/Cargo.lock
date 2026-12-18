@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "hickory-resolver",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-cid",
  "serde",
@@ -837,24 +837,27 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-identity"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-xrpc",
+ "neco-base64 0.1.0",
  "neco-cbor",
  "neco-cid",
  "neco-p256",
  "neco-secp",
  "neco-sha2",
+ "necoherence",
  "serde_json",
  "url",
 ]
 
 [[package]]
 name = "neco-atproto-repo"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-core",
+ "neco-atproto-identity",
  "neco-car",
  "neco-cbor",
  "neco-cid",
@@ -865,7 +868,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-sync"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -884,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-xrpc"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "mime",
  "neco-atproto-core",
@@ -1015,9 +1018,9 @@ checksum = "f34d63950b473703f7effb0cf54fe379d96e52ec92f19286ddb70b56192742cd"
 
 [[package]]
 name = "necoherence"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35e80f7c7cf24af3256e9ccc58a00673ac6ec37f3f3596819396d79cc022bf4f"
+checksum = "841e94f2fc8f48e7abeea4a1d3899d5f4e94a414c662cbd9801d181e4561898d"
 dependencies = [
  "neco-quotient-application",
  "neco-quotient-certificate",
@@ -1033,9 +1036,9 @@ dependencies = [
 
 [[package]]
 name = "necoherence-http-adapter"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9217d5a9eeef8a624f4b981c86d0c645c180e463a291546655ee612c62be716a"
+checksum = "1d70cc6f402ccc6c1ef5a9f8a123c1cba5fc983788eb23cadef79dce010cce52"
 dependencies = [
  "necoherence",
  "ureq",
@@ -1532,7 +1535,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sdk-consumer"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto",
  "neco-atproto-xrpc",

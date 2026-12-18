@@ -105,6 +105,7 @@ class GoalExecutionFailure:
     recipe_id: str
     goal_id: str
     cause: object
+    detail: object = None
 
 
 GoalResult = GoalSuccess | GoalDeclaredFailure | GoalExecutionFailure
@@ -184,6 +185,61 @@ def _unpack_slot(slot: sc.SlotValue) -> Any:
     return None
 
 
+def _sanitize_site_value(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_sanitize_site_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_site_value(item) for item in value)
+    if not isinstance(value, Mapping):
+        return value
+    out: dict[str, Any] = {}
+    for key, val in value.items():
+        if key in ("accessJwt", "refreshJwt"):
+            out[key] = "<redacted>"
+        else:
+            out[key] = _sanitize_site_value(val)
+    return out
+
+
+def _record_completed_site(
+    completed: list[GoalResult],
+    call: SiteCall,
+    outcome: SiteOutcome,
+) -> None:
+    sanitized = _sanitize_site_value(outcome.value)
+    if outcome.outcome_id == "success":
+        completed.append(GoalSuccess(call.recipe_id, call.site_id, sanitized))
+    else:
+        completed.append(GoalDeclaredFailure(call.recipe_id, call.site_id, outcome.outcome_id, sanitized))
+
+
+def _enrich_superseded_failure(
+    recipe_id: str,
+    goal_id: str,
+    completed: list[GoalResult],
+    call: SiteCall,
+    err: Exception,
+) -> GoalExecutionFailure:
+    if getattr(err, "kind", None) == "session_superseded":
+        existing = getattr(err, "detail", None)
+        base = dict(existing) if isinstance(existing, Mapping) else {}
+        operation = base.get("operation")
+        if not isinstance(operation, str):
+            operation = call.operation
+        detail: dict[str, Any] = {
+            **base,
+            "operation": operation,
+            "completed_results": list(completed),
+        }
+        cause: Exception = err
+        try:
+            cause = type(err)("session_superseded", str(err), detail)
+        except TypeError:
+            pass
+        return GoalExecutionFailure(recipe_id, goal_id, cause, detail=detail)
+    return GoalExecutionFailure(recipe_id, goal_id, err)
+
+
 def execute_recipe(
     recipe_id: str,
     inputs: Mapping[str, Any],
@@ -251,6 +307,7 @@ def execute_recipe(
         ne.empty_network_state(),
     )
     step = 0
+    completed_results: list[GoalResult] = []
     while True:
         if isinstance(progress, se.RunFailure):
             return GoalExecutionFailure(recipe_id, goal_id, progress.cause)
@@ -279,19 +336,19 @@ def execute_recipe(
             if site is None or args is None:
                 return GoalExecutionFailure(recipe_id, goal_id, f"unknown site {site_id}")
             params_val, body_val = args
+            site_call = SiteCall(
+                recipe_id=recipe_id,
+                site_id=site_id,
+                operation=site["operation"],
+                effect=site["effect"],
+                params=params_val,
+                body=body_val,
+            )
             try:
-                outcome = dispatch(
-                    SiteCall(
-                        recipe_id=recipe_id,
-                        site_id=site_id,
-                        operation=site["operation"],
-                        effect=site["effect"],
-                        params=params_val,
-                        body=body_val,
-                    )
-                )
+                outcome = dispatch(site_call)
             except Exception as err:
-                return GoalExecutionFailure(recipe_id, goal_id, err)
+                return _enrich_superseded_failure(recipe_id, goal_id, completed_results, site_call, err)
+            _record_completed_site(completed_results, site_call, outcome)
             pending_outcomes[site_id] = outcome
             handle = ExecutionHandle(f"goal-{step}")
             step += 1

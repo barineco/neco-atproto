@@ -4,7 +4,7 @@
 
 Java 21 library providing a thin HTTP client entry point, Lexicon-generated types and codecs, pure DRISL, CAR, and firehose decoders, XRPC wire codecs, permission-set evaluation, and multi-step workflow execution for AT Protocol.
 
-Built with Gradle 9.8.1 against Maven Central artifacts `necoherence` and `necoherence-http-adapter` (version 0.4.0).
+Built with Gradle 9.8.1 against Maven Central artifacts `necoherence` and `necoherence-http-adapter` (version 0.5.0).
 
 ## Quickstart
 
@@ -35,7 +35,7 @@ var req = ((Wire.Success<Wire.Request>) op.request(params, Unit.VALUE, null)).va
 
 | Class | Role |
 |---|---|
-| `neco.atproto.client.AtprotoClient` | Thin HTTP client entry point (immutable session, generic calls, recipes, and quickstart helpers) |
+| `neco.atproto.client.AtprotoClient` | Thin HTTP client entry point (atomic session holder, generic calls, recipes, and quickstart helpers) |
 | `neco.atproto.lexicon.Lexicon` | Lexicon-derived types and value codecs |
 | `neco.atproto.adapter.Adapter` | Type descriptors, default-aware decoding, grapheme and rkey validation, and `NotMaterialized` lookup |
 | `neco.atproto.stream.Drisl` | Pure deterministic CBOR decoder |
@@ -47,6 +47,15 @@ var req = ((Wire.Success<Wire.Request>) op.request(params, Unit.VALUE, null)).va
 | `neco.atproto.network.NetworkBinding` | Single-operation HTTP execution (`JavaNetworkExecutor`) and retry policy |
 
 See [docs/languages.md](../../docs/languages.md) for cross-language correspondence and [docs/terminology.md](../../docs/terminology.md) for concept definitions.
+
+Each client holds an atomic session state:
+
+- `restoreSession`: creates a new client from a saved session
+- `withBearer`: creates a new client with a bearer token
+- `withoutSession`: creates a new anonymous client
+- `login`: signs in and updates the held session
+- `refreshSessionExchange`: refreshes the held session atomically
+- `deleteSessionExchange`: deletes and clears the held session
 
 ## Build and verification
 

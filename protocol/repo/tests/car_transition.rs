@@ -259,7 +259,11 @@ fn multi_level_inclusion_and_exclusion_proofs_use_a_complete_canonical_covering_
     };
     let (manager, _, new, _) = history();
     let signer = SecpCommitSigner::new(neco_secp::SecretKey::from_bytes([7; 32]).unwrap());
-    let key = SigningKey::K256(signer.public_key().unwrap());
+    let key = SigningKey::new(
+        neco_atproto_identity::KeyAlgorithm::Secp256k1,
+        &signer.public_key().unwrap().to_sec1_bytes(),
+    )
+    .unwrap();
     let snapshot = CurrentHeadSnapshot::verify(
         manager.store(),
         manager.did(),

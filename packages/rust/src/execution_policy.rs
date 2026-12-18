@@ -119,7 +119,10 @@ impl ServiceAudience {
         let (did, service) = value
             .split_once('#')
             .map_or((value, None), |(did, service)| (did, Some(service)));
-        Did::new(did).map_err(|_| PolicyFailure::Audience)?;
+        if let Err(err) = Did::new(did) {
+            let _err = err;
+            return Err(PolicyFailure::Audience);
+        }
         if service.is_some_and(|service| {
             service.is_empty()
                 || service.contains('#')
@@ -193,10 +196,16 @@ impl ServiceCredential {
         {
             return Err(PolicyFailure::Token);
         }
+        let issuer_resource = match XrpcOrigin::parse(issuer.resource().as_str()) {
+            Ok(origin) => origin,
+            Err(err) => {
+                let _err = err;
+                return Err(PolicyFailure::Origin);
+            }
+        };
         Ok(Self {
             issuer_account: issuer.did().clone(),
-            issuer_resource: XrpcOrigin::parse(issuer.resource().as_str())
-                .map_err(|_| PolicyFailure::Origin)?,
+            issuer_resource,
             audience: audience.into(),
             lxm,
             expires_at,
@@ -227,7 +236,10 @@ impl ServiceCredential {
         &self.recipient
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) const SERVICE_AUTH_EXP_PATH: &str =
+    "com.atproto.server.getServiceAuth@/defs/main/parameters/properties/exp";
+
+#[derive(Clone, Debug)]
 pub enum PolicyFailure {
     UnknownOperation,
     SubscriptionRequiresStream,
@@ -237,6 +249,8 @@ pub enum PolicyFailure {
     Purpose,
     Token,
     Expiry,
+    ExpiryOutOfRange(necoherence::semantic_codegen_runtime::Integer),
+    ExpiryNegative(necoherence::semantic_codegen_runtime::Integer),
     Audience,
     MethodBinding,
     Recipient,
@@ -254,6 +268,68 @@ impl fmt::Display for PolicyFailure {
     }
 }
 impl std::error::Error for PolicyFailure {}
+
+#[derive(Debug)]
+pub enum ExpiryFailure {
+    Policy(PolicyFailure),
+    Runtime(crate::adapter::AdapterRuntimeFailure),
+}
+impl fmt::Display for ExpiryFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Policy(policy) => policy.fmt(f),
+            Self::Runtime(runtime) => runtime.fmt(f),
+        }
+    }
+}
+impl std::error::Error for ExpiryFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Policy(policy) => Some(policy),
+            Self::Runtime(runtime) => Some(runtime),
+        }
+    }
+}
+pub fn service_expiry(
+    cx: &crate::adapter::Context,
+    exp: &necoherence::semantic_codegen_runtime::Integer,
+) -> Result<u64, ExpiryFailure> {
+    if let Err(err) = exp.to_string().parse::<i64>() {
+        let _err = err;
+        return Err(ExpiryFailure::Policy(PolicyFailure::ExpiryOutOfRange(
+            exp.clone(),
+        )));
+    }
+    let wire =
+        necoherence::semantic_codegen_runtime::integer_encode(cx.graph().profile(), None, exp)
+            .map_err(|cause| {
+                ExpiryFailure::Runtime(crate::adapter::AdapterRuntimeFailure::Runtime(cause))
+            })?;
+    cx.wire_context()
+        .map_err(ExpiryFailure::Runtime)?
+        .validate_value(SERVICE_AUTH_EXP_PATH, &wire)
+        .map_err(|cause| {
+            ExpiryFailure::Runtime(crate::adapter::AdapterRuntimeFailure::Runtime(cause))
+        })?;
+    let natural = match necoherence::semantic_codegen_runtime::Natural::try_from_integer(exp) {
+        Ok(natural) => natural,
+        Err(err) => {
+            let _err = err;
+            return Err(ExpiryFailure::Policy(PolicyFailure::ExpiryNegative(
+                exp.clone(),
+            )));
+        }
+    };
+    match u64::try_from(&natural) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let _err = err;
+            Err(ExpiryFailure::Policy(PolicyFailure::ExpiryOutOfRange(
+                exp.clone(),
+            )))
+        }
+    }
+}
 #[derive(Deserialize)]
 struct Projection {
     operations: Vec<PolicyRow>,
@@ -302,8 +378,13 @@ pub(crate) struct CheckedRequest {
 }
 impl ExecutionPolicy {
     pub fn new() -> Result<Self, PolicyFailure> {
-        let projection: Projection = serde_json::from_str(crate::sdk_policy::POLICY_JSON)
-            .map_err(|_| PolicyFailure::Projection)?;
+        let projection: Projection = match serde_json::from_str(crate::sdk_policy::POLICY_JSON) {
+            Ok(projection) => projection,
+            Err(err) => {
+                let _err = err;
+                return Err(PolicyFailure::Projection);
+            }
+        };
         Ok(Self {
             rows: projection.operations,
         })
@@ -387,13 +468,21 @@ impl ExecutionPolicy {
         } else {
             ServiceTokenPurpose::Service
         };
-        Ok((
-            ServiceAudience(audience),
-            neco_atproto_core::Nsid::new(binding.lxm.clone())
-                .map_err(|_| PolicyFailure::MethodBinding)?,
-            XrpcOrigin::parse(&binding.recipient).map_err(|_| PolicyFailure::Recipient)?,
-            purpose,
-        ))
+        let lxm = match neco_atproto_core::Nsid::new(binding.lxm.clone()) {
+            Ok(lxm) => lxm,
+            Err(err) => {
+                let _err = err;
+                return Err(PolicyFailure::MethodBinding);
+            }
+        };
+        let recipient = match XrpcOrigin::parse(&binding.recipient) {
+            Ok(recipient) => recipient,
+            Err(err) => {
+                let _err = err;
+                return Err(PolicyFailure::Recipient);
+            }
+        };
+        Ok((ServiceAudience(audience), lxm, recipient, purpose))
     }
     pub(crate) fn check(
         &self,
@@ -416,7 +505,7 @@ impl ExecutionPolicy {
                 if !matches!(session.credential(), SessionCredential::Bearer(_)) {
                     return Err(PolicyFailure::Credential);
                 }
-                if session.binding().resource().origin() != route.origin.as_url().origin() {
+                if session.binding().resource_url().origin() != route.origin.as_url().origin() {
                     return Err(PolicyFailure::Origin);
                 }
                 match purpose {
@@ -428,7 +517,7 @@ impl ExecutionPolicy {
                 if !matches!(session.credential(), SessionCredential::OAuthDpop(_)) {
                     return Err(PolicyFailure::Credential);
                 }
-                if session.binding().resource().origin() != route.origin.as_url().origin() {
+                if session.binding().resource_url().origin() != route.origin.as_url().origin() {
                     return Err(PolicyFailure::Origin);
                 }
                 "Access"
@@ -531,7 +620,13 @@ impl ExecutionPolicy {
                 SessionCredential::Bearer(bearer) => match purpose {
                     SessionTokenPurpose::Access => bearer.access.text(),
                     SessionTokenPurpose::Refresh => {
-                        bearer.refresh.as_ref().ok_or(PolicyFailure::Token)?.text()
+                        if !matches!(
+                            bearer.refresh,
+                            crate::credentials::RefreshState::Available(_)
+                        ) {
+                            return Err(PolicyFailure::Token);
+                        }
+                        return Ok(CheckedRequest { headers });
                     }
                 },
                 _ => return Err(PolicyFailure::Credential),
@@ -546,5 +641,132 @@ impl ExecutionPolicy {
             format!("Bearer {token}").into_bytes(),
         ));
         Ok(CheckedRequest { headers })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use necoherence::semantic_codegen_runtime as rt;
+
+    #[test]
+    fn service_expiry_boundaries() {
+        let cx = crate::initialize_lexicon().expect("lexicon context");
+        let zero = rt::Integer::from(0u64);
+        assert!(rt::integer_encode(cx.graph().profile(), None, &zero).is_ok());
+        assert_eq!(service_expiry(cx, &zero).expect("exp 0 is valid"), 0);
+
+        let max_i64 = rt::Integer::from(i64::MAX);
+        assert!(rt::integer_encode(cx.graph().profile(), None, &max_i64).is_ok());
+        assert_eq!(
+            service_expiry(cx, &max_i64).expect("exp i64::MAX is valid"),
+            i64::MAX as u64
+        );
+
+        let neg = rt::Integer::from(-1i64);
+        assert!(matches!(
+            service_expiry(cx, &neg),
+            Err(ExpiryFailure::Policy(PolicyFailure::ExpiryNegative(_)))
+        ));
+
+        let u64_max = rt::Integer::from(u64::MAX);
+        assert!(matches!(
+            service_expiry(cx, &u64_max),
+            Err(ExpiryFailure::Policy(PolicyFailure::ExpiryOutOfRange(_)))
+        ));
+
+        let over_u64 = "18446744073709551616"
+            .parse::<rt::Integer>()
+            .expect("2^64 integer");
+        assert!(matches!(
+            service_expiry(cx, &over_u64),
+            Err(ExpiryFailure::Policy(PolicyFailure::ExpiryOutOfRange(_)))
+        ));
+
+        let policy = ExecutionPolicy::new().expect("execution policy");
+        let issuer = crate::credentials::StoredSession::bearer(
+            Did::new("did:plc:issuer").expect("did"),
+            crate::http_url::HttpUrl::parse("https://pds.example").expect("url"),
+            "access".into(),
+            None,
+        )
+        .expect("stored session");
+        let recipient = XrpcOrigin::parse("https://recipient.example").expect("origin");
+        let cred = ServiceCredential::acquired(
+            &issuer,
+            Did::new("did:plc:aud").expect("did"),
+            neco_atproto_core::Nsid::new("com.atproto.repo.uploadBlob").expect("nsid"),
+            100,
+            ServiceTokenPurpose::Service,
+            recipient.clone(),
+            "service-token".into(),
+        )
+        .expect("service credential");
+        let route = RouteSelection::new("https://recipient.example", RouteRole::PdsRepository)
+            .expect("route");
+        let err = policy
+            .check(
+                OperationSelection::Lexicon("com.atproto.repo.uploadBlob"),
+                &route,
+                CredentialView::Service(&cred, 100),
+                &necoherence::exact_json::JsonValue::Null,
+                0,
+                None,
+            )
+            .err()
+            .expect("exp == now must fail");
+        assert!(matches!(err, PolicyFailure::Expiry));
+    }
+
+    #[test]
+    fn service_expiry_int64_range() {
+        let cx = crate::initialize_lexicon().expect("lexicon context");
+        let u64_max = rt::Integer::from(u64::MAX);
+        let err = service_expiry(cx, &u64_max).expect_err("u64::MAX must fail");
+        assert!(matches!(
+            err,
+            ExpiryFailure::Policy(PolicyFailure::ExpiryOutOfRange(_))
+        ));
+        assert!(!matches!(err, ExpiryFailure::Policy(PolicyFailure::Expiry)));
+
+        let over_u64 = "18446744073709551616"
+            .parse::<rt::Integer>()
+            .expect("2^64 integer");
+        let err_big = service_expiry(cx, &over_u64).expect_err("2^64 must fail");
+        assert!(matches!(
+            err_big,
+            ExpiryFailure::Policy(PolicyFailure::ExpiryOutOfRange(_))
+        ));
+        assert!(!matches!(
+            err_big,
+            ExpiryFailure::Policy(PolicyFailure::Expiry)
+        ));
+    }
+
+    #[test]
+    fn from_acquisition_rejects_empty_and_control_token() {
+        let issuer = crate::credentials::StoredSession::bearer(
+            Did::new("did:plc:issuer").expect("did"),
+            crate::http_url::HttpUrl::parse("https://pds.example").expect("url"),
+            "access".into(),
+            None,
+        )
+        .expect("stored session");
+        let recipient = XrpcOrigin::parse("https://recipient.example").expect("origin");
+        let aud = Did::new("did:plc:aud").expect("did");
+        let lxm = neco_atproto_core::Nsid::new("com.atproto.repo.uploadBlob").expect("nsid");
+        for bad_token in ["", "tok\nen", "tok\0en", "tok en"] {
+            let err = ServiceCredential::from_acquisition(
+                issuer.binding(),
+                aud.clone(),
+                lxm.clone(),
+                200,
+                ServiceTokenPurpose::Service,
+                recipient.clone(),
+                bad_token.into(),
+            )
+            .expect_err("empty or control/whitespace token must fail");
+            assert!(matches!(err, PolicyFailure::Token));
+        }
     }
 }

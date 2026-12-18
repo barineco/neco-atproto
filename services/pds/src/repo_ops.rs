@@ -24,11 +24,7 @@ use neco_atproto_server_core::context::{
 };
 use neco_atproto_server_core::dag_cbor::encode_record;
 use neco_atproto_server_core::json::JsonValueExt;
-use neco_atproto_sync::{
-    encode_commit_event, repo_event_to_wire, verify_repository_event_local, PdsEventAuthScope,
-    PdsEventCoverage, PdsEventCursor, PdsEventIdentity, PdsEventNamespace, PdsEventProvenance,
-    PdsSourceGeneration,
-};
+use neco_atproto_sync::{encode_commit_event, repo_event_to_wire, PdsEventAuthScope};
 use necoherence::exact_json::JsonValue;
 
 pub(crate) fn validation_mode(validation: ApplyWritesValidation) -> ValidateMode {
@@ -169,7 +165,7 @@ pub(crate) fn repository_did(core: &PdsCore, repository: &str) -> Result<Did, Pd
         Err(_) => {
             let handle = Handle::new(repository).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("invalid repo")
+                    ServerFailure::new("repository_did", "invalid repo")
                         .with_subject(repository.to_string())
                         .with_source(cause),
                 )
@@ -187,14 +183,17 @@ pub(crate) fn resolve_handle_typed(
         .store
         .resolve_handle(handle.as_str())
         .map_err(|e| {
-            PdsContextError::Internal(ServerFailure::new("handle resolution failed").with_source(e))
+            PdsContextError::Internal(
+                ServerFailure::new("resolve_handle_typed", "handle resolution failed")
+                    .with_source(e),
+            )
         })?
         .into_iter()
         .next()
         .ok_or(PdsContextError::NotFound)?;
     Did::new(did_str).map_err(|cause| {
         PdsContextError::Internal(
-            ServerFailure::new("invalid stored did")
+            ServerFailure::new("resolve_handle_typed", "invalid stored did")
                 .with_subject(cause.input())
                 .with_source(cause),
         )
@@ -263,14 +262,18 @@ pub(crate) fn apply_writes_typed(
                     )
                     .map_err(|cause| {
                         RepositoryOperationFailure::Context(PdsContextError::Internal(
-                            ServerFailure::new("generated record key is invalid")
-                                .with_source(cause),
+                            ServerFailure::new(
+                                "apply_writes_typed",
+                                "generated record key is invalid",
+                            )
+                            .with_source(cause),
                         ))
                     })?,
                 };
                 let (bytes, cid) = encode_record(&value).map_err(|error| {
                     RepositoryOperationFailure::Context(PdsContextError::InvalidRequest(
-                        ServerFailure::new("record encoding failed").with_source(error),
+                        ServerFailure::new("apply_writes_typed", "record encoding failed")
+                            .with_source(error),
                     ))
                 })?;
                 record_blocks.push((cid.clone(), bytes));
@@ -287,7 +290,8 @@ pub(crate) fn apply_writes_typed(
             } => {
                 let (bytes, cid) = encode_record(&value).map_err(|error| {
                     RepositoryOperationFailure::Context(PdsContextError::InvalidRequest(
-                        ServerFailure::new("record encoding failed").with_source(error),
+                        ServerFailure::new("apply_writes_typed", "record encoding failed")
+                            .with_source(error),
                     ))
                 })?;
                 record_blocks.push((cid.clone(), bytes));
@@ -308,7 +312,8 @@ pub(crate) fn apply_writes_typed(
     let validate_mode = validation_mode(input.validate);
     let validator = GraphRecordValidator::new(PdsContracts::embedded().map_err(|cause| {
         RepositoryOperationFailure::Context(PdsContextError::Internal(
-            ServerFailure::new("record contracts admission failed").with_source(cause),
+            ServerFailure::new("apply_writes_typed", "record contracts admission failed")
+                .with_source(cause),
         ))
     })?);
     let applied = entry.state.apply_writes_batch(
@@ -349,33 +354,56 @@ pub(crate) fn sync_get_record_typed(
     let (commit_cid, _) = manager
         .head()
         .ok_or(RepositoryOperationFailure::RepoNotFound)?;
-    let generation = {
-        let persistent = core.repository_store.persistent().map_err(|cause| {
-            RepositoryOperationFailure::Context(PdsContextError::Internal(
-                ServerFailure::new("repository state lock failed").with_source(cause),
-            ))
-        })?;
-        let durable = persistent
-            .get_repo_head(input.did.as_str())
-            .map_err(|cause| {
+    let generation = core
+        .store
+        .read(|view| -> Result<String, RepositoryOperationFailure> {
+            let durable = view
+                .get_kv(crate::storage_ports::TABLE_REPO_HEADS, input.did.as_str())
+                .map_err(|cause| {
+                    RepositoryOperationFailure::Context(PdsContextError::Internal(
+                        ServerFailure::new(
+                            "sync_get_record_typed",
+                            "repository head reading failed",
+                        )
+                        .with_source(cause),
+                    ))
+                })?
+                .map(|bytes| {
+                    serde_json::from_slice::<crate::persistent_state::RepoHead>(&bytes).map_err(
+                        |cause| {
+                            RepositoryOperationFailure::Context(PdsContextError::Internal(
+                                ServerFailure::new(
+                                    "sync_get_record_typed",
+                                    "repository head decoding failed",
+                                )
+                                .with_source(cause),
+                            ))
+                        },
+                    )
+                })
+                .transpose()?
+                .ok_or(RepositoryOperationFailure::RepoNotFound)?;
+            if durable.commit_cid != commit_cid.as_str() {
+                return Err(RepositoryOperationFailure::Context(
+                    PdsContextError::Internal(ServerFailure::new(
+                        "sync_get_record_typed",
+                        "in-memory and durable repository heads differ",
+                    )),
+                ));
+            }
+            view.event_generation_identity().map_err(|cause| {
                 RepositoryOperationFailure::Context(PdsContextError::Internal(
-                    ServerFailure::new("repository head reading failed").with_source(cause),
+                    ServerFailure::new("sync_get_record_typed", "event generation reading failed")
+                        .with_source(cause),
                 ))
-            })?
-            .ok_or(RepositoryOperationFailure::RepoNotFound)?;
-        if durable.commit_cid != commit_cid.as_str() {
-            return Err(RepositoryOperationFailure::Context(
-                PdsContextError::Internal(ServerFailure::new(
-                    "in-memory and durable repository heads differ",
-                )),
-            ));
-        }
-        persistent.event_generation_identity().map_err(|cause| {
+            })
+        })
+        .map_err(|cause| {
             RepositoryOperationFailure::Context(PdsContextError::Internal(
-                ServerFailure::new("event generation reading failed").with_source(cause),
+                ServerFailure::new("sync_get_record_typed", "repository state lock failed")
+                    .with_source(cause),
             ))
-        })?
-    };
+        })??;
     let snapshot = CurrentHeadSnapshot::verify(
         manager.store(),
         input.did.as_str(),
@@ -384,7 +412,8 @@ pub(crate) fn sync_get_record_typed(
     )
     .map_err(|error| {
         RepositoryOperationFailure::Context(PdsContextError::InvalidRequest(
-            ServerFailure::new("repository proof failed").with_source(error),
+            ServerFailure::new("sync_get_record_typed", "repository proof failed")
+                .with_source(error),
         ))
     })?;
     let path = format!("{}/{}", input.collection.as_str(), input.rkey.as_str());
@@ -401,7 +430,8 @@ pub(crate) fn sync_get_record_typed(
     )
     .map_err(|error| {
         RepositoryOperationFailure::Context(PdsContextError::InvalidRequest(
-            ServerFailure::new("repository proof failed").with_source(error),
+            ServerFailure::new("sync_get_record_typed", "repository proof failed")
+                .with_source(error),
         ))
     })?;
     let outcome = match outcome {
@@ -459,6 +489,7 @@ fn restore_repo_snapshot(
 ) -> Result<(), PdsContextError> {
     let entry = core.repo_mut(repo).ok_or_else(|| {
         PdsContextError::Internal(ServerFailure::new(
+            "restore_repo_snapshot",
             "repository disappeared during durable rollback",
         ))
     })?;
@@ -471,7 +502,6 @@ fn persist_repository_commit(
     repo: &Did,
     previous: Option<neco_atproto_core::Cid>,
 ) -> Result<(), PdsContextError> {
-    let mut repository_store = core.repository_store.clone();
     #[cfg(test)]
     if core.repository_failure_injection.take()
         == Some(crate::core::RepositoryFailureInjection::CorruptPendingCommit)
@@ -509,11 +539,16 @@ fn persist_repository_commit(
                 .read_block(commit_cid)
                 .map_err(|error| {
                     PdsContextError::Internal(
-                        ServerFailure::new("repository commit reading failed").with_source(error),
+                        ServerFailure::new(
+                            "persist_repository_commit",
+                            "repository commit reading failed",
+                        )
+                        .with_source(error),
                     )
                 })?
                 .ok_or_else(|| {
                     PdsContextError::Internal(ServerFailure::new(
+                        "persist_repository_commit",
                         "repository commit block is absent",
                     ))
                 })?;
@@ -538,7 +573,11 @@ fn persist_repository_commit(
         )
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("durable event construction failed").with_source(error),
+                ServerFailure::new(
+                    "persist_repository_commit",
+                    "durable event construction failed",
+                )
+                .with_source(error),
             )
         })?;
         let ops = derive_repository_ops(
@@ -548,7 +587,11 @@ fn persist_repository_commit(
         )
         .map_err(|cause| {
             PdsContextError::Internal(
-                ServerFailure::new("repository operation derivation failed").with_source(cause),
+                ServerFailure::new(
+                    "persist_repository_commit",
+                    "repository operation derivation failed",
+                )
+                .with_source(cause),
             )
         })?;
         (
@@ -565,171 +608,97 @@ fn persist_repository_commit(
     crate::account::consume_persistent_public_sync(core, repo, &public_sync_grant)?;
     let public_sync_identity = public_sync_grant.identity().map_err(|error| {
         PdsContextError::Internal(
-            ServerFailure::new("public sync grant identity failed").with_source(error),
+            ServerFailure::new(
+                "persist_repository_commit",
+                "public sync grant identity failed",
+            )
+            .with_source(error),
         )
     })?;
-    let payload_cid = crate::content_hash::cid_multibase(neco_cid::Codec::Raw, &payload).map_err(
-        crate::content_hash::internal("commit event CID computation failed"),
-    )?;
-    let persistent = repository_store.persistent().map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("repository state lock failed").with_source(error),
-        )
-    })?;
-    let sequence = persistent.last_event_seq().map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event sequence reading failed").with_source(error),
-        )
-    })? + 1;
     let sequenced_at = neco_atproto_sync::producer::sequence_time().map_err(|cause| {
         PdsContextError::Internal(
-            ServerFailure::new("event sequencing clock failed").with_source(cause),
+            ServerFailure::new("persist_repository_commit", "event sequencing clock failed")
+                .with_source(cause),
         )
     })?;
-    let generation_identity = persistent.event_generation_identity().map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event generation reading failed").with_source(error),
-        )
-    })?;
-    drop(persistent);
-    let source_identity = format!("{}|{}", core.server_did.as_str(), core.pds_endpoint);
-    let namespace = PdsEventNamespace::new(
-        core.server_did.as_str().to_owned(),
-        core.pds_endpoint.clone(),
-        "com.atproto.sync.subscribeRepos".to_owned(),
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event source identity is invalid").with_source(error),
-        )
-    })?;
-    let provenance = PdsEventProvenance::new(
-        generation_identity.clone(),
-        sequence,
-        payload_cid.clone(),
-        "#commit".to_owned(),
-        commit.rev().as_str().to_owned(),
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event identity is invalid").with_source(error),
-        )
-    })?;
-    let identity = PdsEventIdentity::new(namespace.clone(), provenance);
-    let generation = PdsSourceGeneration::new(
-        source_identity.clone(),
-        generation_identity.clone(),
-        "persistent-store-open-v1".to_owned(),
-        1,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event generation is invalid").with_source(error),
-        )
-    })?;
-    let cursor =
-        PdsEventCursor::new(namespace, generation_identity.clone(), sequence).map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("event cursor is invalid").with_source(error),
-            )
-        })?;
-    let auth_scope = PdsEventAuthScope::PublicSync {
-        capability_identity: public_sync_identity.clone(),
-        declaration_revision: 1,
-    };
-    let coverage = PdsEventCoverage::new(
-        source_identity,
-        generation_identity,
-        vec![repo.as_str().to_owned()],
-        vec!["#commit".to_owned()],
-        auth_scope.clone(),
-        1024,
-        sequence,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event coverage is invalid").with_source(error),
-        )
-    })?;
-    let (repository_receipt, event_witness) = verify_repository_event_local(
-        core.repo(repo)
-            .ok_or(PdsContextError::NotFound)?
+    {
+        let entry = core.repo_mut(repo).ok_or(PdsContextError::NotFound)?;
+        entry
             .state
-            .commit_manager()
-            .store(),
-        &identity,
-        &commit_cid,
-        previous.as_ref(),
-        &payload,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("repository event verification failed").with_source(error),
-        )
-    })?;
-    let event = crate::persistent_state::DurableEvent::new(
-        identity,
-        generation,
-        cursor,
-        sequenced_at.clone(),
-        "#commit".to_owned(),
-        commit.rev().as_str().to_owned(),
-        payload.clone(),
-        ops.clone(),
-        repository_receipt,
-        event_witness,
-        coverage,
-        auth_scope,
-        public_sync_identity,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(ServerFailure::new("durable event is invalid").with_source(error))
-    })?;
-    core.repo_mut(repo)
-        .ok_or(PdsContextError::NotFound)?
-        .state
-        .commit_manager_mut()
-        .store_mut()
-        .flush_pending()
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("repository block flush failed").with_source(error),
-            )
-        })?;
-    repository_store
-        .publish_delta(
-            format!("repo:{}:{}", repo.as_str(), commit_cid.as_str()),
-            repo.as_str().to_owned(),
+            .commit_manager_mut()
+            .store_mut()
+            .flush_pending()
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new(
+                        "persist_repository_commit",
+                        "repository block flush failed",
+                    )
+                    .with_source(error),
+                )
+            })?;
+    }
+    let event_draft = crate::write_transaction::EventDraft {
+        server_did: core.server_did.clone(),
+        pds_endpoint: core.pds_endpoint.clone(),
+        sequenced_at: sequenced_at.clone(),
+        auth_scope: PdsEventAuthScope::PublicSync {
+            capability_identity: public_sync_identity.clone(),
+            declaration_revision: 1,
+        },
+        capability_identity: public_sync_identity,
+        creation_intent_id: None,
+        kind: crate::write_transaction::EventDraftKind::Repository {
+            did: repo.clone(),
+            kind: "#commit".to_owned(),
+            revision: commit.rev().as_str().to_owned(),
+            payload: payload.clone(),
+            ops: ops.clone(),
+            commit_cid: commit_cid.clone(),
+            previous_commit_cid: previous.clone(),
+        },
+    };
+    let committed_event = core
+        .store
+        .repository()
+        .publish_delta_draft(
+            repo.clone(),
             previous.as_ref().map(|cid| cid.as_str().to_owned()),
             head,
             blocks,
             std::collections::BTreeMap::new(),
-            notifications.clone(),
-            event,
-            None,
+            notifications,
+            event_draft,
         )
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("repository publication failed").with_source(error),
+                ServerFailure::new("persist_repository_commit", "repository publication failed")
+                    .with_source(error),
             )
         })?;
     if let Some(bus) = &core.event_bus {
+        let sequence = committed_event.cursor();
         let repository_event = CommitEvent {
-            commit_cid: commit_cid.clone(),
+            commit_cid,
             prev: previous,
-            commit: commit.clone(),
+            commit,
             ops,
         };
         let wire = repo_event_to_wire(repo, sequence, &repository_event, payload, &sequenced_at);
         let payload = encode_commit_event(&wire).map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("durable event encoding failed").with_source(error),
+                ServerFailure::new("persist_repository_commit", "durable event encoding failed")
+                    .with_source(error),
             )
         })?;
         bus.publish_durable(crate::firehose::build_firehose_frame(sequence, payload))
             .map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("durable event publication failed").with_source(error),
+                    ServerFailure::new(
+                        "persist_repository_commit",
+                        "durable event publication failed",
+                    )
+                    .with_source(error),
                 )
             })?;
     }
@@ -761,16 +730,21 @@ fn reply_notifications(
             .read_block(cid)
             .map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("reply record loading failed").with_source(error),
+                    ServerFailure::new("reply_notifications", "reply record loading failed")
+                        .with_source(error),
                 )
             })?
             .ok_or_else(|| {
-                PdsContextError::Internal(ServerFailure::new("reply record block is absent"))
+                PdsContextError::Internal(ServerFailure::new(
+                    "reply_notifications",
+                    "reply record block is absent",
+                ))
             })?;
         let value =
             neco_atproto_server_core::dag_cbor::decode_record(&record).map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("reply record decoding failed").with_source(error),
+                    ServerFailure::new("reply_notifications", "reply record decoding failed")
+                        .with_source(error),
                 )
             })?;
         let Some(parent_uri) = value
@@ -783,7 +757,7 @@ fn reply_notifications(
         };
         let parent_uri = neco_atproto_core::AtUri::new(parent_uri).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("reply parent URI is invalid")
+                ServerFailure::new("reply_notifications", "reply parent URI is invalid")
                     .with_subject(cause.input())
                     .with_source(cause),
             )
@@ -797,11 +771,13 @@ fn reply_notifications(
             .filter(|collection| collection.as_str() == "app.bsky.feed.post")
             .ok_or_else(|| {
                 PdsContextError::InvalidRequest(ServerFailure::new(
+                    "reply_notifications",
                     "reply parent URI must identify an app.bsky.feed.post record",
                 ))
             })?;
         let rkey = parent_uri.record_key().ok_or_else(|| {
             PdsContextError::InvalidRequest(ServerFailure::new(
+                "reply_notifications",
                 "reply parent URI must identify an app.bsky.feed.post record",
             ))
         })?;
@@ -816,7 +792,10 @@ fn reply_notifications(
             .get("createdAt")
             .and_then(necoherence::exact_json::JsonValue::as_str)
             .ok_or_else(|| {
-                PdsContextError::InvalidRequest(ServerFailure::new("reply createdAt is absent"))
+                PdsContextError::InvalidRequest(ServerFailure::new(
+                    "reply_notifications",
+                    "reply createdAt is absent",
+                ))
             })?;
         let uri = format!("at://{}/{}", actor_did.as_str(), path);
         notifications
@@ -830,10 +809,13 @@ fn reply_notifications(
                 actor_handle: actor.handle.as_str().to_owned(),
                 reason: "reply".to_owned(),
                 reason_subject: Some(parent_uri.as_str().to_owned()),
-                record: serde_json::to_vec(&value).map_err(|error| {
+                record: crate::contracts::encode_exact_json_bytes(&value).map_err(|error| {
                     PdsContextError::Internal(
-                        ServerFailure::new("notification record encoding failed")
-                            .with_source(error),
+                        ServerFailure::new(
+                            "reply_notifications",
+                            "notification record encoding failed",
+                        )
+                        .with_source(error),
                     )
                 })?,
                 indexed_at: indexed_at.to_owned(),
@@ -847,21 +829,40 @@ pub(crate) fn derive_repository_ops<S: BlockStore>(
     store: &S,
     previous: Option<&neco_atproto_core::Cid>,
     current: &neco_atproto_repo::CommitData,
-) -> Result<Vec<neco_atproto_repo::RepoOp>, String> {
+) -> Result<Vec<neco_atproto_repo::RepoOp>, ServerFailure> {
     let old_root = if let Some(previous) = previous {
         let bytes = store
             .read_block(previous)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "previous repository commit is absent".to_owned())?;
-        let commit =
-            neco_atproto_repo::CommitData::decode(&bytes).map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                ServerFailure::new(
+                    "derive_repository_ops",
+                    "previous repository commit read failed",
+                )
+                .with_source(error)
+            })?
+            .ok_or_else(|| {
+                ServerFailure::new(
+                    "derive_repository_ops",
+                    "previous repository commit is absent",
+                )
+            })?;
+        let commit = neco_atproto_repo::CommitData::decode(&bytes).map_err(|error| {
+            ServerFailure::new(
+                "derive_repository_ops",
+                "previous repository commit decoding failed",
+            )
+            .with_source(error)
+        })?;
         Some(commit.data().clone())
     } else {
         None
     };
     let diffs =
         neco_atproto_repo::diff_mst(store, &DagCborMstDecoder, old_root.as_ref(), current.data())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+            ServerFailure::new("derive_repository_ops", "repository MST diff failed")
+                .with_source(error)
+        })?;
     let mut operations = Vec::with_capacity(diffs.len());
     for entry in diffs {
         match (entry.old_cid, entry.new_cid) {
@@ -889,7 +890,9 @@ pub(crate) fn get_repo_typed(core: &PdsCore, did: &Did) -> Result<Vec<u8>, PdsCo
     let cm = entry.state.commit_manager();
     let (head_cid, _) = cm.head().ok_or(PdsContextError::NotFound)?;
     export_repo(cm.store(), head_cid).map_err(|e| {
-        PdsContextError::Internal(ServerFailure::new("repository CAR export failed").with_source(e))
+        PdsContextError::Internal(
+            ServerFailure::new("get_repo_typed", "repository CAR export failed").with_source(e),
+        )
     })
 }
 
@@ -901,9 +904,15 @@ fn extract_handle_str_from_input(input: &JsonValue) -> Result<String, PdsContext
         JsonValue::Obj(_) => input
             .get("handle")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("handle required")))
+            .ok_or_else(|| {
+                PdsContextError::InvalidRequest(ServerFailure::new(
+                    "extract_handle_str_from_input",
+                    "handle required",
+                ))
+            })
             .map(|s| s.to_owned()),
         _ => Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "extract_handle_str_from_input",
             "handle required",
         ))),
     }
@@ -917,9 +926,15 @@ fn extract_did_str_from_input_for_repo(input: &JsonValue) -> Result<String, PdsC
         JsonValue::Obj(_) => input
             .get("did")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("did required")))
+            .ok_or_else(|| {
+                PdsContextError::InvalidRequest(ServerFailure::new(
+                    "extract_did_str_from_input_for_repo",
+                    "did required",
+                ))
+            })
             .map(|s| s.to_owned()),
         _ => Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "extract_did_str_from_input_for_repo",
             "did required",
         ))),
     }
@@ -953,7 +968,7 @@ pub(crate) fn resolve_handle(
     let handle_str = extract_handle_str_from_input(&input)?;
     let handle = Handle::new(&handle_str).map_err(|cause| {
         PdsContextError::InvalidRequest(
-            ServerFailure::new("invalid handle")
+            ServerFailure::new("resolve_handle", "invalid handle")
                 .with_subject(cause.input())
                 .with_source(cause),
         )
@@ -969,7 +984,7 @@ pub(crate) fn get_repo(core: &PdsCore, input: JsonValue) -> Result<JsonValue, Pd
     let did_str = extract_did_str_from_input_for_repo(&input)?;
     let did = Did::new(did_str).map_err(|cause| {
         PdsContextError::InvalidRequest(
-            ServerFailure::new("invalid did")
+            ServerFailure::new("get_repo", "invalid did")
                 .with_subject(cause.input())
                 .with_source(cause),
         )
@@ -979,7 +994,10 @@ pub(crate) fn get_repo(core: &PdsCore, input: JsonValue) -> Result<JsonValue, Pd
         "car".into(),
         JsonValue::Obj(vec![(
             "$bytes".into(),
-            JsonValue::Str(neco_base64::encode_url(&bytes)),
+            JsonValue::Str(necoherence::semantic_codegen_runtime::base64_encode(
+                &neco_atproto_server_core::dag_cbor::atproto_bytes_policy(),
+                &bytes,
+            )),
         )]),
     )]))
 }

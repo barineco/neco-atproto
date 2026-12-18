@@ -12,19 +12,17 @@ impl Handle {
                 return Err(HandleCondition::TooLong);
             }
 
-            let labels: Vec<&str> = value.split('.').collect();
-            if labels.len() < 2 {
+            let Some((prefix, tld)) = value.rsplit_once('.') else {
                 return Err(HandleCondition::NotEnoughSegments);
-            }
+            };
 
-            for label in &labels {
+            for label in prefix.split('.').chain(std::iter::once(tld)) {
                 if !is_valid_domain_label(label) {
                     return Err(HandleCondition::InvalidLabel);
                 }
             }
 
-            let tld = labels.last().expect("labels is never empty");
-            if !tld.as_bytes()[0].is_ascii_alphabetic() {
+            if !tld.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
                 return Err(HandleCondition::InvalidTld);
             }
 

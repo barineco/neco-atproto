@@ -63,49 +63,69 @@ pub(crate) fn prepare_pending_update(
     previous: &VerifiedPlcState,
     operation: &SignedPlcOperation,
 ) -> Result<(), PdsContextError> {
-    let persistent = core.repository_store.persistent().map_err(|cause| {
-        PdsContextError::Internal(
-            ServerFailure::new("PLC update intent loading failed")
-                .with_subject(did.as_str())
-                .with_source(cause),
-        )
-    })?;
-    if persistent
-        .get_pending_plc_update(did.as_str())
+    let encoded_operation = crate::contracts::encode_exact_to_serde_value(operation.raw())
         .map_err(|cause| {
             PdsContextError::Internal(
-                ServerFailure::new("PLC update intent reading failed")
-                    .with_subject(did.as_str())
-                    .with_source(cause),
+                ServerFailure::new(
+                    "prepare_pending_update",
+                    "PLC update operation encoding failed",
+                )
+                .with_subject(did.as_str())
+                .with_source(cause),
             )
-        })?
-        .is_some()
-    {
-        return Err(PdsContextError::Unavailable(
-            ServerFailure::new("PLC update awaits recovery").with_subject(did.as_str()),
-        ));
-    }
+        })?;
     let pending = PendingPlcUpdate {
         did: did.as_str().to_owned(),
-        operation: operation.raw().clone(),
+        operation: encoded_operation,
         cid: operation.cid().as_str().to_owned(),
         previous_cid: previous.cid().as_str().to_owned(),
     };
-    persistent
-        .put_pending_plc_update(&pending)
+    let outcome = core
+        .store
+        .transact(
+            crate::write_transaction::Operation::PlcUpdate,
+            crate::write_transaction::TransactionTarget::Account(did.clone()),
+            |view| crate::write_transaction::session::decide_put_pending_plc_update(view, &pending),
+        )
         .map_err(|cause| {
             PdsContextError::Internal(
-                ServerFailure::new("PLC update intent persistence failed")
-                    .with_subject(did.as_str())
-                    .with_source(cause),
+                ServerFailure::new(
+                    "prepare_pending_update",
+                    "PLC update intent persistence failed",
+                )
+                .with_subject(did.as_str())
+                .with_source(cause),
             )
-        })
+        })?;
+    match outcome {
+        crate::write_transaction::Outcome::Admit(()) => Ok(()),
+        crate::write_transaction::Outcome::Refuse(
+            crate::write_transaction::session::PendingPlcUpdateRefusal::AlreadyExists,
+        ) => Err(PdsContextError::Unavailable(
+            ServerFailure::new("prepare_pending_update", "PLC update awaits recovery")
+                .with_subject(did.as_str()),
+        )),
+    }
 }
 
 pub(crate) fn recover_pending_updates(core: &mut PdsCore) -> Result<(), PlcUpdateRecoveryFailure> {
-    let store = core.repository_store.clone();
-    let pending_updates = store
-        .persistent()
+    let pending_updates = core
+        .store
+        .read(|view| {
+            let entries = view.list_kv(crate::storage_ports::TABLE_PENDING_PLC_UPDATES)?;
+            let mut map = std::collections::BTreeMap::new();
+            for (did, bytes) in entries {
+                let record: PendingPlcUpdate = serde_json::from_slice(&bytes).map_err(|err| {
+                    crate::persistent_state::PersistenceFailure::decode_with_source(
+                        "decode pending plc update",
+                        &did,
+                        err,
+                    )
+                })?;
+                map.insert(did, record);
+            }
+            Ok::<_, crate::persistent_state::PersistenceFailure>(map)
+        })
         .map_err(|cause| {
             PlcUpdateRecoveryFailure::new(
                 "pending update inventory",
@@ -113,7 +133,6 @@ pub(crate) fn recover_pending_updates(core: &mut PdsCore) -> Result<(), PlcUpdat
             )
             .with_source(cause)
         })?
-        .all_pending_plc_updates()
         .map_err(|cause| {
             PlcUpdateRecoveryFailure::new(
                 "pending update inventory",
@@ -140,7 +159,11 @@ pub(crate) fn recover_pending_updates(core: &mut PdsCore) -> Result<(), PlcUpdat
             );
         }
         if current.cid().as_str() == pending.cid {
-            if current.operation().raw() != &pending.operation {
+            let pending_exact = crate::contracts::parse_exact_json_str(
+                &pending.operation.to_string(),
+            )
+            .map_err(|cause| fail("pending PLC operation JSON invalid").with_source(cause))?;
+            if current.operation().raw() != &pending_exact {
                 return Err(fail("accepted PLC operation differs from pending update"));
             }
             let digest = crate::content_hash::sha256_hex(current.operation().canonical_bytes())
@@ -149,26 +172,33 @@ pub(crate) fn recover_pending_updates(core: &mut PdsCore) -> Result<(), PlcUpdat
                 |cause| fail("accepted PLC update could not be published").with_source(cause),
             )?;
         } else if current.cid().as_str() == pending.previous_cid {
-            let operation = SignedPlcOperation::decode_update(
-                pending.operation.clone(),
-                &current,
-                "pending PLC update",
+            let pending_exact = crate::contracts::parse_exact_json_str(
+                &pending.operation.to_string(),
             )
-            .map_err(|cause| {
-                fail("pending PLC update verification failed")
-                    .with_witness(cause.condition())
-                    .with_source(cause)
-            })?;
+            .map_err(|cause| fail("pending PLC operation JSON invalid").with_source(cause))?;
+            let operation =
+                SignedPlcOperation::decode_update(pending_exact, &current, "pending PLC update")
+                    .map_err(|cause| {
+                        fail("pending PLC update verification failed")
+                            .with_witness(cause.condition())
+                            .with_source(cause)
+                    })?;
             if operation.cid().as_str() != pending.cid {
                 return Err(fail(
                     "pending PLC operation CID differs from signed operation",
                 ));
             }
-            let persistent = store
-                .persistent()
-                .map_err(|cause| fail("PLC update intent loading failed").with_source(cause))?;
-            persistent
-                .delete_pending_plc_update(&pending.did)
+            core.store
+                .transact(
+                    crate::write_transaction::Operation::PlcUpdate,
+                    crate::write_transaction::TransactionTarget::Account(did),
+                    |view| {
+                        crate::write_transaction::session::decide_delete_pending_plc_update(
+                            view,
+                            &pending.did,
+                        )
+                    },
+                )
                 .map_err(|cause| {
                     fail("unaccepted PLC update could not be cleared").with_source(cause)
                 })?;

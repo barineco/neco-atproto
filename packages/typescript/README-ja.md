@@ -2,7 +2,7 @@
 
 [English](README.md) | [プロジェクトの概要](../../README-ja.md)
 
-AT Protocol 向けの ESM パッケージです。薄い HTTP クライアント入口、生成型とコーデック、CAR・DRISL・購読フレームの純粋復号、ワイヤー変換、権限集合の評価、および複数手順実行を提供します。対応環境は TypeScript 5・Node 22 以降で、`necoherence` 0.4.0 と `necoherence-http-adapter` 0.4.0 に依存します。
+AT Protocol 向けの ESM パッケージです。薄い HTTP クライアント入口、生成型とコーデック、CAR・DRISL・購読フレームの純粋復号、ワイヤー変換、権限集合の評価、および複数手順実行を提供します。対応環境は TypeScript 5・Node 22 以降で、`necoherence` 0.5.0 と `necoherence-http-adapter` 0.5.0 に依存します。
 
 ## ビルド
 
@@ -57,7 +57,8 @@ if (request.kind !== "failure") {
 | DRISL 復号 | `decodeDrisl` ( 決定論的 CBOR の純粋復号 ) |
 | CAR 復号 | `decodeCar` ( 上限付き CAR v1 アーカイブの純粋復号 ) |
 | ストリーム復号 | `decodeFrame`, `decodeMessage` ( firehose フレーム検証 ) |
-| XRPC ワイヤー | `encodeRequest`, `decodeResponse` ( XRPC 変換とエラー分類 ) |
+| XRPC 要求ワイヤー | `encodeRequest` ( 要求符号化 ) |
+| XRPC 応答ワイヤー | `decodeOutput`, `decodeError` ( 応答復号、エラー分類 ) |
 | 権限集合 | `admitPermissionSetDocument`, `authorizePermissionSet` |
 | 低水準 HTTP 実行 | `FetchNetworkExecutor`, `executeNetworkOperation` |
 

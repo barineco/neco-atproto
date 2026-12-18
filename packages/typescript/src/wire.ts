@@ -1,6 +1,7 @@
 import { semanticValues as V } from 'necoherence';
 import * as adapter from './adapter.js';
 import { bytesToHex } from './drisl.js';
+import type * as lexicon from './lexicon.js';
 
 type ValueInput = unknown;
 type Descriptor = adapter.Operation | adapter.Subscription;
@@ -41,7 +42,18 @@ export type WireError =
   | { readonly kind: 'unknown_error'; readonly operation_identity: string; readonly error: string; readonly message: string | null; readonly status: number; readonly raw_body: Uint8Array }
   | { readonly kind: 'schema_violation'; readonly operation_identity: string; readonly field: string; readonly condition: string; readonly status: number; readonly raw_body: Uint8Array; readonly cause: V.ValueFailure | null; readonly type_id: string; readonly source_evidence: readonly adapter.Origin[] }
   | { readonly kind: 'non_json_failure'; readonly operation_identity: string; readonly status: number; readonly raw_body: Uint8Array; readonly cause: unknown };
-export interface WireOutput { readonly kind: 'output'; readonly value: V.ExactJson | Uint8Array | null }
+export type ResponseKind = 'content_type' | 'utf8' | 'syntax' | 'schema';
+export interface ResponseShape {
+  readonly kind: ResponseKind;
+  readonly operation: string;
+  readonly path: string;
+  readonly source: unknown;
+}
+export interface WireOutput<T = unknown> {
+  readonly kind: 'output';
+  readonly value: T;
+  readonly exact: V.ExactJson | Uint8Array | null;
+}
 const utf8 = new TextEncoder();
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function pointer(path: readonly (string | bigint)[]): string {
@@ -73,6 +85,25 @@ function mimeMatches(encoding: string | null, contentType: string): boolean {
   const actual = mime(contentType)?.split('/');
   return expected?.length === 2 && actual?.length === 2 && actual.every(Boolean)
     && expected.every((part, index) => part === '*' || part === actual[index]);
+}
+function contentTypeMatches(encoding: string | null, contentType: string | null): boolean {
+  if (encoding === null || contentType === null) return false;
+  const parts = contentType.split(';');
+  if (!mimeMatches(encoding, parts[0] ?? '')) return false;
+  for (let index = 1; index < parts.length; index += 1) {
+    const rawParam = parts[index]!.trim();
+    if (rawParam.length === 0) continue;
+    const eqIndex = rawParam.indexOf('=');
+    if (eqIndex === -1) continue;
+    const paramName = rawParam.slice(0, eqIndex).trim().toLowerCase();
+    if (paramName !== 'charset') continue;
+    let paramValue = rawParam.slice(eqIndex + 1).trim();
+    if (paramValue.length >= 2 && paramValue.startsWith('"') && paramValue.endsWith('"')) {
+      paramValue = paramValue.slice(1, -1);
+    }
+    if (paramValue.toLowerCase() !== 'utf-8') return false;
+  }
+  return true;
 }
 function schemaIdentity(identity: string, stage: string, body: adapter.Body): string | null {
   return body.encoding === null && stage !== 'message' ? null : identity + '#main/' + stage + (body.encoding === 'application/json' || stage === 'message' ? '/schema' : '');
@@ -193,17 +224,70 @@ export function normalizeError(value: WireError | WireFailure) {
   }
   return { ...fields, raw_body: bytesToHex(raw_body) };
 }
-export function decodeResponse(identity: string, status: number, contentType: string | null, body: Uint8Array): WireOutput | WireError | WireFailure {
-  if (status < 200 || status >= 300) return decodeError(identity, status, contentType, body);
-  const selected = operation(identity);
-  if (failed(selected)) return selected;
-  if ('message' in selected) return { kind: 'output', value: null };
+export function decodeOutput(identity: string, contentType: string | null, body: Uint8Array): WireOutput<unknown> | ResponseShape;
+export function decodeOutput<K extends keyof lexicon.TypeMap>(identity: string, contentType: string | null, body: Uint8Array, projection: K): WireOutput<lexicon.TypeMap[K]> | ResponseShape;
+export function decodeOutput(identity: string, contentType: string | null, body: Uint8Array, projection?: 'json' | keyof lexicon.TypeMap): WireOutput<unknown> | ResponseShape {
+  const selected = adapter.operation(identity);
+  if (selected === undefined) {
+    return { kind: 'schema', operation: identity, path: '', source: new V.SemanticEvidenceError('unknown_operation', identity) };
+  }
   const output = selected.output;
-  const codec = selectCodec(identity, 'output', output.type_id);
-  if ('kind' in codec) return codec;
-  if (codec.descriptor.kind === 'Unit') return { kind: 'output', value: null };
+  const codecLookup = adapter.codec(output.type_id);
+  if (codecLookup.tag !== 'Codec') {
+    return { kind: 'schema', operation: identity, path: '', source: new V.SemanticEvidenceError(codecLookup.tag, output.type_id) };
+  }
+  const codec = codecLookup.codec;
+  if (codec.descriptor.kind === 'Unit' || output.encoding === null) {
+    if (body.length !== 0) {
+      return { kind: 'schema', operation: identity, path: '', source: new V.SemanticEvidenceError('unexpected_body') };
+    }
+    return { kind: 'output', value: null, exact: null };
+  }
+  if (codec.descriptor.kind === 'RawBody') {
+    if (!contentTypeMatches(output.encoding, contentType)) {
+      return { kind: 'content_type', operation: identity, path: '', source: new V.SemanticEvidenceError('content_type_mismatch') };
+    }
+    return { kind: 'output', value: body, exact: body };
+  }
+  if (!contentTypeMatches(output.encoding, contentType)) {
+    return { kind: 'content_type', operation: identity, path: '', source: new V.SemanticEvidenceError('content_type_mismatch') };
+  }
+  let text: string;
   try {
-    if (output.encoding !== '*/*' && mime(contentType) !== output.encoding) throw new V.SemanticEvidenceError('content_type_mismatch');
-    return { kind: 'output', value: codec.descriptor.kind === 'RawBody' ? body : codec.decode(strictUtf8.decode(body)) };
-  } catch (cause) { return failure(identity, 'output', cause); }
+    text = strictUtf8.decode(body);
+  } catch (error) {
+    if (error instanceof TypeError) {
+      return { kind: 'utf8', operation: identity, path: '', source: error };
+    }
+    throw error;
+  }
+  let exactValue: V.ExactJson;
+  try {
+    exactValue = V.boundedParseExact(text);
+  } catch (error) {
+    if (error instanceof V.WireError || error instanceof V.SemanticEvidenceError) {
+      return { kind: 'syntax', operation: identity, path: '', source: error };
+    }
+    throw error;
+  }
+  if (projection !== undefined && projection !== 'json' && projection !== output.type_id) {
+    return { kind: 'schema', operation: identity, path: '', source: new V.SemanticEvidenceError('output_type_mismatch', String(projection)) };
+  }
+  const targetTypeId = (projection !== undefined && projection !== 'json' ? projection : output.type_id) as keyof lexicon.TypeMap;
+  let typedValue: unknown;
+  try {
+    typedValue = adapter.lexiconRuntime.decode(targetTypeId, exactValue);
+  } catch (error) {
+    if (error instanceof V.SemanticValueError) {
+      return { kind: 'schema', operation: identity, path: pointer(error.failure.path), source: error };
+    }
+    if (error instanceof V.SemanticEvidenceError || error instanceof V.WireError) {
+      return { kind: 'schema', operation: identity, path: '', source: error };
+    }
+    throw error;
+  }
+  if (projection !== undefined && projection !== 'json') {
+    return { kind: 'output', value: typedValue, exact: exactValue };
+  }
+  return { kind: 'output', value: V.fromExact(exactValue), exact: exactValue };
 }

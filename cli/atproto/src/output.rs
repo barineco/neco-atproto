@@ -7,10 +7,8 @@ use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 pub fn help(name: Option<&str>) -> Result<String, UsageFailure> {
     let commands: Vec<_> = match name {
-        Some(name) => vec![command::find(name).ok_or_else(|| UsageFailure {
-            command: "help".into(),
-            detail: format!("unknown command: {name}"),
-        })?],
+        Some(name) => vec![command::find(name)
+            .ok_or_else(|| UsageFailure::new("help", format!("unknown command: {name}")))?],
         None => COMMANDS.iter().collect(),
     };
     let mut text = String::from("Usage: neco-atproto-cli COMMAND\n");

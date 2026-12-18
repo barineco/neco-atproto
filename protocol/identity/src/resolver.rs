@@ -1,5 +1,5 @@
 use crate::document::decode_did_document;
-use crate::failure::{IdentityFailure, IdentityFailureKind};
+use crate::failure::{IdentityFailure, IdentityFailureKind, Witness};
 use crate::types::{DidDocument, HandleStatus, IdentityInfo, SourceKind};
 use neco_atproto_core::{AtIdentifier, Did, Handle};
 
@@ -105,7 +105,7 @@ impl<T: IdentityTransport> ResolvingIdentity<T> {
                         "alsoKnownAs",
                         "backlink DID differs from document DID",
                     )
-                    .with_witness(backlink.as_str()))
+                    .with_witness(Witness::Did(backlink)))
                 }
             });
         match result {
@@ -129,14 +129,13 @@ impl<T: IdentityTransport> IdentityResolver for ResolvingIdentity<T> {
             )
             .with_raw(observation.raw().to_vec())
         };
-        let value: serde_json::Value =
-            serde_json::from_slice(observation.raw()).map_err(|_| fail("malformed JSON"))?;
+        let value: serde_json::Value = serde_json::from_slice(observation.raw())
+            .map_err(|e| fail("malformed JSON").with_source(e))?;
         let did = value
             .get("did")
             .and_then(|v| v.as_str())
             .ok_or_else(|| fail("DID missing"))?;
-        Did::new(did)
-            .map_err(|e| fail("invalid DID syntax").with_witness(format!("{:?}", e.condition())))
+        Did::new(did).map_err(|e| fail("invalid DID syntax").with_source(e))
     }
     fn resolve_did(&mut self, did: &Did) -> Result<DidDocument, IdentityFailure> {
         validate_account_did(did, self.environment)?;
@@ -161,13 +160,13 @@ impl<T: IdentityTransport> IdentityResolver for ResolvingIdentity<T> {
                 "handle",
                 "requested handle resolution did not establish an identity",
             )
-            .with_witness(handle.as_str())
+            .with_witness(Witness::Handle(handle.clone()))
             .with_cause(cause),
         };
         let did = match identifier {
             AtIdentifier::Did(did) => did.clone(),
             AtIdentifier::Handle(handle) => {
-                self.resolve_handle(handle).map_err(&identity_failure)?
+                self.resolve_handle(handle).map_err(identity_failure)?
             }
         };
         let doc = self.resolve_did(&did).map_err(identity_failure)?;
@@ -183,7 +182,7 @@ impl<T: IdentityTransport> IdentityResolver for ResolvingIdentity<T> {
                         "alsoKnownAs",
                         "verified claim differs from requested handle",
                     )
-                    .with_witness(handle.as_str()))
+                    .with_witness(Witness::Handle(handle.clone())))
                 }
                 HandleStatus::Invalid { cause, .. } => {
                     return Err(IdentityFailure::new(
@@ -208,7 +207,16 @@ fn validate_handle_environment(
     handle: &Handle,
     environment: ResolutionEnvironment,
 ) -> Result<(), IdentityFailure> {
-    let tld = handle.as_str().rsplit('.').next().unwrap();
+    let Some(tld) = handle.as_str().rsplit('.').next() else {
+        return Err(IdentityFailure::new(
+            IdentityFailureKind::ResolutionFailure,
+            "resolve_handle",
+            "supplied handle",
+            "TLD",
+            "handle TLD missing",
+        )
+        .with_witness(Witness::Handle(handle.clone())));
+    };
     let reserved = [
         "alt",
         "arpa",
@@ -230,7 +238,7 @@ fn validate_handle_environment(
             "TLD",
             "reserved TLD in resolution environment",
         )
-        .with_witness(tld));
+        .with_witness(Witness::RejectedInput(tld.to_owned())));
     }
     Ok(())
 }
@@ -239,11 +247,21 @@ pub fn validate_account_did(
     did: &Did,
     environment: ResolutionEnvironment,
 ) -> Result<(), IdentityFailure> {
-    let (_, rest) = did.as_str().split_once("did:").unwrap();
-    let (method, identifier) = rest.split_once(':').unwrap();
     let fail = |kind, condition| {
         IdentityFailure::new(kind, "resolve_did", "supplied DID", "method", condition)
-            .with_witness(did.as_str())
+            .with_witness(Witness::Did(did.clone()))
+    };
+    let Some((_, rest)) = did.as_str().split_once("did:") else {
+        return Err(fail(
+            IdentityFailureKind::InvalidSyntax,
+            "DID must start with did:",
+        ));
+    };
+    let Some((method, identifier)) = rest.split_once(':') else {
+        return Err(fail(
+            IdentityFailureKind::InvalidSyntax,
+            "DID method separator missing",
+        ));
     };
     match method {
         "plc" => {
@@ -280,23 +298,25 @@ pub fn validate_account_did(
                     "invalid did:web hostname spelling",
                 ));
             }
-            let url = url::Url::parse(&format!("https://{decoded}")).map_err(|_| {
+            let url = url::Url::parse(&format!("https://{decoded}")).map_err(|e| {
                 fail(
                     IdentityFailureKind::ResolutionFailure,
                     "invalid did:web hostname",
                 )
+                .with_source(e)
             })?;
-            if url.username() != ""
-                || url.password().is_some()
-                || url.path() != "/"
-                || url.host_str().is_none()
-            {
+            let Some(host) = url.host_str() else {
+                return Err(fail(
+                    IdentityFailureKind::ResolutionFailure,
+                    "hostname-only did:web required",
+                ));
+            };
+            if url.username() != "" || url.password().is_some() || url.path() != "/" {
                 return Err(fail(
                     IdentityFailureKind::ResolutionFailure,
                     "hostname-only did:web required",
                 ));
             }
-            let host = url.host_str().unwrap();
             if host == "localhost" {
                 if environment != ResolutionEnvironment::Development {
                     return Err(fail(
@@ -311,11 +331,12 @@ pub fn validate_account_did(
                         "encoded port requires development localhost",
                     ));
                 }
-                let handle = Handle::new(host).map_err(|_| {
+                let handle = Handle::new(host).map_err(|e| {
                     fail(
                         IdentityFailureKind::ResolutionFailure,
                         "invalid did:web hostname",
                     )
+                    .with_source(e)
                 })?;
                 validate_handle_environment(&handle, environment)?;
             }

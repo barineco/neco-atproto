@@ -15,6 +15,37 @@ import necoherence/semantic_signatures as signatures
 import necoherence/semantic_types as types
 import necoherence/semantic_validation as validation
 
+pub type ResponseKind {
+  ContentType
+  Utf8
+  Syntax
+  Schema
+}
+
+pub fn response_kind_to_string(kind: ResponseKind) -> String {
+  case kind {
+    ContentType -> "content_type"
+    Utf8 -> "utf8"
+    Syntax -> "syntax"
+    Schema -> "schema"
+  }
+}
+
+pub fn response_kind(failure: WireFailure) -> Option(ResponseKind) {
+  case failure {
+    InvalidWire(_, "output", "content_type") -> Some(ContentType)
+    InvalidWire(_, "output", "utf8") -> Some(Utf8)
+    CodecFailure(_, "output", _) -> Some(Syntax)
+    ValueFailure(_, "output", _) -> Some(Schema)
+    InvalidWire(_, "output", "absent_output")
+    | InvalidWire(_, "output", "subscription")
+    | InvalidWire(_, "output", "encoding")
+    | InvalidWire(_, "output", "expected_json") -> Some(Schema)
+    NonCodec(_, _) | UnknownType(_) -> Some(Schema)
+    _ -> None
+  }
+}
+
 pub type WireFailure {
   UnknownOperation(identity: String)
   UnknownDefinition(identity: String)
@@ -100,7 +131,10 @@ pub fn initialize_values() -> Result(lexicon.Context, InitializationFailure) {
 
 pub fn initialize() -> Result(Context, InitializationFailure) {
   use codec_context <- result.try(initialize_values())
-  use library <- result.try(result.map_error(adapter.initialize(), AdapterLibrary))
+  use library <- result.try(result.map_error(
+    adapter.initialize(),
+    AdapterLibrary,
+  ))
   Ok(Context(codec_context, library))
 }
 
@@ -189,33 +223,59 @@ pub fn decode_value(
   type_id: String,
   text: String,
 ) -> Result(json.JsonValue, WireFailure) {
-  decode_text(context, type_id, "value", type_id, text, False)
+  use raw <- result.try(
+    result.map_error(values.parse_wire(text), fn(cause) {
+      CodecFailure(type_id, "value", cause)
+    }),
+  )
+  validate_json_value(context, type_id, "value", type_id, raw, False)
 }
 
-fn decode_text(
+fn validate_json_value(
   context: Context,
   identity: String,
   phase: String,
   type_id: String,
-  text: String,
+  value: json.JsonValue,
   defaults: Bool,
 ) -> Result(json.JsonValue, WireFailure) {
-  use codec <- result.try(codec(type_id))
-  let decoded = case defaults {
-    True -> adapter.decode_with_defaults(codec, context.codec_context, text)
-    False -> adapter.decode(codec, context.codec_context, text)
+  use _ <- result.try(codec(type_id))
+  case defaults {
+    False -> {
+      use _ <- result.try(
+        result.map_error(
+          lexicon.validate_value(context.codec_context, type_id, value),
+          fn(cause) { ValueFailure(identity, phase, cause) },
+        ),
+      )
+      Ok(value)
+    }
+    True -> {
+      let graph =
+        signatures.checked_graph(lexicon.checked_generation(
+          context.codec_context,
+        ))
+      case
+        list.find(graph.nodes, fn(node) {
+          node.reference.definition_name == type_id
+        })
+      {
+        Ok(node) -> {
+          let prep = validation.prepare(graph)
+          use defaulted <- result.try(
+            result.map_error(
+              validation.materialize_defaults(prep, node.reference, value),
+              fn(cause) {
+                ValueFailure(identity, phase, runtime.Constraint(cause))
+              },
+            ),
+          )
+          Ok(validation.defaulted_value(defaulted))
+        }
+        Error(_) -> Error(UnknownType(type_id))
+      }
+    }
   }
-  use decoded <- result.try(
-    result.map_error(decoded, fn(cause) { ValueFailure(identity, phase, cause) }),
-  )
-  use encoded <- result.try(
-    result.map_error(adapter.encode(context.codec_context, decoded), fn(cause) {
-      ValueFailure(identity, phase, cause)
-    }),
-  )
-  result.map_error(values.parse_wire(encoded), fn(cause) {
-    CodecFailure(identity, phase, cause)
-  })
 }
 
 fn validated(
@@ -225,34 +285,21 @@ fn validated(
   value: json.JsonValue,
   defaults: Bool,
 ) -> Result(json.JsonValue, WireFailure) {
-  use text <- result.try(
-    result.map_error(values.encode_wire(value), fn(cause) {
-      CodecFailure(identity(operation), phase, cause)
-    }),
-  )
-  decode_text(
+  validate_json_value(
     operation.context,
     identity(operation),
     phase,
     type_id,
-    text,
+    value,
     defaults,
   )
 }
 
-pub fn decode_message_value(
+pub fn message_type_id(
   operation: WireOperation,
-  value: json.JsonValue,
-) -> Result(json.JsonValue, WireFailure) {
+) -> Result(String, WireFailure) {
   case operation.declaration {
-    Subscription(subscription) ->
-      validated(
-        operation,
-        "message",
-        subscription.message.type_id,
-        value,
-        False,
-      )
+    Subscription(subscription) -> Ok(subscription.message.type_id)
     _ ->
       Error(InvalidWire(identity(operation), "message", "absent_message_schema"))
   }
@@ -499,11 +546,63 @@ fn select_content_type(
   }
 }
 
+pub type TypedDecoder(a) =
+  fn(lexicon.Context, json.JsonValue) -> Result(a, lexicon.ValueFailure)
+
 pub fn decode_output(
   operation: WireOperation,
   content_type: String,
   bytes: BitArray,
 ) -> Result(Body, WireFailure) {
+  decode_output_projected(
+    operation,
+    content_type,
+    bytes,
+    fn() { Ok(Empty) },
+    fn(raw_bytes) { Ok(Bytes(raw_bytes)) },
+    fn(type_id, raw) {
+      use _ <- result.try(codec(type_id))
+      use _ <- result.try(
+        result.map_error(
+          lexicon.validate_value(operation.context.codec_context, type_id, raw),
+          fn(cause) { ValueFailure(identity(operation), "output", cause) },
+        ),
+      )
+      Ok(Json(raw))
+    },
+  )
+}
+
+pub fn decode_output_typed(
+  operation: WireOperation,
+  content_type: String,
+  bytes: BitArray,
+  from_value: TypedDecoder(a),
+) -> Result(a, WireFailure) {
+  decode_output_projected(
+    operation,
+    content_type,
+    bytes,
+    fn() { Error(InvalidWire(identity(operation), "output", "expected_json")) },
+    fn(_) { Error(InvalidWire(identity(operation), "output", "expected_json")) },
+    fn(type_id, raw) {
+      use _ <- result.try(codec(type_id))
+      result.map_error(
+        from_value(operation.context.codec_context, raw),
+        fn(cause) { ValueFailure(identity(operation), "output", cause) },
+      )
+    },
+  )
+}
+
+fn decode_output_projected(
+  operation: WireOperation,
+  content_type: String,
+  bytes: BitArray,
+  on_empty: fn() -> Result(a, WireFailure),
+  on_bytes: fn(BitArray) -> Result(a, WireFailure),
+  on_json: fn(String, json.JsonValue) -> Result(a, WireFailure),
+) -> Result(a, WireFailure) {
   case operation.declaration {
     Subscription(_) ->
       Error(InvalidWire(identity(operation), "output", "subscription"))
@@ -512,11 +611,21 @@ pub fn decode_output(
       case spec.kind, value.output.encoding {
         "Unit", _ ->
           case bytes {
-            <<>> -> Ok(Empty)
+            <<>> -> on_empty()
             _ ->
               Error(InvalidWire(identity(operation), "output", "absent_output"))
           }
-        "RawBody", _ -> Ok(Bytes(bytes))
+        "RawBody", _ -> {
+          let expected = case value.output.encoding {
+            Some(enc) -> enc
+            None -> ""
+          }
+          case mime_matches(expected, content_type) {
+            True -> on_bytes(bytes)
+            False ->
+              Error(InvalidWire(identity(operation), "output", "content_type"))
+          }
+        }
         _, Some("application/json") -> {
           use _ <- result.try(case json_content_type(content_type) {
             True -> Ok(Nil)
@@ -528,17 +637,12 @@ pub fn decode_output(
               InvalidWire(identity(operation), "output", "utf8")
             }),
           )
-          result.map(
-            decode_text(
-              operation.context,
-              identity(operation),
-              "output",
-              value.output.type_id,
-              text,
-              False,
-            ),
-            Json,
+          use raw <- result.try(
+            result.map_error(values.parse_wire(text), fn(cause) {
+              CodecFailure(identity(operation), "output", cause)
+            }),
           )
+          on_json(value.output.type_id, raw)
         }
         _, _ -> Error(InvalidWire(identity(operation), "output", "encoding"))
       }
@@ -546,10 +650,76 @@ pub fn decode_output(
   }
 }
 
+fn mime_matches(encoding: String, content_type: String) -> Bool {
+  let mime = case string.split(content_type, ";") {
+    [head, ..] -> string.trim(head)
+    _ -> ""
+  }
+  case
+    string.split(string.lowercase(encoding), "/"),
+    string.split(string.lowercase(mime), "/")
+  {
+    [expected_major, expected_minor], [actual_major, actual_minor] ->
+      actual_major != ""
+      && actual_minor != ""
+      && !string.contains(actual_major, "*")
+      && !string.contains(actual_minor, "*")
+      && { expected_major == "*" || expected_major == actual_major }
+      && { expected_minor == "*" || expected_minor == actual_minor }
+    _, _ -> False
+  }
+}
+
 fn json_content_type(value: String) -> Bool {
   case string.split(value, ";") {
-    [mime, ..] -> string.lowercase(string.trim(mime)) == "application/json"
+    [mime, ..params] ->
+      case string.lowercase(string.trim(mime)) == "application/json" {
+        False -> False
+        True -> json_params_valid(params)
+      }
     _ -> False
+  }
+}
+
+fn json_params_valid(params: List(String)) -> Bool {
+  case params {
+    [] -> True
+    [param, ..rest] -> {
+      let trimmed = string.trim(param)
+      case trimmed {
+        "" -> json_params_valid(rest)
+        _ ->
+          case string.split_once(trimmed, "=") {
+            Ok(#(name, raw_val)) ->
+              case string.lowercase(string.trim(name)) == "charset" {
+                True -> {
+                  let val = strip_quotes(string.trim(raw_val))
+                  case string.lowercase(val) == "utf-8" {
+                    True -> json_params_valid(rest)
+                    False -> False
+                  }
+                }
+                False -> json_params_valid(rest)
+              }
+            Error(_) ->
+              case string.lowercase(trimmed) == "charset" {
+                True -> False
+                False -> json_params_valid(rest)
+              }
+          }
+      }
+    }
+  }
+}
+
+fn strip_quotes(value: String) -> String {
+  case string.starts_with(value, "\"") && string.ends_with(value, "\"") {
+    True ->
+      case string.length(value) >= 2 {
+        True -> value |> string.drop_start(1) |> string.drop_end(1)
+        False -> value
+      }
+    False -> value
   }
 }
 

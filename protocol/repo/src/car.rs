@@ -22,6 +22,7 @@ pub enum CarDecodeError {
     InvalidRootCount,
     BlockCidMismatch(Cid),
     LimitExceeded,
+    LengthOverflow(std::num::TryFromIntError),
     InvalidCar(neco_car::CarError),
     InvalidCid(CidBridgeError),
     BlockStoreFailed,
@@ -92,7 +93,13 @@ impl CurrentHeadSnapshot {
             .map_err(|cause| RecordProofError::CarDecode(CarDecodeError::InvalidCid(cause)))?;
         let commit_bytes = store
             .read_block(&signed_commit_cid)
-            .map_err(|_| RecordProofError::CarDecode(CarDecodeError::BlockStoreFailed))?
+            .map_err(|cause| {
+                RecordProofError::CarDecode(CarDecodeError::Store {
+                    operation: "snapshot commit read",
+                    cid: signed_commit_cid.clone(),
+                    cause: Box::new(cause),
+                })
+            })?
             .ok_or(RecordProofError::StaleHeadSnapshot)?;
         let parsed = core_cid_to_binary(&signed_commit_cid)
             .map_err(|error| RecordProofError::CarEncode(CarEncodeError::InvalidCid(error)))?;
@@ -204,6 +211,7 @@ impl fmt::Display for CarDecodeError {
                 write!(f, "block bytes do not match CID: {}", cid.as_str())
             }
             Self::LimitExceeded => f.write_str("CAR import limit exceeded"),
+            Self::LengthOverflow(err) => write!(f, "CAR length overflows usize: {err}"),
             Self::InvalidCar(err) => write!(f, "invalid CAR: {err}"),
             Self::InvalidCid(err) => write!(f, "invalid CID: {err}"),
             Self::BlockStoreFailed => f.write_str("failed to access block store"),
@@ -238,6 +246,7 @@ impl fmt::Display for CarDecodeError {
 impl std::error::Error for CarDecodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::LengthOverflow(cause) => Some(cause),
             Self::InvalidCar(cause) => Some(cause),
             Self::InvalidCid(cause) => Some(cause),
             Self::CommitDecodeFailed(cause) => Some(cause),
@@ -376,7 +385,11 @@ impl CarArchive {
         if let Some(root) = roots.first() {
             let block = store
                 .read_block(root)
-                .map_err(|_| CarDecodeError::BlockStoreFailed)?;
+                .map_err(|cause| CarDecodeError::Store {
+                    operation: "archive root read",
+                    cid: root.clone(),
+                    cause: Box::new(cause),
+                })?;
             if block.is_none() {
                 return Err(CarDecodeError::MissingRoot(root.clone()));
             }
@@ -695,7 +708,13 @@ pub fn inspect_record_proof_car(
     let commit_bytes = archive
         .blockstore()
         .read_block(proof_snapshot.signed_commit_cid())
-        .map_err(|_| RecordProofError::CarDecode(CarDecodeError::BlockStoreFailed))?
+        .map_err(|cause| {
+            RecordProofError::CarDecode(CarDecodeError::Store {
+                operation: "proof commit read",
+                cid: proof_snapshot.signed_commit_cid().clone(),
+                cause: Box::new(cause),
+            })
+        })?
         .ok_or_else(|| {
             RecordProofError::CarDecode(CarDecodeError::MissingRoot(
                 proof_snapshot.signed_commit_cid().clone(),
@@ -719,7 +738,13 @@ pub fn inspect_record_proof_car(
             if archive
                 .blockstore()
                 .read_block(&cid)
-                .map_err(|_| RecordProofError::CarDecode(CarDecodeError::BlockStoreFailed))?
+                .map_err(|cause| {
+                    RecordProofError::CarDecode(CarDecodeError::Store {
+                        operation: "proof record read",
+                        cid: cid.clone(),
+                        cause: Box::new(cause),
+                    })
+                })?
                 .is_none()
             {
                 return Err(RecordProofError::MissingRecordBlock(cid));
@@ -746,23 +771,32 @@ fn record_proof_depth<S: BlockStore>(
         }
         let bytes = store
             .read_block(&cid)
-            .map_err(|_| RecordProofError::Mst(MstError::BlockStoreFailed))?
+            .map_err(|cause| {
+                RecordProofError::Mst(MstError::Store {
+                    operation: "proof depth read",
+                    cid: cid.clone(),
+                    cause: Box::new(cause),
+                })
+            })?
             .ok_or_else(|| RecordProofError::Mst(MstError::BlockNotFound(cid.clone())))?;
         let node = DagCborMstDecoder
             .decode_node(&bytes)
             .map_err(RecordProofError::Mst)?;
-        let ge = node
-            .entries()
-            .iter()
-            .position(|entry| entry.key() >= key)
-            .unwrap_or(node.entries().len());
-        if ge < node.entries().len() && node.entries()[ge].key() == key {
-            return Ok(depth);
-        }
-        let next = if ge == 0 {
-            node.left()
-        } else {
-            node.entries()[ge - 1].tree()
+        let entries = node.entries();
+        let next = match entries.iter().position(|entry| entry.key() >= key) {
+            Some(ge) => {
+                if entries.get(ge).is_some_and(|entry| entry.key() == key) {
+                    return Ok(depth);
+                }
+                match ge.checked_sub(1) {
+                    Some(prev) => entries.get(prev).and_then(|entry| entry.tree()),
+                    None => node.left(),
+                }
+            }
+            None => match entries.last() {
+                Some(last) => last.tree(),
+                None => node.left(),
+            },
         };
         match next {
             Some(next) => cid = next.clone(),
@@ -880,10 +914,10 @@ fn decode_repo_frames<R: Read>(
     }
     let mut consumed = 0usize;
     let header_len = read_stream_varint(reader, &mut consumed, total_bytes)?;
-    let header_len = usize::try_from(header_len).map_err(|_| CarDecodeError::LimitExceeded)?;
-    if header_len > limits.max_block_bytes {
+    if header_len > limits.max_block_bytes as u64 {
         return Err(CarDecodeError::LimitExceeded);
     }
+    let header_len = usize::try_from(header_len).map_err(CarDecodeError::LengthOverflow)?;
     if header_len > total_bytes.saturating_sub(consumed) {
         return Err(CarDecodeError::InvalidCar(
             neco_car::CarError::UnexpectedEnd,
@@ -911,11 +945,10 @@ fn decode_repo_frames<R: Read>(
         if section_len == 0 {
             return Err(CarDecodeError::InvalidCar(neco_car::CarError::EmptySection));
         }
-        let section_len =
-            usize::try_from(section_len).map_err(|_| CarDecodeError::LimitExceeded)?;
-        if section_len > limits.max_block_bytes.saturating_add(128) {
+        if section_len > limits.max_block_bytes.saturating_add(128) as u64 {
             return Err(CarDecodeError::LimitExceeded);
         }
+        let section_len = usize::try_from(section_len).map_err(CarDecodeError::LengthOverflow)?;
         if section_len > total_bytes.saturating_sub(consumed) {
             return Err(CarDecodeError::InvalidCar(
                 neco_car::CarError::UnexpectedEnd,
@@ -934,12 +967,9 @@ fn decode_repo_frames<R: Read>(
         let (binary_cid, cid_len) = neco_cid::Cid::from_bytes(&section).map_err(|error| {
             CarDecodeError::InvalidCar(neco_car::CarError::InvalidBlockCid(error))
         })?;
-        if cid_len > section.len() {
-            return Err(CarDecodeError::InvalidCar(
-                neco_car::CarError::BlockLengthMismatch,
-            ));
-        }
-        let data = &section[cid_len..];
+        let data = section.get(cid_len..).ok_or(CarDecodeError::InvalidCar(
+            neco_car::CarError::BlockLengthMismatch,
+        ))?;
         if data.len() > limits.max_block_bytes {
             return Err(CarDecodeError::LimitExceeded);
         }
@@ -1082,16 +1112,17 @@ fn decode_stream_header(header: &[u8]) -> Result<Vec<neco_cid::Cid>, CarDecodeEr
             let (tag, value) = value.as_tag().ok_or(CarDecodeError::InvalidCar(
                 neco_car::CarError::InvalidCidLink,
             ))?;
-            let bytes = value
+            let cid_bytes = value
                 .as_bytes()
-                .filter(|bytes| tag == 42 && bytes.first() == Some(&0))
+                .filter(|_| tag == 42)
+                .and_then(|bytes| bytes.strip_prefix(&[0]))
                 .ok_or(CarDecodeError::InvalidCar(
                     neco_car::CarError::InvalidCidLink,
                 ))?;
-            let (cid, consumed) = neco_cid::Cid::from_bytes(&bytes[1..]).map_err(|cause| {
+            let (cid, consumed) = neco_cid::Cid::from_bytes(cid_bytes).map_err(|cause| {
                 CarDecodeError::InvalidCar(neco_car::CarError::InvalidRootCid(cause))
             })?;
-            if consumed != bytes.len() - 1 {
+            if consumed != cid_bytes.len() {
                 return Err(CarDecodeError::InvalidCar(
                     neco_car::CarError::InvalidCidLink,
                 ));
@@ -1372,8 +1403,12 @@ mod tests {
 
         assert_eq!(imported_root, commit_cid);
         assert_eq!(imported_commit, commit);
-        verify_commit_signature(&imported_commit, &SigningKey::K256(public))
-            .expect("verify commit");
+        let key = SigningKey::new(
+            neco_atproto_identity::KeyAlgorithm::Secp256k1,
+            &public.to_sec1_bytes(),
+        )
+        .expect("key");
+        verify_commit_signature(&imported_commit, &key).expect("verify commit");
         verify_mst_integrity(&imported_store, &DagCborMstDecoder, imported_commit.data())
             .expect("verify mst");
     }
@@ -1399,8 +1434,12 @@ mod tests {
 
         assert_eq!(imported_root, first_commit_cid);
         assert_eq!(imported_commit, first_commit);
-        verify_commit_signature(&imported_commit, &SigningKey::K256(public))
-            .expect("verify commit");
+        let key = SigningKey::new(
+            neco_atproto_identity::KeyAlgorithm::Secp256k1,
+            &public.to_sec1_bytes(),
+        )
+        .expect("key");
+        verify_commit_signature(&imported_commit, &key).expect("verify commit");
         verify_mst_integrity(&imported_store, &DagCborMstDecoder, imported_commit.data())
             .expect("verify mst");
     }
@@ -1433,8 +1472,12 @@ mod tests {
 
         assert_eq!(archive.roots(), &[second_commit_cid]);
         assert_eq!(imported_commit, second_commit);
-        verify_commit_signature(&imported_commit, &SigningKey::K256(public))
-            .expect("verify second commit");
+        let key = SigningKey::new(
+            neco_atproto_identity::KeyAlgorithm::Secp256k1,
+            &public.to_sec1_bytes(),
+        )
+        .expect("key");
+        verify_commit_signature(&imported_commit, &key).expect("verify second commit");
         verify_mst_integrity(&previous_store, &DagCborMstDecoder, imported_commit.data())
             .expect("verify reconstructed mst");
     }
@@ -1635,7 +1678,11 @@ mod source_chain_tests {
         let hop2 = hop1.source().expect("CarError source");
         assert!(hop2.downcast_ref::<neco_car::CarError>().is_some());
 
-        let sig_err = RecordProofError::CommitSignature(CommitVerifyError::SignatureMismatch);
+        let sig_err = RecordProofError::CommitSignature(CommitVerifyError::Verification(
+            neco_atproto_identity::DidKeyVerifyFailure::SignatureMismatch {
+                algorithm: neco_atproto_identity::KeyAlgorithm::Secp256k1,
+            },
+        ));
         assert!(sig_err
             .source()
             .and_then(|e| e.downcast_ref::<CommitVerifyError>())

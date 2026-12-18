@@ -103,7 +103,7 @@ impl AccountObservationReceipt {
     ) -> Result<Self, AccountAuthorizationFailure> {
         let endpoint = endpoint.into();
         if endpoint.is_empty() || observation_revision == 0 {
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            return Err(AccountAuthorizationFailure::invalid_observation());
         }
         let mut receipt = Self {
             identity: String::new(),
@@ -117,24 +117,25 @@ impl AccountObservationReceipt {
     }
 
     fn validate(&self) -> Result<(), AccountAuthorizationFailure> {
-        if Did::new(&self.did).is_err()
-            || self.endpoint.is_empty()
+        Did::new(&self.did)
+            .map_err(AccountAuthorizationFailure::invalid_observation_with_source)?;
+        if self.endpoint.is_empty()
             || self.observation_revision == 0
             || self.identity != self.compute_identity()?
         {
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            return Err(AccountAuthorizationFailure::invalid_observation());
         }
         Ok(())
     }
 
-    fn validate_availability(
+    pub(crate) fn validate_availability(
         &self,
         active: bool,
         status: Option<&PreservedAccountStatus>,
     ) -> Result<(), AccountAuthorizationFailure> {
         self.validate()?;
         if self.availability_identity != account_availability_identity(active, status)? {
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            return Err(AccountAuthorizationFailure::invalid_observation());
         }
         Ok(())
     }
@@ -189,6 +190,18 @@ pub enum AccountAvailability {
 }
 
 impl AccountAvailability {
+    pub(crate) fn from_derived(
+        active: bool,
+        status: Option<PreservedAccountStatus>,
+        receipt: AccountObservationReceipt,
+    ) -> Self {
+        if active {
+            Self::Available { status, receipt }
+        } else {
+            Self::Unavailable { status, receipt }
+        }
+    }
+
     pub fn from_wire(
         did: &Did,
         endpoint: impl Into<String>,
@@ -271,19 +284,49 @@ pub enum AccountOperation {
     PublicSync,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum AccountAuthorizationFailure {
     InvalidStatus,
-    InvalidObservation,
+    InvalidObservation {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     DidMismatch,
     EndpointMismatch,
     StaleObservation,
     OperationDenied,
     LifecycleInactive,
-    EmailTokenInvalid,
+    EmailTokenInvalid {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     DeletionTokenExpired,
     Hash(ContentHashFailure),
     EventIdentity(neco_atproto_sync::PdsEventFailure),
+}
+
+impl AccountAuthorizationFailure {
+    pub fn invalid_observation() -> Self {
+        Self::InvalidObservation { source: None }
+    }
+
+    pub fn invalid_observation_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::InvalidObservation {
+            source: Some(Box::new(source)),
+        }
+    }
+
+    pub fn email_token_invalid() -> Self {
+        Self::EmailTokenInvalid { source: None }
+    }
+
+    pub fn email_token_invalid_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::EmailTokenInvalid {
+            source: Some(Box::new(source)),
+        }
+    }
 }
 
 impl core::fmt::Display for AccountAuthorizationFailure {
@@ -295,6 +338,9 @@ impl core::fmt::Display for AccountAuthorizationFailure {
 impl std::error::Error for AccountAuthorizationFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::InvalidObservation { source } | Self::EmailTokenInvalid { source } => source
+                .as_deref()
+                .map(|err| err as &(dyn std::error::Error + 'static)),
             Self::Hash(cause) => Some(cause),
             Self::EventIdentity(cause) => Some(cause),
             _ => None,
@@ -315,12 +361,13 @@ pub struct EmailTokenRecord {
 
 impl EmailTokenRecord {
     pub(crate) fn validate(&self) -> Result<(), AccountAuthorizationFailure> {
-        if Did::new(&self.did).is_err()
-            || self.token_identity.len() != 64
+        Did::new(&self.did)
+            .map_err(AccountAuthorizationFailure::email_token_invalid_with_source)?;
+        if self.token_identity.len() != 64
             || self.issued_at >= self.expires_at
             || self.request_revision == 0
         {
-            return Err(AccountAuthorizationFailure::EmailTokenInvalid);
+            return Err(AccountAuthorizationFailure::email_token_invalid());
         }
         Ok(())
     }
@@ -448,7 +495,7 @@ pub fn authorize_account_event(
     }
     Ok(AccountEventGrant {
         did: Did::new(previous_receipt.did())
-            .map_err(|_| AccountAuthorizationFailure::InvalidObservation)?,
+            .map_err(AccountAuthorizationFailure::invalid_observation_with_source)?,
         previous_observation_identity: previous_receipt.identity().to_owned(),
         previous_observation_revision: previous_receipt.observation_revision(),
         result_observation_identity: result_receipt.identity().to_owned(),
@@ -500,7 +547,7 @@ pub fn authorize_repository_write(
         return Err(AccountAuthorizationFailure::LifecycleInactive);
     }
     if actor_capability_identity.is_empty() {
-        return Err(AccountAuthorizationFailure::InvalidObservation);
+        return Err(AccountAuthorizationFailure::invalid_observation());
     }
     Ok(RepositoryWriteGrant {
         did: did.clone(),
@@ -599,32 +646,58 @@ pub(crate) fn authorize_persistent_public_sync(
         .get_account_by_did(did.as_str())
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("account loading failed").with_source(error),
+                ServerFailure::new("authorize_persistent_public_sync", "account loading failed")
+                    .with_source(error),
             )
         })?
         .ok_or(PdsContextError::NotFound)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
         PdsContextError::Internal(
-            ServerFailure::new("account JSON decoding failed").with_source(error),
+            ServerFailure::new(
+                "authorize_persistent_public_sync",
+                "account JSON decoding failed",
+            )
+            .with_source(error),
         )
     })?;
-    let availability: AccountAvailability =
-        serde_json::from_value(value.get("availability").cloned().ok_or_else(|| {
-            PdsContextError::Internal(ServerFailure::new("availability is absent"))
+    let declaration: crate::account_lifecycle::AccountDeclaration =
+        serde_json::from_value(value.get("stateDeclaration").cloned().ok_or_else(|| {
+            PdsContextError::Internal(ServerFailure::new(
+                "authorize_persistent_public_sync",
+                "stateDeclaration is absent",
+            ))
         })?)
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("account availability decoding failed").with_source(error),
+                ServerFailure::new(
+                    "authorize_persistent_public_sync",
+                    "account stateDeclaration decoding failed",
+                )
+                .with_source(error),
             )
         })?;
-    let lifecycle_active =
-        value.get("lifecycle").and_then(serde_json::Value::as_str) == Some("EmbeddedPdsActive");
-    let lifecycle_revision = value
-        .get("lifecycleRevision")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    let availability =
+        crate::account_lifecycle::derive_availability(&declaration).map_err(|err| {
+            PdsContextError::Internal(
+                ServerFailure::new(
+                    "authorize_persistent_public_sync",
+                    "account stateDeclaration validation failed",
+                )
+                .with_source(err),
+            )
+        })?;
+    let lifecycle_active = availability.is_available();
+    let lifecycle_revision = declaration.lifecycle_revision;
     let grant = authorize_public_sync(did, &availability, lifecycle_active, lifecycle_revision)
-        .map_err(|_| PdsContextError::Forbidden)?;
+        .map_err(|err| {
+            PdsContextError::ForbiddenWithSource(
+                ServerFailure::new(
+                    "authorize_persistent_public_sync",
+                    "public sync authorization failed",
+                )
+                .with_source(err),
+            )
+        })?;
     consume_public_sync_grant(
         did,
         &availability,
@@ -632,7 +705,15 @@ pub(crate) fn authorize_persistent_public_sync(
         lifecycle_revision,
         &grant,
     )
-    .map_err(|_| PdsContextError::Forbidden)?;
+    .map_err(|err| {
+        PdsContextError::ForbiddenWithSource(
+            ServerFailure::new(
+                "authorize_persistent_public_sync",
+                "public sync grant consumption failed",
+            )
+            .with_source(err),
+        )
+    })?;
     Ok(grant)
 }
 
@@ -648,33 +729,26 @@ pub(crate) fn consume_persistent_public_sync(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AccountTransitionAction {
-    Activate,
-    Deactivate {
-        delete_after: Option<String>,
-    },
-    Suspend,
-    Takedown,
-    Delete {
-        deletion_token_identity: String,
-    },
-    ExternalObservation {
-        active: bool,
-        status: Option<PreservedAccountStatus>,
-    },
+fn is_canonical_transition_time(value: &str) -> bool {
+    value.len() == 20 && value.ends_with('Z') && neco_atproto_core::Datetime::new(value).is_ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountTransitionReceipt {
     request_identity: String,
     actor_capability_identity: String,
-    action: AccountTransitionAction,
+    action: crate::account_lifecycle::AccountAction,
     previous_availability: AccountAvailability,
     previous_observation_revision: u64,
     result_observation_revision: u64,
     transition_time: String,
     availability: AccountAvailability,
+    #[serde(default)]
+    previous_declaration: Option<crate::account_lifecycle::AccountDeclaration>,
+    #[serde(default)]
+    declaration: Option<crate::account_lifecycle::AccountDeclaration>,
+    #[serde(default)]
+    deletion_token_identity: Option<String>,
     #[serde(default)]
     publication: Option<AccountTransitionPublication>,
 }
@@ -703,10 +777,6 @@ impl AccountTransitionReceipt {
         &self.availability
     }
 
-    pub(crate) fn actor_capability_identity(&self) -> &str {
-        &self.actor_capability_identity
-    }
-
     pub(crate) fn previous_availability(&self) -> &AccountAvailability {
         &self.previous_availability
     }
@@ -715,21 +785,71 @@ impl AccountTransitionReceipt {
         self.result_observation_revision
     }
 
-    pub(crate) fn transition_time(&self) -> &str {
-        &self.transition_time
-    }
-
-    pub(crate) fn action(&self) -> &AccountTransitionAction {
+    pub(crate) fn action(&self) -> &crate::account_lifecycle::AccountAction {
         &self.action
     }
 
+    pub(crate) fn declaration(&self) -> Option<&crate::account_lifecycle::AccountDeclaration> {
+        self.declaration.as_ref()
+    }
+
     pub(crate) fn deletion_token_identity(&self) -> Option<&str> {
-        match &self.action {
-            AccountTransitionAction::Delete {
-                deletion_token_identity,
-            } => Some(deletion_token_identity),
-            _ => None,
-        }
+        self.deletion_token_identity.as_deref()
+    }
+
+    pub(crate) fn is_activating(&self) -> bool {
+        !self.previous_availability.is_available() && self.availability.is_available()
+    }
+
+    fn compute_transition_request_identity(
+        current_declaration: &crate::account_lifecycle::AccountDeclaration,
+        action: &crate::account_lifecycle::AccountAction,
+        actor_capability_identity: &str,
+        observed_at: &str,
+    ) -> Result<String, AccountAuthorizationFailure> {
+        let request_bytes = format!(
+            "account-transition-v2\u{1f}{}\u{1f}{action:?}\u{1f}{}\u{1f}{}\u{1f}{}",
+            current_declaration.receipt.identity(),
+            actor_capability_identity,
+            current_declaration.receipt.observation_revision(),
+            observed_at,
+        );
+        sha256_hex(request_bytes.as_bytes()).map_err(AccountAuthorizationFailure::Hash)
+    }
+
+    pub(crate) fn from_declarations(
+        current_declaration: &crate::account_lifecycle::AccountDeclaration,
+        next_declaration: &crate::account_lifecycle::AccountDeclaration,
+        action: crate::account_lifecycle::AccountAction,
+        actor_capability_identity: impl Into<String>,
+        deletion_token_identity: Option<String>,
+        observed_at: &str,
+    ) -> Result<Self, AccountAuthorizationFailure> {
+        let current = crate::account_lifecycle::derive_availability(current_declaration)?;
+        let next = crate::account_lifecycle::derive_availability(next_declaration)?;
+        let actor_capability_identity = actor_capability_identity.into();
+        let request_identity = Self::compute_transition_request_identity(
+            current_declaration,
+            &action,
+            &actor_capability_identity,
+            observed_at,
+        )?;
+        let receipt = Self {
+            request_identity,
+            actor_capability_identity,
+            action,
+            previous_availability: current,
+            previous_observation_revision: current_declaration.receipt.observation_revision(),
+            result_observation_revision: next_declaration.receipt.observation_revision(),
+            transition_time: observed_at.to_owned(),
+            availability: next,
+            previous_declaration: Some(current_declaration.clone()),
+            declaration: Some(next_declaration.clone()),
+            deletion_token_identity,
+            publication: None,
+        };
+        receipt.validate_transition()?;
+        Ok(receipt)
     }
 
     pub(crate) fn validate(&self) -> Result<(), AccountAuthorizationFailure> {
@@ -737,7 +857,7 @@ impl AccountTransitionReceipt {
         let publication = self
             .publication
             .as_ref()
-            .ok_or(AccountAuthorizationFailure::InvalidObservation)?;
+            .ok_or_else(AccountAuthorizationFailure::invalid_observation)?;
         if publication.account_bytes.is_empty()
             || publication.authority_receipt.is_empty()
             || publication.event_identity.is_empty()
@@ -754,23 +874,33 @@ impl AccountTransitionReceipt {
                 != cid_multibase(neco_cid::Codec::Raw, &publication.authority_receipt)
                     .map_err(AccountAuthorizationFailure::Hash)?
         {
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            return Err(AccountAuthorizationFailure::invalid_observation());
         }
         let account: serde_json::Value = serde_json::from_slice(&publication.account_bytes)
-            .map_err(|_| AccountAuthorizationFailure::InvalidObservation)?;
-        let stored_availability: AccountAvailability = serde_json::from_value(
-            account
-                .get("availability")
-                .cloned()
-                .ok_or(AccountAuthorizationFailure::InvalidObservation)?,
-        )
-        .map_err(|_| AccountAuthorizationFailure::InvalidObservation)?;
+            .map_err(AccountAuthorizationFailure::invalid_observation_with_source)?;
         let authority: serde_json::Value =
             serde_json::from_slice(&publication.authority_receipt)
-                .map_err(|_| AccountAuthorizationFailure::InvalidObservation)?;
-        if stored_availability != self.availability
-            || account.get("did").and_then(serde_json::Value::as_str)
-                != Some(self.availability.receipt().did())
+                .map_err(AccountAuthorizationFailure::invalid_observation_with_source)?;
+        if let Some(expected_decl) = &self.declaration {
+            let stored_decl: crate::account_lifecycle::AccountDeclaration = serde_json::from_value(
+                account
+                    .get("stateDeclaration")
+                    .cloned()
+                    .ok_or_else(AccountAuthorizationFailure::invalid_observation)?,
+            )
+            .map_err(AccountAuthorizationFailure::invalid_observation_with_source)?;
+            if &stored_decl != expected_decl
+                || crate::account_lifecycle::derive_availability(&stored_decl)? != self.availability
+                || authority
+                    .get("lifecycleRevision")
+                    .and_then(serde_json::Value::as_u64)
+                    != Some(expected_decl.lifecycle_revision)
+            {
+                return Err(AccountAuthorizationFailure::invalid_observation());
+            }
+        }
+        if account.get("did").and_then(serde_json::Value::as_str)
+            != Some(self.availability.receipt().did())
             || authority
                 .get("accountObservationRevision")
                 .and_then(serde_json::Value::as_u64)
@@ -778,7 +908,7 @@ impl AccountTransitionReceipt {
             || authority.get("did").and_then(serde_json::Value::as_str)
                 != Some(self.availability.receipt().did())
         {
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            return Err(AccountAuthorizationFailure::invalid_observation());
         }
         Ok(())
     }
@@ -796,21 +926,53 @@ impl AccountTransitionReceipt {
                 != Some(self.result_observation_revision)
             || self.previous_availability.receipt().did() != self.availability.receipt().did()
         {
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            return Err(AccountAuthorizationFailure::invalid_observation());
         }
-        let expected = reduce_account_transition(
-            &self.previous_availability,
-            self.action.clone(),
-            &self.actor_capability_identity,
-            &self.transition_time,
-        )?;
-        if &expected != self {
-            let mut expected = expected;
-            expected.publication = self.publication.clone();
-            if &expected == self {
-                return Ok(());
+        match (&self.previous_declaration, &self.declaration) {
+            (Some(prev_decl), Some(next_decl)) => {
+                if crate::account_lifecycle::derive_availability(prev_decl)?
+                    != self.previous_availability
+                    || crate::account_lifecycle::derive_availability(next_decl)?
+                        != self.availability
+                    || prev_decl.lifecycle_revision.checked_add(1)
+                        != Some(next_decl.lifecycle_revision)
+                    || prev_decl.receipt.observation_revision().checked_add(1)
+                        != Some(next_decl.receipt.observation_revision())
+                    || prev_decl.did != next_decl.did
+                    || self.request_identity
+                        != Self::compute_transition_request_identity(
+                            prev_decl,
+                            &self.action,
+                            &self.actor_capability_identity,
+                            &self.transition_time,
+                        )?
+                {
+                    return Err(AccountAuthorizationFailure::invalid_observation());
+                }
+                let actor = if self.actor_capability_identity == prev_decl.did.as_str() {
+                    crate::account_lifecycle::AccountActor::Owner {
+                        did: prev_decl.did.clone(),
+                    }
+                } else {
+                    crate::account_lifecycle::AccountActor::Administrator {
+                        identity: self.actor_capability_identity.clone(),
+                    }
+                };
+                match crate::account_lifecycle::transition_account(
+                    prev_decl,
+                    &self.action,
+                    &actor,
+                    &self.transition_time,
+                ) {
+                    Ok(crate::account_lifecycle::AccountTransitionOutcome::Applied {
+                        next: expected_next,
+                        ..
+                    }) if &expected_next == next_decl => {}
+                    _ => return Err(AccountAuthorizationFailure::invalid_observation()),
+                }
             }
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            (None, None) => {}
+            _ => return Err(AccountAuthorizationFailure::invalid_observation()),
         }
         Ok(())
     }
@@ -824,7 +986,7 @@ impl AccountTransitionReceipt {
         revoked_sessions: std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<(), AccountAuthorizationFailure> {
         if self.publication.is_some() {
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            return Err(AccountAuthorizationFailure::invalid_observation());
         }
         self.publication = Some(AccountTransitionPublication {
             account_bytes_cid: cid_multibase(neco_cid::Codec::Raw, &account_bytes)
@@ -855,10 +1017,10 @@ impl AccountTransitionReceipt {
         let publication = self
             .publication
             .as_ref()
-            .ok_or(AccountAuthorizationFailure::InvalidObservation)?;
+            .ok_or_else(AccountAuthorizationFailure::invalid_observation)?;
         let event_grant = authorize_account_event(&self.previous_availability, &self.availability)?;
         let did = Did::new(self.availability.receipt().did())
-            .map_err(|_| AccountAuthorizationFailure::InvalidObservation)?;
+            .map_err(AccountAuthorizationFailure::invalid_observation_with_source)?;
         let expected_payload = neco_atproto_sync::encode_account_event(
             publication.cursor,
             &did,
@@ -868,7 +1030,7 @@ impl AccountTransitionReceipt {
                 .status()
                 .map(PreservedAccountStatus::as_wire),
         )
-        .map_err(|_| AccountAuthorizationFailure::InvalidObservation)?;
+        .map_err(AccountAuthorizationFailure::invalid_observation_with_source)?;
         let event_identity = event
             .identity()
             .map_err(AccountAuthorizationFailure::EventIdentity)?;
@@ -881,7 +1043,7 @@ impl AccountTransitionReceipt {
             || event.capability_identity() != event_grant_identity
             || event.payload() != expected_payload
         {
-            return Err(AccountAuthorizationFailure::InvalidObservation);
+            return Err(AccountAuthorizationFailure::invalid_observation());
         }
         Ok(())
     }
@@ -925,769 +1087,339 @@ pub(crate) fn session_inventory_identity(
     sha256_hex(inputs.join("\u{1e}").as_bytes())
 }
 
-pub(crate) fn authorize_standard_account_transition(
-    _account: &serde_json::Value,
-    _action: &AccountTransitionAction,
-) -> Result<(), AccountAuthorizationFailure> {
-    Ok(())
-}
-
-pub fn reduce_account_transition(
-    current: &AccountAvailability,
-    action: AccountTransitionAction,
-    actor_capability_identity: &str,
-    transition_time: &str,
-) -> Result<AccountTransitionReceipt, AccountAuthorizationFailure> {
-    current.validate()?;
-    if actor_capability_identity.is_empty() || !is_canonical_transition_time(transition_time) {
-        return Err(AccountAuthorizationFailure::InvalidObservation);
-    }
-    let allowed = matches!(
-        (current, current.policy(), &action),
-        (
-            AccountAvailability::Available { .. },
-            AccountStatusPolicy::Normal,
-            &AccountTransitionAction::Deactivate { .. }
-                | &AccountTransitionAction::Suspend
-                | &AccountTransitionAction::Takedown
-                | &AccountTransitionAction::Delete { .. }
-        ) | (
-            AccountAvailability::Unavailable {
-                status: Some(PreservedAccountStatus::Known(
-                    KnownAccountStatus::Deactivated
-                        | KnownAccountStatus::Suspended
-                        | KnownAccountStatus::Takendown
-                )),
-                ..
-            },
-            AccountStatusPolicy::RepositoryRepair | AccountStatusPolicy::Deny,
-            &AccountTransitionAction::Activate
-        ) | (
-            AccountAvailability::Unavailable { .. },
-            _,
-            &AccountTransitionAction::Delete { .. }
-        ) | (_, _, AccountTransitionAction::ExternalObservation { .. })
-    );
-    if !allowed {
-        return Err(AccountAuthorizationFailure::OperationDenied);
-    }
-    let receipt = current.receipt();
-    let did =
-        Did::new(receipt.did()).map_err(|_| AccountAuthorizationFailure::InvalidObservation)?;
-    let next_revision = receipt
-        .observation_revision()
-        .checked_add(1)
-        .ok_or(AccountAuthorizationFailure::InvalidObservation)?;
-    let (active, status) = match &action {
-        AccountTransitionAction::Activate => (true, None),
-        AccountTransitionAction::Deactivate { .. } => (false, Some("deactivated")),
-        AccountTransitionAction::Suspend => (false, Some("suspended")),
-        AccountTransitionAction::Takedown => (false, Some("takendown")),
-        AccountTransitionAction::Delete { .. } => (false, Some("deleted")),
-        AccountTransitionAction::ExternalObservation { active, status } => (
-            *active,
-            status.as_ref().map(PreservedAccountStatus::as_wire),
-        ),
-    };
-    let availability =
-        AccountAvailability::from_wire(&did, receipt.endpoint(), active, status, next_revision)?;
-    let request_bytes = format!(
-        "account-transition-v2\u{1f}{}\u{1f}{action:?}\u{1f}{}\u{1f}{}\u{1f}{}",
-        receipt.identity(),
-        actor_capability_identity,
-        receipt.observation_revision(),
-        transition_time,
-    );
-    Ok(AccountTransitionReceipt {
-        request_identity: sha256_hex(request_bytes.as_bytes())
-            .map_err(AccountAuthorizationFailure::Hash)?,
-        actor_capability_identity: actor_capability_identity.to_owned(),
-        action,
-        previous_availability: current.clone(),
-        previous_observation_revision: receipt.observation_revision(),
-        result_observation_revision: next_revision,
-        transition_time: transition_time.to_owned(),
-        availability,
-        publication: None,
-    })
-}
-
-fn is_canonical_transition_time(value: &str) -> bool {
-    value.len() == 20 && value.ends_with('Z') && neco_atproto_core::Datetime::new(value).is_ok()
-}
-
-pub fn canonical_account_event(
-    did: &Did,
-    availability: &AccountAvailability,
-) -> Result<Vec<u8>, AccountAuthorizationFailure> {
-    availability.validate()?;
-    if availability.receipt().did() != did.as_str() {
-        return Err(AccountAuthorizationFailure::DidMismatch);
-    }
-    let mut map = serde_json::Map::new();
-    map.insert(
-        "$type".to_owned(),
-        serde_json::Value::String("com.atproto.sync.subscribeRepos#account".to_owned()),
-    );
-    map.insert("did".to_owned(), did.as_str().into());
-    map.insert("active".to_owned(), availability.is_available().into());
-    map.insert(
-        "observationRevision".to_owned(),
-        availability.receipt().observation_revision().into(),
-    );
-    if let Some(status) = availability.status() {
-        map.insert("status".to_owned(), status.as_wire().into());
-    }
-    serde_json::to_vec(&serde_json::Value::Object(map))
-        .map_err(|_| AccountAuthorizationFailure::InvalidObservation)
+pub(crate) struct TransitionOutcomeOutput {
+    pub(crate) declaration: crate::account_lifecycle::AccountDeclaration,
+    pub(crate) output: JsonValue,
 }
 
 pub(crate) fn transition_persistent_account(
     core: &mut PdsCore,
     did: &Did,
-    action: AccountTransitionAction,
-    actor_capability_identity: &str,
+    action: crate::account_lifecycle::AccountAction,
+    actor: &crate::account_lifecycle::AccountActor,
+    deletion_token_identity: Option<String>,
     observed_at: &str,
-) -> Result<JsonValue, PdsContextError> {
-    use neco_atproto_sync::{
-        encode_account_event, verify_account_event, PdsEventAuthScope, PdsEventCoverage,
-        PdsEventCursor, PdsEventIdentity, PdsEventNamespace, PdsEventProvenance,
-        PdsSourceGeneration,
-    };
-
+) -> Result<TransitionOutcomeOutput, PdsContextError> {
     let account_bytes = core
         .store
         .get_account_by_did(did.as_str())
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("account loading failed").with_source(error),
+                ServerFailure::new("transition_persistent_account", "account loading failed")
+                    .with_source(error),
             )
         })?
         .ok_or(PdsContextError::NotFound)?;
     let mut value: serde_json::Value = serde_json::from_slice(&account_bytes).map_err(|error| {
         PdsContextError::Internal(
-            ServerFailure::new("account JSON decoding failed").with_source(error),
+            ServerFailure::new(
+                "transition_persistent_account",
+                "account JSON decoding failed",
+            )
+            .with_source(error),
         )
     })?;
-    let current: AccountAvailability =
-        serde_json::from_value(value.get("availability").cloned().ok_or_else(|| {
-            PdsContextError::Internal(ServerFailure::new("availability is absent"))
+    let current_declaration: crate::account_lifecycle::AccountDeclaration =
+        serde_json::from_value(value.get("stateDeclaration").cloned().ok_or_else(|| {
+            PdsContextError::Internal(ServerFailure::new(
+                "transition_persistent_account",
+                "stateDeclaration is absent",
+            ))
         })?)
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("account availability decoding failed").with_source(error),
-            )
-        })?;
-    authorize_standard_account_transition(&value, &action)
-        .map_err(|_| PdsContextError::Forbidden)?;
-    {
-        let persistent = core.repository_store.persistent().map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("repository state lock failed").with_source(error),
-            )
-        })?;
-        let receipts = persistent
-            .all_account_transition_receipts()
-            .map_err(|error| {
-                PdsContextError::Internal(
-                    ServerFailure::new("account transition receipts loading failed")
-                        .with_source(error),
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    "account stateDeclaration decoding failed",
                 )
-            })?;
-        if let Some(previous) = receipts.values().find(|receipt| {
-            receipt.previous_availability().receipt().did() == did.as_str()
-                && receipt.action() == &action
-                && receipt.actor_capability_identity() == actor_capability_identity
-                && receipt.transition_time() == observed_at
-        }) {
-            previous
-                .validate()
-                .map_err(|_| PdsContextError::Forbidden)?;
-            if previous.availability() != &current {
-                return Err(PdsContextError::Forbidden);
-            }
-            let activation_receipt = persistent
-                .get_activation_event_receipt(previous.request_identity())
-                .map_err(|error| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("activation event receipt loading failed")
-                            .with_source(error),
-                    )
-                })?;
-            return Ok(account_transition_output(
-                did,
-                &current,
-                activation_receipt.as_ref(),
-            ));
-        }
-    }
-    let already_applied = matches!(
-        (&action, &current),
-        (
-            &AccountTransitionAction::Activate,
-            AccountAvailability::Available { status: None, .. },
-        ) | (
-            &AccountTransitionAction::Deactivate { .. },
-            AccountAvailability::Unavailable {
-                status: Some(PreservedAccountStatus::Known(
-                    KnownAccountStatus::Deactivated
-                )),
-                ..
-            },
-        ) | (
-            &AccountTransitionAction::Suspend,
-            AccountAvailability::Unavailable {
-                status: Some(PreservedAccountStatus::Known(KnownAccountStatus::Suspended)),
-                ..
-            },
-        ) | (
-            &AccountTransitionAction::Takedown,
-            AccountAvailability::Unavailable {
-                status: Some(PreservedAccountStatus::Known(KnownAccountStatus::Takendown)),
-                ..
-            },
-        ) | (
-            &AccountTransitionAction::Delete { .. },
-            AccountAvailability::Unavailable {
-                status: Some(PreservedAccountStatus::Known(KnownAccountStatus::Deleted)),
-                ..
-            },
-        )
-    );
-    if already_applied {
-        return Err(PdsContextError::Forbidden);
-    }
-    let transition = reduce_account_transition(
-        &current,
-        action.clone(),
-        actor_capability_identity,
+                .with_source(error),
+            )
+        })?;
+    let current =
+        crate::account_lifecycle::derive_availability(&current_declaration).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    "account stateDeclaration validation failed",
+                )
+                .with_source(error),
+            )
+        })?;
+
+    let outcome = crate::account_lifecycle::transition_account(
+        &current_declaration,
+        &action,
+        actor,
         observed_at,
     )
-    .map_err(|_| PdsContextError::Forbidden)?;
-    let next = transition.availability();
-    let account_event_capability_identity = authorize_account_event(&current, next)
-        .map_err(|_| PdsContextError::Forbidden)?
+    .map_err(|err| match err {
+        crate::account_lifecycle::AccountTransitionFailure::Refused(refusal) => {
+            PdsContextError::ForbiddenWithSource(
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    refusal.condition().as_str(),
+                )
+                .with_source(refusal),
+            )
+        }
+        crate::account_lifecycle::AccountTransitionFailure::Authorization(cause) => {
+            PdsContextError::Internal(
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    "account transition authorization failed",
+                )
+                .with_source(cause),
+            )
+        }
+    })?;
+
+    let next_declaration = match outcome {
+        crate::account_lifecycle::AccountTransitionOutcome::Unchanged => {
+            return Ok(TransitionOutcomeOutput {
+                declaration: current_declaration,
+                output: account_transition_output(did, &current, None),
+            });
+        }
+        crate::account_lifecycle::AccountTransitionOutcome::Applied { next, .. } => next,
+    };
+
+    let next =
+        crate::account_lifecycle::derive_availability(&next_declaration).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    "derived account availability failed",
+                )
+                .with_source(error),
+            )
+        })?;
+    let transition = AccountTransitionReceipt::from_declarations(
+        &current_declaration,
+        &next_declaration,
+        action,
+        actor.capability_identity(),
+        deletion_token_identity,
+        observed_at,
+    )
+    .map_err(|error| {
+        PdsContextError::Internal(
+            ServerFailure::new(
+                "transition_persistent_account",
+                "transition request identity failed",
+            )
+            .with_source(error),
+        )
+    })?;
+
+    let account_event_capability_identity = authorize_account_event(&current, &next)
+        .map_err(|err| {
+            PdsContextError::ForbiddenWithSource(
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    "account event authorization failed",
+                )
+                .with_source(err),
+            )
+        })?
         .identity()
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("account event grant identity failed").with_source(error),
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    "account event grant identity failed",
+                )
+                .with_source(error),
             )
         })?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| PdsContextError::Internal(ServerFailure::new("account is not an object")))?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        PdsContextError::Internal(ServerFailure::new(
+            "transition_persistent_account",
+            "account is not an object",
+        ))
+    })?;
+    object.remove("availability");
+    object.remove("lifecycle");
+    object.remove("lifecycleRevision");
+    object.remove("scheduledDeleteAfter");
+    object.remove("credentialsRevoked");
     object.insert(
-        "availability".to_owned(),
-        serde_json::to_value(next).map_err(|error| {
+        "stateDeclaration".to_owned(),
+        serde_json::to_value(&next_declaration).map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("account availability encoding failed").with_source(error),
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    "account stateDeclaration encoding failed",
+                )
+                .with_source(error),
             )
         })?,
     );
-    match &action {
-        AccountTransitionAction::Activate => {
-            object.remove("scheduledDeleteAfter");
-        }
-        AccountTransitionAction::Deactivate { delete_after } => {
-            if let Some(delete_after) = delete_after {
-                object.insert(
-                    "scheduledDeleteAfter".to_owned(),
-                    serde_json::Value::String(delete_after.clone()),
-                );
-            } else {
-                object.remove("scheduledDeleteAfter");
-            }
-        }
-        AccountTransitionAction::Delete { .. } => {
-            object.insert(
-                "credentialsRevoked".to_owned(),
-                serde_json::Value::Bool(true),
-            );
-            object.remove("scheduledDeleteAfter");
-        }
-        _ => {}
-    }
-    let lifecycle_revision = object
-        .get("lifecycleRevision")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|revision| revision.checked_add(1))
-        .ok_or_else(|| {
-            PdsContextError::Internal(ServerFailure::new("lifecycle revision is invalid"))
-        })?;
-    object.insert(
-        "lifecycle".to_owned(),
-        serde_json::Value::String(
-            if matches!(&action, AccountTransitionAction::Activate) {
-                "EmbeddedPdsActive"
-            } else {
-                "EmbeddedPdsInactive"
-            }
-            .to_owned(),
-        ),
-    );
-    object.insert("lifecycleRevision".to_owned(), lifecycle_revision.into());
+    let lifecycle_revision = next_declaration.lifecycle_revision;
     let next_account_bytes = serde_json::to_vec(&value).map_err(|error| {
         PdsContextError::Internal(
-            ServerFailure::new("account JSON encoding failed").with_source(error),
+            ServerFailure::new(
+                "transition_persistent_account",
+                "account JSON encoding failed",
+            )
+            .with_source(error),
         )
     })?;
 
-    let mut repository_store = core.repository_store.clone();
-    let persistent = repository_store.persistent().map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("repository state lock failed").with_source(error),
-        )
-    })?;
-    let sequence = persistent.last_event_seq().map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event sequence reading failed").with_source(error),
-        )
-    })? + 1;
-    let account_sequence = if matches!(&action, AccountTransitionAction::Activate) {
-        sequence + 1
-    } else {
-        sequence
-    };
     let sequenced_at = neco_atproto_sync::producer::sequence_time().map_err(|cause| {
         PdsContextError::Internal(
-            ServerFailure::new("event sequencing clock failed").with_source(cause),
-        )
-    })?;
-    let saved_receipt = persistent
-        .get_did_document_receipt(did.as_str())
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("authority receipt loading failed").with_source(error),
+            ServerFailure::new(
+                "transition_persistent_account",
+                "event sequencing clock failed",
             )
-        })?
-        .ok_or_else(|| {
-            PdsContextError::Internal(ServerFailure::new("authority receipt is absent"))
-        })?;
-    let generation_identity = persistent.event_generation_identity().map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event generation reading failed").with_source(error),
+            .with_source(cause),
         )
     })?;
-    drop(persistent);
-    let mut authority: serde_json::Value =
-        serde_json::from_slice(&saved_receipt).map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("authority receipt JSON decoding failed").with_source(error),
-            )
-        })?;
-    let document_revision = authority
-        .get("documentRevision")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            PdsContextError::Internal(ServerFailure::new("DID document revision is absent"))
-        })?
-        .to_owned();
-    let authority_object = authority.as_object_mut().ok_or_else(|| {
-        PdsContextError::Internal(ServerFailure::new("authority receipt is invalid"))
-    })?;
-    authority_object.insert(
-        "accountObservationRevision".to_owned(),
-        next.receipt().observation_revision().into(),
-    );
-    authority_object.insert("lifecycleRevision".to_owned(), lifecycle_revision.into());
-    let authority_receipt = serde_json::to_vec(&authority).map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("authority receipt JSON encoding failed").with_source(error),
-        )
-    })?;
-
-    let payload = encode_account_event(
-        account_sequence,
-        did,
-        &sequenced_at,
-        next.is_available(),
-        next.status().map(PreservedAccountStatus::as_wire),
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("account event encoding failed").with_source(error),
-        )
-    })?;
-    let payload_cid = cid_multibase(neco_cid::Codec::Raw, &payload).map_err(
-        crate::content_hash::internal("account event CID computation failed"),
-    )?;
-    let source_identity = format!("{}|{}", core.server_did.as_str(), core.pds_endpoint);
-    let namespace = PdsEventNamespace::new(
-        core.server_did.as_str().to_owned(),
-        core.pds_endpoint.clone(),
-        "com.atproto.sync.subscribeRepos".to_owned(),
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("account event source identity is invalid").with_source(error),
-        )
-    })?;
-    let provenance = PdsEventProvenance::new(
-        generation_identity.clone(),
-        account_sequence,
-        payload_cid,
-        "#account".to_owned(),
-        next.receipt().observation_revision().to_string(),
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("account event identity is invalid").with_source(error),
-        )
-    })?;
-    let identity = PdsEventIdentity::new(namespace.clone(), provenance);
-    let generation = PdsSourceGeneration::new(
-        source_identity.clone(),
-        generation_identity.clone(),
-        "persistent-store-open-v1".to_owned(),
-        1,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("event generation is invalid").with_source(error),
-        )
-    })?;
-    let cursor = PdsEventCursor::new(
-        namespace.clone(),
-        generation_identity.clone(),
-        account_sequence,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("account event cursor is invalid").with_source(error),
-        )
-    })?;
-    let auth_scope = PdsEventAuthScope::PublicSync {
-        capability_identity: account_event_capability_identity.clone(),
-        declaration_revision: 1,
-    };
-    let coverage = PdsEventCoverage::new(
-        source_identity.clone(),
-        generation_identity.clone(),
-        vec![did.as_str().to_owned()],
-        vec!["#account".to_owned()],
-        auth_scope.clone(),
-        1024,
-        account_sequence,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("account event coverage is invalid").with_source(error),
-        )
-    })?;
-    let (account_receipt, witness) = verify_account_event(
-        &identity,
-        did.as_str(),
-        next.receipt().observation_revision(),
-        &payload,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("account event verification failed").with_source(error),
-        )
-    })?;
-    let account_event = crate::persistent_state::DurableEvent::new_account(
-        identity,
-        generation.clone(),
-        cursor,
-        sequenced_at.clone(),
-        next.receipt().observation_revision().to_string(),
-        payload.clone(),
-        account_receipt,
-        witness,
-        coverage,
-        auth_scope.clone(),
-        account_event_capability_identity,
-    )
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("durable account event is invalid").with_source(error),
-        )
-    })?;
-    let mut events = vec![account_event];
-    if matches!(&action, AccountTransitionAction::Activate) {
-        let public_sync_identity = authorize_public_sync(did, next, true, lifecycle_revision)
-            .map_err(|_| PdsContextError::Forbidden)?
+    let account_handle = core
+        .load_account(did.as_str())?
+        .ok_or(PdsContextError::NotFound)?
+        .handle;
+    let is_activating = !current.is_available() && next.is_available();
+    let activation_commit = if is_activating {
+        let public_sync_identity = authorize_public_sync(did, &next, true, lifecycle_revision)
+            .map_err(|err| {
+                PdsContextError::ForbiddenWithSource(
+                    ServerFailure::new(
+                        "transition_persistent_account",
+                        "public sync authorization failed",
+                    )
+                    .with_source(err),
+                )
+            })?
             .identity()
             .map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("public sync grant identity failed").with_source(error),
+                    ServerFailure::new(
+                        "transition_persistent_account",
+                        "public sync grant identity failed",
+                    )
+                    .with_source(error),
                 )
             })?;
-        let public_sync_auth_scope = PdsEventAuthScope::PublicSync {
-            capability_identity: public_sync_identity.clone(),
-            declaration_revision: 1,
-        };
-        let account_handle = core
-            .load_account(did.as_str())?
-            .map(|account| account.handle);
-        let identity_payload = neco_atproto_sync::encode_identity_event(
-            sequence,
-            did,
-            &sequenced_at,
-            account_handle.as_ref(),
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("identity event encoding failed").with_source(error),
-            )
-        })?;
-        let identity_payload_cid = cid_multibase(neco_cid::Codec::Raw, &identity_payload).map_err(
-            crate::content_hash::internal("identity event CID computation failed"),
-        )?;
-        let identity_provenance = PdsEventProvenance::new(
-            generation_identity.clone(),
-            sequence,
-            identity_payload_cid,
-            "#identity".to_owned(),
-            document_revision.clone(),
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("identity event identity is invalid").with_source(error),
-            )
-        })?;
-        let identity_identity = PdsEventIdentity::new(namespace.clone(), identity_provenance);
-        let identity_cursor =
-            PdsEventCursor::new(namespace.clone(), generation_identity.clone(), sequence).map_err(
-                |error| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("identity event cursor is invalid").with_source(error),
-                    )
-                },
-            )?;
-        let identity_coverage = PdsEventCoverage::new(
-            source_identity.clone(),
-            generation_identity.clone(),
-            vec![did.as_str().to_owned()],
-            vec!["#identity".to_owned()],
-            public_sync_auth_scope.clone(),
-            1024,
-            sequence,
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("identity event coverage is invalid").with_source(error),
-            )
-        })?;
-        let (identity_receipt, identity_witness) = neco_atproto_sync::verify_identity_event(
-            &identity_identity,
-            did.as_str(),
-            &document_revision,
-            &identity_payload,
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("identity event verification failed").with_source(error),
-            )
-        })?;
-        let identity_event = crate::persistent_state::DurableEvent::new_identity(
-            identity_identity,
-            generation.clone(),
-            identity_cursor,
-            sequenced_at.clone(),
-            document_revision,
-            identity_payload,
-            identity_receipt,
-            identity_witness,
-            identity_coverage,
-            public_sync_auth_scope.clone(),
-            public_sync_identity.clone(),
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("durable identity event is invalid").with_source(error),
-            )
-        })?;
-
-        let commit_sequence = account_sequence + 1;
         let entry = core.repo(did).ok_or_else(|| {
-            PdsContextError::Unavailable(ServerFailure::new("activation repository is absent"))
+            PdsContextError::Unavailable(ServerFailure::new(
+                "transition_persistent_account",
+                "activation repository is absent",
+            ))
         })?;
         let manager = entry.state.commit_manager();
         let (commit_cid, commit) = manager.head().ok_or_else(|| {
-            PdsContextError::Unavailable(ServerFailure::new("activation repository head is absent"))
+            PdsContextError::Unavailable(ServerFailure::new(
+                "transition_persistent_account",
+                "activation repository head is absent",
+            ))
         })?;
-        let commit_payload =
-            neco_atproto_repo::build_diff_car(manager.store(), commit.prev(), commit_cid).map_err(
-                |error| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("activation event construction failed")
-                            .with_source(error),
+        let payload = neco_atproto_repo::build_diff_car(manager.store(), commit.prev(), commit_cid)
+            .map_err(|error| {
+                PdsContextError::Internal(
+                    ServerFailure::new(
+                        "transition_persistent_account",
+                        "activation event construction failed",
                     )
-                },
-            )?;
-        let commit_payload_cid = cid_multibase(neco_cid::Codec::Raw, &commit_payload).map_err(
-            crate::content_hash::internal("commit event CID computation failed"),
-        )?;
-        let commit_provenance = PdsEventProvenance::new(
-            generation_identity.clone(),
-            commit_sequence,
-            commit_payload_cid,
-            "#commit".to_owned(),
-            commit.rev().as_str().to_owned(),
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("commit event identity is invalid").with_source(error),
-            )
-        })?;
-        let commit_identity = PdsEventIdentity::new(namespace.clone(), commit_provenance);
-        let commit_cursor =
-            PdsEventCursor::new(namespace, generation_identity.clone(), commit_sequence).map_err(
-                |error| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("commit event cursor is invalid").with_source(error),
+                    .with_source(error),
+                )
+            })?;
+        let ops = crate::repo_ops::derive_repository_ops(manager.store(), commit.prev(), commit)
+            .map_err(|cause| {
+                PdsContextError::Internal(
+                    ServerFailure::new(
+                        "transition_persistent_account",
+                        "repository operation derivation failed",
                     )
-                },
-            )?;
-        let commit_coverage = PdsEventCoverage::new(
-            source_identity,
-            generation_identity,
-            vec![did.as_str().to_owned()],
-            vec!["#commit".to_owned()],
-            public_sync_auth_scope.clone(),
-            1024,
-            commit_sequence,
+                    .with_source(cause),
+                )
+            })?;
+        Some(
+            crate::write_transaction::repository::AccountActivationCommitDraft {
+                public_sync_capability_identity: public_sync_identity,
+                revision: commit.rev().as_str().to_owned(),
+                payload,
+                ops,
+                commit_cid: commit_cid.clone(),
+                previous_commit_cid: commit.prev().cloned(),
+            },
         )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("commit event coverage is invalid").with_source(error),
-            )
-        })?;
-        let (commit_receipt, commit_witness) = neco_atproto_sync::verify_repository_event(
-            manager.store(),
-            &commit_identity,
-            commit_cid,
-            commit.prev(),
-            &commit_payload,
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("commit event verification failed").with_source(error),
-            )
-        })?;
-        let commit_ops =
-            crate::repo_ops::derive_repository_ops(manager.store(), commit.prev(), commit)
-                .map_err(|cause| {
-                    PdsContextError::Internal(
-                        ServerFailure::new("repository operation derivation failed")
-                            .with_source(cause),
-                    )
-                })?;
-        let commit_event = crate::persistent_state::DurableEvent::new(
-            commit_identity,
-            generation,
-            commit_cursor,
-            sequenced_at.clone(),
-            "#commit".to_owned(),
-            commit.rev().as_str().to_owned(),
-            commit_payload,
-            commit_ops,
-            commit_receipt,
-            commit_witness,
-            commit_coverage,
-            public_sync_auth_scope,
-            public_sync_identity,
-        )
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("durable commit event is invalid").with_source(error),
-            )
-        })?;
-        events = vec![identity_event, events.remove(0), commit_event];
-    }
-    let revoked_sessions = if matches!(&action, AccountTransitionAction::Delete { .. }) {
-        let persistent = repository_store.persistent().map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("repository state lock failed").with_source(error),
-            )
-        })?;
-        persistent.sessions_for_did(did.as_str()).map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("session inventory loading failed").with_source(error),
-            )
-        })?
     } else {
-        std::collections::BTreeMap::new()
+        None
     };
-    let (revoked_oauth_tokens, revoked_oauth_auth_codes) = if matches!(
-        &action,
-        AccountTransitionAction::Deactivate { .. }
-            | AccountTransitionAction::Suspend
-            | AccountTransitionAction::Takedown
-            | AccountTransitionAction::Delete { .. }
-            | AccountTransitionAction::ExternalObservation { active: false, .. }
-    ) {
-        let persistent = repository_store.persistent().map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("repository state lock failed").with_source(error),
-            )
-        })?;
-        crate::oauth::service::collect_oauth_keys_for_did(
-            persistent.metadata().as_ref(),
-            did.as_str(),
-        )
+    let next_availability = next.clone();
+    let observation_revision = next_availability.receipt().observation_revision();
+    let intent = crate::write_transaction::repository::AccountTransitionIntent {
+        did: did.clone(),
+        handle: account_handle,
+        receipt: transition,
+        account_bytes: next_account_bytes,
+        account_observation_revision: observation_revision,
+        lifecycle_revision,
+        server_did: core.server_did.clone(),
+        pds_endpoint: core.pds_endpoint.clone(),
+        sequenced_at,
+        account_event_capability_identity,
+        activation_commit,
+    };
+    let outcome = core
+        .store
+        .repository()
+        .publish_account_transition(intent)
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("OAuth credential inventory loading failed").with_source(error),
-            )
-        })?
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let journal = crate::persistent_state::AccountTransitionJournal::new(
-        transition.clone(),
-        did.as_str().to_owned(),
-        next_account_bytes,
-        authority_receipt,
-        events.clone(),
-        revoked_sessions,
-    )
-    .and_then(|journal| journal.with_revoked_oauth(revoked_oauth_tokens, revoked_oauth_auth_codes))
-    .map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("account journal construction failed").with_source(error),
-        )
-    })?;
-    let activation_receipt = journal.activation_receipt().cloned();
-    repository_store
-        .publish_account_transition(journal)
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("account publication failed").with_source(error),
+                ServerFailure::new(
+                    "transition_persistent_account",
+                    "account publication failed",
+                )
+                .with_source(error),
             )
         })?;
     if let Some(bus) = &core.event_bus {
-        for event in &events {
+        for event in &outcome.events {
             let frame = crate::firehose::durable_event_frames_since(
                 std::slice::from_ref(event),
                 event.cursor() - 1,
             )
             .map_err(|cause| {
                 PdsContextError::Internal(
-                    ServerFailure::new("durable event frame encoding failed").with_source(cause),
+                    ServerFailure::new(
+                        "transition_persistent_account",
+                        "durable event frame encoding failed",
+                    )
+                    .with_source(cause),
                 )
             })?
             .into_iter()
             .next()
             .ok_or_else(|| {
-                PdsContextError::Internal(ServerFailure::new("durable event frame is absent"))
+                PdsContextError::Internal(ServerFailure::new(
+                    "transition_persistent_account",
+                    "durable event frame is absent",
+                ))
             })?;
             bus.publish_durable(frame).map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("durable event publication failed").with_source(error),
+                    ServerFailure::new(
+                        "transition_persistent_account",
+                        "durable event publication failed",
+                    )
+                    .with_source(error),
                 )
             })?;
         }
     }
-    Ok(account_transition_output(
-        did,
-        next,
-        activation_receipt.as_ref(),
-    ))
+    Ok(TransitionOutcomeOutput {
+        declaration: next_declaration,
+        output: account_transition_output(
+            did,
+            &next_availability,
+            outcome.activation_receipt.as_ref(),
+        ),
+    })
 }
 
-pub trait AccountLifecycleAdministrationPort {
+#[cfg(test)]
+pub(crate) trait AccountLifecycleAdministrationPort {
     fn activate(
         &mut self,
         did: &Did,
@@ -1708,21 +1440,14 @@ pub trait AccountLifecycleAdministrationPort {
         capability_identity: &str,
         observed_at: &str,
     ) -> Result<(), PdsContextError>;
-
-    fn observe(
-        &mut self,
-        did: &Did,
-        active: bool,
-        status: Option<&str>,
-        capability_identity: &str,
-        observed_at: &str,
-    ) -> Result<(), PdsContextError>;
 }
 
+#[cfg(test)]
 pub(crate) struct PersistentAccountLifecycleAdministration<'a> {
     core: &'a mut PdsCore,
 }
 
+#[cfg(test)]
 pub(crate) fn account_lifecycle_administration(
     core: &mut PdsCore,
 ) -> PersistentAccountLifecycleAdministration<'_> {
@@ -1730,15 +1455,14 @@ pub(crate) fn account_lifecycle_administration(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AccountAdministrationCommand {
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) enum AccountAdministrationCommand {
     Suspend,
     Takedown,
-    Observe {
-        active: bool,
-        status: Option<String>,
-    },
 }
 
+#[cfg(test)]
 impl AccountLifecycleAdministrationPort for PersistentAccountLifecycleAdministration<'_> {
     fn activate(
         &mut self,
@@ -1746,35 +1470,68 @@ impl AccountLifecycleAdministrationPort for PersistentAccountLifecycleAdministra
         capability_identity: &str,
         observed_at: &str,
     ) -> Result<crate::persistent_state::ActivationEventReceipt, PdsContextError> {
-        let output = transition_persistent_account(
+        let actor = crate::account_lifecycle::AccountActor::Administrator {
+            identity: capability_identity.to_owned(),
+        };
+        let result = transition_persistent_account(
             self.core,
             did,
-            AccountTransitionAction::Activate,
-            capability_identity,
+            crate::account_lifecycle::AccountAction::Activate,
+            &actor,
+            None,
             observed_at,
         )?;
-        let transition_identity = output
+        let transition_identity = result
+            .output
             .get("activationEventReceipt")
             .and_then(|value| value.get("transitionRequestIdentity"))
             .and_then(JsonValue::as_str)
             .ok_or_else(|| {
-                PdsContextError::Internal(ServerFailure::new("activation event receipt is absent"))
+                PdsContextError::Internal(ServerFailure::new(
+                    "activate",
+                    "activation event receipt is absent",
+                ))
             })?;
-        let persistent = self.core.repository_store.persistent().map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("repository state lock failed").with_source(error),
-            )
-        })?;
-        persistent
-            .get_activation_event_receipt(transition_identity)
+        self.core
+            .store
+            .read(|view| {
+                view.get_kv(
+                    crate::storage_ports::TABLE_ACTIVATION_EVENT_RECEIPTS,
+                    transition_identity,
+                )
+                .map_err(|error| {
+                    PdsContextError::Internal(
+                        ServerFailure::new("activate", "activation event receipt reading failed")
+                            .with_source(error),
+                    )
+                })?
+                .map(|bytes| {
+                    serde_json::from_slice::<crate::persistent_state::ActivationEventReceipt>(
+                        &bytes,
+                    )
+                    .map_err(|error| {
+                        PdsContextError::Internal(
+                            ServerFailure::new(
+                                "activate",
+                                "activation event receipt decoding failed",
+                            )
+                            .with_source(error),
+                        )
+                    })
+                })
+                .transpose()
+            })
             .map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("activation event receipt reading failed")
+                    ServerFailure::new("activate", "repository state lock failed")
                         .with_source(error),
                 )
-            })?
+            })??
             .ok_or_else(|| {
-                PdsContextError::Internal(ServerFailure::new("activation event receipt is absent"))
+                PdsContextError::Internal(ServerFailure::new(
+                    "activate",
+                    "activation event receipt is absent",
+                ))
             })
     }
 
@@ -1784,11 +1541,15 @@ impl AccountLifecycleAdministrationPort for PersistentAccountLifecycleAdministra
         capability_identity: &str,
         observed_at: &str,
     ) -> Result<(), PdsContextError> {
+        let actor = crate::account_lifecycle::AccountActor::Administrator {
+            identity: capability_identity.to_owned(),
+        };
         transition_persistent_account(
             self.core,
             did,
-            AccountTransitionAction::Suspend,
-            capability_identity,
+            crate::account_lifecycle::AccountAction::Suspend,
+            &actor,
+            None,
             observed_at,
         )?;
         Ok(())
@@ -1800,37 +1561,15 @@ impl AccountLifecycleAdministrationPort for PersistentAccountLifecycleAdministra
         capability_identity: &str,
         observed_at: &str,
     ) -> Result<(), PdsContextError> {
+        let actor = crate::account_lifecycle::AccountActor::Administrator {
+            identity: capability_identity.to_owned(),
+        };
         transition_persistent_account(
             self.core,
             did,
-            AccountTransitionAction::Takedown,
-            capability_identity,
-            observed_at,
-        )?;
-        Ok(())
-    }
-
-    fn observe(
-        &mut self,
-        did: &Did,
-        active: bool,
-        status: Option<&str>,
-        capability_identity: &str,
-        observed_at: &str,
-    ) -> Result<(), PdsContextError> {
-        let status = status
-            .map(PreservedAccountStatus::from_wire)
-            .transpose()
-            .map_err(|cause| {
-                PdsContextError::InvalidRequest(
-                    ServerFailure::new("invalid account status").with_source(cause),
-                )
-            })?;
-        transition_persistent_account(
-            self.core,
-            did,
-            AccountTransitionAction::ExternalObservation { active, status },
-            capability_identity,
+            crate::account_lifecycle::AccountAction::Takedown { reference: None },
+            &actor,
+            None,
             observed_at,
         )?;
         Ok(())
@@ -1853,7 +1592,7 @@ fn availability_json(did: &Did, availability: &AccountAvailability) -> JsonValue
         ),
         (
             "observationRevision".to_owned(),
-            JsonValue::Num((availability.receipt().observation_revision()).into()),
+            JsonValue::Int((availability.receipt().observation_revision()).into()),
         ),
     ])
 }
@@ -1876,9 +1615,15 @@ fn extract_handle_from_input(input: &JsonValue) -> Result<String, PdsContextErro
         JsonValue::Obj(_) => input
             .get("handle")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("handle required")))
+            .ok_or_else(|| {
+                PdsContextError::InvalidRequest(ServerFailure::new(
+                    "extract_handle_from_input",
+                    "handle required",
+                ))
+            })
             .map(|s| s.to_owned()),
         _ => Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "extract_handle_from_input",
             "handle required",
         ))),
     }
@@ -1888,7 +1633,7 @@ fn extract_validated_handle_from_input(input: &JsonValue) -> Result<Handle, PdsC
     match input {
         JsonValue::Str(s) => Handle::new(s).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid handle")
+                ServerFailure::new("extract_validated_handle_from_input", "invalid handle")
                     .with_subject(cause.input())
                     .with_source(cause),
             )
@@ -1898,17 +1643,21 @@ fn extract_validated_handle_from_input(input: &JsonValue) -> Result<Handle, PdsC
                 .get("validated-handle")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
-                    PdsContextError::InvalidRequest(ServerFailure::new("validated-handle required"))
+                    PdsContextError::InvalidRequest(ServerFailure::new(
+                        "extract_validated_handle_from_input",
+                        "validated-handle required",
+                    ))
                 })?;
             Handle::new(s).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("invalid handle")
+                    ServerFailure::new("extract_validated_handle_from_input", "invalid handle")
                         .with_subject(cause.input())
                         .with_source(cause),
                 )
             })
         }
         _ => Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "extract_validated_handle_from_input",
             "handle required",
         ))),
     }
@@ -1918,7 +1667,7 @@ fn extract_unique_handle_from_input(input: &JsonValue) -> Result<Handle, PdsCont
     match input {
         JsonValue::Str(s) => Handle::new(s).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid handle")
+                ServerFailure::new("extract_unique_handle_from_input", "invalid handle")
                     .with_subject(cause.input())
                     .with_source(cause),
             )
@@ -1928,17 +1677,21 @@ fn extract_unique_handle_from_input(input: &JsonValue) -> Result<Handle, PdsCont
                 .get("unique-handle")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
-                    PdsContextError::InvalidRequest(ServerFailure::new("unique-handle required"))
+                    PdsContextError::InvalidRequest(ServerFailure::new(
+                        "extract_unique_handle_from_input",
+                        "unique-handle required",
+                    ))
                 })?;
             Handle::new(s).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("invalid handle")
+                    ServerFailure::new("extract_unique_handle_from_input", "invalid handle")
                         .with_subject(cause.input())
                         .with_source(cause),
                 )
             })
         }
         _ => Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "extract_unique_handle_from_input",
             "handle required",
         ))),
     }
@@ -1950,9 +1703,15 @@ fn extract_password_from_input(input: &JsonValue) -> Result<String, PdsContextEr
         JsonValue::Obj(_) => input
             .get("password")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("password required")))
+            .ok_or_else(|| {
+                PdsContextError::InvalidRequest(ServerFailure::new(
+                    "extract_password_from_input",
+                    "password required",
+                ))
+            })
             .map(|s| s.to_owned()),
         _ => Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "extract_password_from_input",
             "password required",
         ))),
     }
@@ -1964,9 +1723,15 @@ fn extract_did_str_from_input(input: &JsonValue) -> Result<String, PdsContextErr
         JsonValue::Obj(_) => input
             .get("did")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("did required")))
+            .ok_or_else(|| {
+                PdsContextError::InvalidRequest(ServerFailure::new(
+                    "extract_did_str_from_input",
+                    "did required",
+                ))
+            })
             .map(|s| s.to_owned()),
         _ => Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "extract_did_str_from_input",
             "did required",
         ))),
     }
@@ -1977,10 +1742,23 @@ fn lookup_account_by_identifier(
     identifier: &str,
 ) -> Result<crate::core::Account, PdsContextError> {
     let account = if identifier.starts_with("did:") {
-        let did = Did::new(identifier.to_owned()).map_err(|_| PdsContextError::Unauthorized)?;
+        let did = Did::new(identifier.to_owned()).map_err(|err| {
+            PdsContextError::UnauthorizedWithSource(
+                ServerFailure::new("lookup_account_by_identifier", "identifier DID is invalid")
+                    .with_source(err),
+            )
+        })?;
         core.load_account(did.as_str())?
     } else {
-        let handle = Handle::new(identifier).map_err(|_| PdsContextError::Unauthorized)?;
+        let handle = Handle::new(identifier).map_err(|err| {
+            PdsContextError::UnauthorizedWithSource(
+                ServerFailure::new(
+                    "lookup_account_by_identifier",
+                    "identifier handle is invalid",
+                )
+                .with_source(err),
+            )
+        })?;
         core.load_account_by_handle(handle.as_str())?
     };
     account.ok_or(PdsContextError::Unauthorized)
@@ -1993,7 +1771,7 @@ pub(crate) fn validate_handle(
     let handle = extract_handle_from_input(&input)?;
     let validated = Handle::new(&handle).map_err(|cause| {
         PdsContextError::InvalidRequest(
-            ServerFailure::new("invalid handle")
+            ServerFailure::new("validate_handle", "invalid handle")
                 .with_subject(cause.input())
                 .with_source(cause),
         )
@@ -2006,7 +1784,7 @@ pub(crate) fn store_preferences(
     did: &Did,
     preferences: JsonValue,
 ) -> Result<(), PdsContextError> {
-    core.preferences.put(did, preferences)
+    crate::preferences::put(&core.store, did, preferences)
 }
 
 pub(crate) fn check_handle_uniqueness(
@@ -2019,23 +1797,65 @@ pub(crate) fn check_handle_uniqueness(
         .resolve_handle(handle.as_str())
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("handle uniqueness check failed").with_source(error),
+                ServerFailure::new("check_handle_uniqueness", "handle uniqueness check failed")
+                    .with_source(error),
             )
         })?;
     if !existing.is_empty() {
         return Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "check_handle_uniqueness",
             "handle already taken",
         )));
     }
     Ok(JsonValue::Str(handle.as_str().to_owned()))
 }
 
+#[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) fn generate_did(
     core: &mut PdsCore,
     input: JsonValue,
 ) -> Result<JsonValue, PdsContextError> {
     let handle = extract_unique_handle_from_input(&input)?;
-    let did = core.generate_plc_did(&handle)?;
+    let password_hash = input
+        .get("password-hash")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let email = input
+        .get("email")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let invite_code = input
+        .get("inviteCode")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let env = core.plc_genesis_env()?;
+    let mut prepared = crate::core::prepare_plc_genesis_with_hash(
+        &env,
+        &handle,
+        password_hash,
+        email,
+        invite_code,
+    )?;
+    match crate::core::submit_plc_genesis(&env, &mut prepared, false)? {
+        crate::core::SubmitPlcGenesisOutcome::Ready => {}
+        crate::core::SubmitPlcGenesisOutcome::PermanentlyRejected { did, status, .. } => {
+            return Err(PdsContextError::Internal(
+                ServerFailure::new("generate_did", "PLC genesis rejected by directory")
+                    .with_subject(format!("{} (status {status})", did.as_str())),
+            ));
+        }
+    }
+    let did = prepared.did.clone();
+    core.pending_account_keys.insert(
+        did.as_str().to_owned(),
+        crate::core::PendingAccountRepositoryKey {
+            prepared: prepared.prepared,
+            document: prepared.document,
+            durable_genesis: true,
+            intent: Some(prepared.intent),
+        },
+    );
     Ok(JsonValue::Str(did.as_str().to_owned()))
 }
 
@@ -2043,6 +1863,7 @@ pub(crate) fn hash(_core: &mut PdsCore, input: JsonValue) -> Result<JsonValue, P
     let password = extract_password_from_input(&input)?;
     if password.is_empty() {
         return Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "hash",
             "password required",
         )));
     }
@@ -2052,120 +1873,84 @@ pub(crate) fn hash(_core: &mut PdsCore, input: JsonValue) -> Result<JsonValue, P
     )))
 }
 
-pub(crate) fn store_account(
-    core: &mut PdsCore,
-    input: &JsonValue,
-) -> Result<JsonValue, PdsContextError> {
-    let did_str = input
-        .get("did")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("did required")))?
-        .to_owned();
-    let handle_str = input
-        .get("unique-handle")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            PdsContextError::InvalidRequest(ServerFailure::new("unique-handle required"))
-        })?
-        .to_owned();
-    let password_hash = input
-        .get("password-hash")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            PdsContextError::InvalidRequest(ServerFailure::new("password-hash required"))
-        })?
-        .to_owned();
-    let email = input
-        .get("email")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_owned());
-    let invite_code = input
-        .get("inviteCode")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let did = Did::new(did_str.clone()).map_err(|cause| {
-        PdsContextError::InvalidRequest(
-            ServerFailure::new("invalid did")
-                .with_subject(cause.input())
-                .with_source(cause),
-        )
-    })?;
-    let handle = Handle::new(&handle_str).map_err(|cause| {
-        PdsContextError::InvalidRequest(
-            ServerFailure::new("invalid handle")
-                .with_subject(cause.input())
-                .with_source(cause),
-        )
-    })?;
-    if core
-        .store
-        .get_account_by_did(did.as_str())
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("account lookup failed").with_source(error),
-            )
-        })?
-        .is_some()
-    {
-        return Err(PdsContextError::InvalidRequest(ServerFailure::new(
-            "account already exists",
-        )));
-    }
-    if !core
-        .store
-        .resolve_handle(handle.as_str())
-        .map_err(|error| {
-            PdsContextError::Internal(ServerFailure::new("handle lookup failed").with_source(error))
-        })?
-        .is_empty()
-    {
-        return Err(PdsContextError::InvalidRequest(ServerFailure::new(
-            "handle already taken",
-        )));
-    }
-    let pending = core
-        .pending_account_keys
-        .remove(did.as_str())
-        .ok_or_else(|| {
-            PdsContextError::Internal(ServerFailure::new(
-                "prepared repository key is absent for account",
-            ))
-        })?;
+#[allow(clippy::too_many_arguments)]
+#[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) fn commit_prepared_account(
+    store: &crate::store_adapter::PdsStoreAdapter,
+    repository_signing: &crate::signing::RepositorySigningService,
+    server_did: &Did,
+    pds_endpoint: &str,
+    did: &Did,
+    handle: &Handle,
+    email: Option<String>,
+    password_hash: String,
+    prepared: crate::signing::PreparedRepositoryKey,
+    document: neco_atproto_identity::types::DidDocument,
+    durable_genesis: bool,
+    already_key_bound: bool,
+    manager: neco_atproto_repo::CommitManager<crate::core::RepoBlockStore>,
+    invite_settlement: crate::write_transaction::InviteSettlement,
+    creation_intent_id: Option<&str>,
+) -> Result<crate::account_creation::CreatedRepository, PdsContextError> {
     let hosted = true;
-    let availability =
-        AccountAvailability::from_wire(&did, core.pds_endpoint.clone(), true, None, 1).map_err(
-            |error| {
+    let state_declaration =
+        crate::account_lifecycle::AccountDeclaration::initial(did.clone(), pds_endpoint.to_owned())
+            .map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("account availability admission failed").with_source(error),
+                    ServerFailure::new("store_account", "account declaration admission failed")
+                        .with_source(error),
                 )
-            },
-        )?;
-    let lifecycle_revision = 1;
-    let receipt = match core.repository_signing.bind_created_account_key(
-        &pending.prepared,
-        &did,
-        pending.document.raw(),
+            })?;
+    let availability =
+        crate::account_lifecycle::derive_availability(&state_declaration).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("store_account", "account availability derivation failed")
+                    .with_source(error),
+            )
+        })?;
+    let lifecycle_revision = state_declaration.lifecycle_revision;
+    let document_raw =
+        crate::contracts::encode_exact_to_serde_value(document.raw()).map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("store_account", "DID document conversion failed")
+                    .with_source(error),
+            )
+        })?;
+    let receipt = match repository_signing.bind_created_account_key(
+        &prepared,
+        did,
+        &document_raw,
         availability.receipt().observation_revision(),
         lifecycle_revision,
     ) {
         Ok(receipt) => receipt,
         Err(error) => {
             return Err(PdsContextError::Internal(
-                ServerFailure::new("repository key binding failed").with_source(error),
+                ServerFailure::new("store_account", "repository key binding failed")
+                    .with_source(error),
             ));
         }
     };
-    if pending.durable_genesis {
+    if durable_genesis && !already_key_bound {
         crate::core::crash_account_creation_at("BindBeforeStage");
-        core.store
-            .advance_pending_plc_genesis(
-                handle.as_str(),
-                crate::persistent_state::PlcGenesisStage::KeyBound,
-                Some(receipt.key_identity.clone()),
+        store
+            .transact(
+                crate::write_transaction::Operation::PlcGenesis,
+                crate::write_transaction::TransactionTarget::Handle(handle.clone()),
+                |view| {
+                    crate::write_transaction::decide_advance_pending_plc_genesis(
+                        view,
+                        &crate::write_transaction::AdvancePendingPlcGenesisIntent {
+                            handle: handle.as_str().to_owned(),
+                            stage: crate::persistent_state::PlcGenesisStage::KeyBound,
+                            bound_key_identity: Some(receipt.key_identity.clone()),
+                        },
+                    )
+                },
             )
             .map_err(|error| {
                 PdsContextError::Internal(
-                    ServerFailure::new("bound repository key persistence failed")
+                    ServerFailure::new("store_account", "bound repository key persistence failed")
                         .with_source(error),
                 )
             })?;
@@ -2175,10 +1960,311 @@ pub(crate) fn store_account(
         Ok(bytes) => bytes,
         Err(error) => {
             return Err(PdsContextError::Internal(
-                ServerFailure::new("account authority receipt encoding failed").with_source(error),
+                ServerFailure::new("store_account", "account authority receipt encoding failed")
+                    .with_source(error),
             ));
         }
     };
+    let indexed_at = crate::http::rfc3339_now().map_err(PdsContextError::Internal)?;
+    let account_bytes = serde_json::to_vec(&serde_json::json!({
+        "did": did.as_str(),
+        "handle": handle.as_str(),
+        "email": email,
+        "passwordHash": password_hash,
+        "indexedAt": indexed_at,
+        "hosted": hosted,
+        "stateDeclaration": state_declaration,
+    }))
+    .map_err(|e| {
+        PdsContextError::Internal(
+            ServerFailure::new("store_account", "account encoding failed").with_source(e),
+        )
+    })?;
+    let mut repository = crate::account_creation::prepare_from_manager(
+        manager,
+        repository_signing,
+        server_did,
+        pds_endpoint,
+        did,
+        handle,
+        &receipt,
+        &availability,
+        creation_intent_id,
+    )?;
+    store.write_blocks(&repository.blocks).map_err(|error| {
+        PdsContextError::Internal(
+            ServerFailure::new(
+                "store_account",
+                "account repository block persistence failed",
+            )
+            .with_source(error),
+        )
+    })?;
+    repository
+        .manager
+        .store_mut()
+        .flush_pending()
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("store_account", "account repository block flush failed")
+                    .with_source(error),
+            )
+        })?;
+    if crate::core::fail_account_creation_at("AccountFlush") {
+        return Err(PdsContextError::Internal(ServerFailure::new(
+            "store_account",
+            "account repository block flush failed",
+        )));
+    }
+    crate::core::crash_account_creation_at("BlocksStored");
+    crate::core::pause_at(crate::core::PausePoint::AccountAdmitted);
+    let intent = crate::write_transaction::AccountCreationIntent {
+        did: did.clone(),
+        handle: handle.clone(),
+        account_bytes,
+        key_identity: receipt.key_identity,
+        authority_receipt: receipt_bytes,
+        head: repository.head.clone(),
+        block_cids: repository.blocks.keys().cloned().collect(),
+        event_drafts: repository.event_drafts.clone(),
+        invite_settlement,
+        consumed_at: indexed_at,
+    };
+    let outcome = store
+        .transact(
+            crate::write_transaction::Operation::AccountCreation,
+            crate::write_transaction::TransactionTarget::Account(did.clone()),
+            |view| crate::write_transaction::decide_account_creation(view, &intent),
+        )
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("store_account", "account persistence failed")
+                    .with_source(error),
+            )
+        })?;
+    match outcome {
+        crate::write_transaction::Outcome::Admit(events) => {
+            repository.events = events;
+        }
+        crate::write_transaction::Outcome::Refuse(refusal) => {
+            if !durable_genesis {
+                let _ = repository_signing.unbind_account_key(did, &intent.key_identity);
+            }
+            return Err(match refusal {
+                crate::write_transaction::Refusal::AccountExists { .. } => {
+                    PdsContextError::InvalidRequest(ServerFailure::new(
+                        "store_account",
+                        "account already exists",
+                    ))
+                }
+                crate::write_transaction::Refusal::HandleTaken { .. } => {
+                    PdsContextError::InvalidRequest(ServerFailure::new(
+                        "store_account",
+                        "handle already taken",
+                    ))
+                }
+                crate::write_transaction::Refusal::InviteRefused { rejection, .. } => {
+                    PdsContextError::InvalidInviteCode(rejection)
+                }
+            });
+        }
+    }
+    crate::core::crash_account_creation_at("AccountPublishedBeforeResponse");
+    let _ = repository_signing.discard_account_key(&prepared);
+    Ok(repository)
+}
+
+#[deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) fn store_account(
+    core: &mut PdsCore,
+    input: &JsonValue,
+) -> Result<JsonValue, PdsContextError> {
+    let did_str = input
+        .get("did")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            PdsContextError::InvalidRequest(ServerFailure::new("store_account", "did required"))
+        })?
+        .to_owned();
+    let handle_str = input
+        .get("unique-handle")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            PdsContextError::InvalidRequest(ServerFailure::new(
+                "store_account",
+                "unique-handle required",
+            ))
+        })?
+        .to_owned();
+    let req_password_hash = input
+        .get("password-hash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            PdsContextError::InvalidRequest(ServerFailure::new(
+                "store_account",
+                "password-hash required",
+            ))
+        })?
+        .to_owned();
+    let req_email = input
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_owned());
+    let req_invite_code = input
+        .get("inviteCode")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let did = Did::new(did_str.clone()).map_err(|cause| {
+        PdsContextError::InvalidRequest(
+            ServerFailure::new("store_account", "invalid did")
+                .with_subject(cause.input())
+                .with_source(cause),
+        )
+    })?;
+    let handle = Handle::new(&handle_str).map_err(|cause| {
+        PdsContextError::InvalidRequest(
+            ServerFailure::new("store_account", "invalid handle")
+                .with_subject(cause.input())
+                .with_source(cause),
+        )
+    })?;
+    if core
+        .store
+        .get_account_by_did(did.as_str())
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("store_account", "account lookup failed").with_source(error),
+            )
+        })?
+        .is_some()
+    {
+        return Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "store_account",
+            "account already exists",
+        )));
+    }
+    if !core
+        .store
+        .resolve_handle(handle.as_str())
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("store_account", "handle lookup failed").with_source(error),
+            )
+        })?
+        .is_empty()
+    {
+        return Err(PdsContextError::InvalidRequest(ServerFailure::new(
+            "store_account",
+            "handle already taken",
+        )));
+    }
+    let is_migration = input
+        .get("migration")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let mut consumed_reserved_did_key: Option<String> = None;
+    let pending = match core.pending_account_keys.remove(did.as_str()) {
+        Some(pending) => pending,
+        None if is_migration => {
+            let resolver = core.identity_resolver.as_ref().ok_or_else(|| {
+                PdsContextError::Internal(ServerFailure::new(
+                    "store_account",
+                    "prepared repository key is absent for account",
+                ))
+            })?;
+            let document = {
+                let mut guard = match resolver.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => {
+                        drop(poisoned);
+                        return Err(PdsContextError::Internal(ServerFailure::new(
+                            "store_account",
+                            "identity resolver mutex poisoned",
+                        )));
+                    }
+                };
+                guard.resolve_did(&did).map_err(|error| {
+                    PdsContextError::InvalidRequest(
+                        ServerFailure::new("store_account", "migration DID resolution failed")
+                            .with_subject(did.as_str())
+                            .with_source(error),
+                    )
+                })?
+            };
+            let raw =
+                crate::contracts::encode_exact_to_serde_value(document.raw()).map_err(|error| {
+                    PdsContextError::Internal(
+                        ServerFailure::new("store_account", "DID document conversion failed")
+                            .with_source(error),
+                    )
+                })?;
+            let did_key = crate::signing::document_signing_key(&raw).map_err(|error| {
+                PdsContextError::InvalidRequest(
+                    ServerFailure::new("store_account", "DID document has no valid signing key")
+                        .with_subject(did.as_str())
+                        .with_source(error),
+                )
+            })?;
+            let prepared = core
+                .reserved_signing_keys
+                .get(&did_key)
+                .cloned()
+                .ok_or_else(|| {
+                    PdsContextError::InvalidRequest(
+                        ServerFailure::new(
+                            "store_account",
+                            "signing key has not been reserved for DID",
+                        )
+                        .with_subject(did.as_str()),
+                    )
+                })?;
+            consumed_reserved_did_key = Some(did_key);
+            crate::core::PendingAccountRepositoryKey {
+                prepared,
+                document,
+                durable_genesis: false,
+                intent: None,
+            }
+        }
+        None => {
+            return Err(PdsContextError::Internal(ServerFailure::new(
+                "store_account",
+                "prepared repository key is absent for account",
+            )));
+        }
+    };
+    let (email, password_hash, invite_settlement, already_key_bound, intent_id) =
+        if let Some(intent) = &pending.intent {
+            let settlement = match &intent.invite_code {
+                Some(code) => {
+                    crate::write_transaction::InviteSettlement::Reserved { code: code.clone() }
+                }
+                None => crate::write_transaction::InviteSettlement::None,
+            };
+            let password_hash = if intent.password_hash.is_empty() {
+                req_password_hash
+            } else {
+                intent.password_hash.clone()
+            };
+            (
+                intent.email.clone(),
+                password_hash,
+                settlement,
+                intent.stage == crate::persistent_state::PlcGenesisStage::KeyBound,
+                Some(intent.intent_id.clone()),
+            )
+        } else {
+            (
+                req_email,
+                req_password_hash,
+                crate::write_transaction::InviteSettlement::Admit {
+                    presented: req_invite_code,
+                    required: core.admin_config.invite_code_required,
+                },
+                false,
+                None,
+            )
+        };
     let account_json = JsonValue::Obj({
         let mut f = vec![
             ("did".into(), JsonValue::Str(did.as_str().to_owned())),
@@ -2189,47 +2275,31 @@ pub(crate) fn store_account(
         }
         f
     });
-    let indexed_at = crate::http::rfc3339_now();
-    let account_bytes = serde_json::to_vec(&serde_json::json!({
-        "did": did.as_str(),
-        "handle": handle.as_str(),
-        "email": email,
-        "passwordHash": password_hash,
-        "indexedAt": indexed_at,
-        "hosted": hosted,
-        "availability": availability,
-        "lifecycle": "EmbeddedPdsActive",
-        "lifecycleRevision": lifecycle_revision,
-    }))
-    .map_err(|e| {
-        PdsContextError::Internal(ServerFailure::new("account encoding failed").with_source(e))
-    })?;
-    let mut repository =
-        crate::account_creation::prepare(core, &did, &handle, &receipt, &availability)?;
-    core.store.put_account_with_authority(
-        did.as_str(),
-        handle.as_str(),
-        &account_bytes,
-        &receipt.key_identity,
-        &receipt_bytes,
-        &repository,
-        core.admin_config.invite_code_required,
-        invite_code.as_deref(),
-        &indexed_at,
+    let manager = core
+        .get_or_create_repo(&did)?
+        .state
+        .commit_manager()
+        .clone();
+    let repository = commit_prepared_account(
+        &core.store,
+        &core.repository_signing,
+        &core.server_did,
+        &core.pds_endpoint,
+        &did,
+        &handle,
+        email,
+        password_hash,
+        pending.prepared,
+        pending.document,
+        pending.durable_genesis,
+        already_key_bound,
+        manager,
+        invite_settlement,
+        intent_id.as_deref(),
     )?;
-    repository
-        .manager
-        .store_mut()
-        .flush_pending()
-        .map_err(|error| {
-            PdsContextError::Internal(
-                ServerFailure::new("account repository block flush failed").with_source(error),
-            )
-        })?;
-    crate::core::crash_account_creation_at("AccountPublishedBeforeResponse");
-    let _ = core
-        .repository_signing
-        .discard_account_key(&pending.prepared);
+    if let Some(did_key) = consumed_reserved_did_key {
+        core.reserved_signing_keys.remove(&did_key);
+    }
     core.get_or_create_repo(&did)?
         .state
         .restore_commit_manager(repository.manager.clone());
@@ -2247,12 +2317,22 @@ pub(crate) fn validate_credentials(
     let identifier = input
         .get("identifier")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("identifier required")))?
+        .ok_or_else(|| {
+            PdsContextError::InvalidRequest(ServerFailure::new(
+                "validate_credentials",
+                "identifier required",
+            ))
+        })?
         .to_owned();
     let password = input
         .get("password")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("password required")))?
+        .ok_or_else(|| {
+            PdsContextError::InvalidRequest(ServerFailure::new(
+                "validate_credentials",
+                "password required",
+            ))
+        })?
         .to_owned();
     let account = lookup_account_by_identifier(core, &identifier)?;
     if !account.permits_bearer_session()
@@ -2286,7 +2366,7 @@ pub(crate) fn get_account(
     let did_str = extract_did_str_from_input(&input)?;
     let did = Did::new(did_str).map_err(|cause| {
         PdsContextError::InvalidRequest(
-            ServerFailure::new("invalid did")
+            ServerFailure::new("get_account", "invalid did")
                 .with_subject(cause.input())
                 .with_source(cause),
         )
@@ -2334,21 +2414,21 @@ mod account_domain_tests {
         changed.observation_revision += 1;
         mutations.push(changed);
         for mutation in mutations {
-            assert_eq!(
+            assert!(matches!(
                 mutation.validate(),
-                Err(AccountAuthorizationFailure::InvalidObservation)
-            );
+                Err(AccountAuthorizationFailure::InvalidObservation { .. })
+            ));
         }
         let receipt = availability.receipt().clone();
-        assert_eq!(
+        assert!(matches!(
             AccountAvailability::Unavailable {
                 status: None,
                 receipt: receipt.clone(),
             }
             .validate(),
-            Err(AccountAuthorizationFailure::InvalidObservation)
-        );
-        assert_eq!(
+            Err(AccountAuthorizationFailure::InvalidObservation { .. })
+        ));
+        assert!(matches!(
             AccountAvailability::Available {
                 status: Some(PreservedAccountStatus::Known(
                     KnownAccountStatus::Deactivated,
@@ -2356,8 +2436,8 @@ mod account_domain_tests {
                 receipt,
             }
             .validate(),
-            Err(AccountAuthorizationFailure::InvalidObservation)
-        );
+            Err(AccountAuthorizationFailure::InvalidObservation { .. })
+        ));
     }
 
     #[test]
@@ -2381,20 +2461,24 @@ mod account_domain_tests {
                 .expect("status field") = serde_json::json!({ "Unknown": wire });
             let mutation: AccountAvailability =
                 serde_json::from_value(value).expect("mutated availability");
-            assert_eq!(
-                mutation.validate(),
-                Err(AccountAuthorizationFailure::InvalidStatus),
+            assert!(
+                matches!(
+                    mutation.validate(),
+                    Err(AccountAuthorizationFailure::InvalidStatus)
+                ),
                 "known status must not decode as Unknown: {wire}"
             );
             assert_ne!(
                 account_availability_identity(
                     false,
                     Some(&PreservedAccountStatus::Known(status.clone()))
-                ),
+                )
+                .expect("known identity"),
                 account_availability_identity(
                     false,
                     Some(&PreservedAccountStatus::Unknown(wire.to_owned()))
                 )
+                .expect("unknown identity")
             );
         }
 
@@ -2514,65 +2598,78 @@ mod account_domain_tests {
             unavailable.receipt().observation_revision()
         );
         let other = Did::new("did:plc:otheraccount").expect("other did");
-        assert_eq!(
+        assert!(matches!(
             authorize_repository_import(&unavailable, &other),
             Err(AccountAuthorizationFailure::DidMismatch)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             authorize_repository_import(&availability, &did),
             Err(AccountAuthorizationFailure::OperationDenied)
-        );
+        ));
     }
 
     #[test]
-    fn lifecycle_reducer_accepts_only_defined_transitions_and_is_request_idempotent() {
+    fn account_declaration_transitions_derive_availability_and_idempotency() {
+        use crate::account_lifecycle::{
+            derive_availability, transition_account, AccountAction, AccountActor,
+            AccountDeclaration, AccountTransitionOutcome,
+        };
+
         let did = did();
-        let available = AccountAvailability::from_wire(&did, "https://pds.example", true, None, 1)
-            .expect("available");
-        assert_eq!(
-            reduce_account_transition(
-                &available,
-                AccountTransitionAction::Activate,
-                "actor-capability",
-                "2026-07-17T00:00:00Z",
+        let initial = AccountDeclaration::initial(did.clone(), "https://pds.example")
+            .expect("initial declaration");
+        let admin = AccountActor::Administrator {
+            identity: "actor-capability".to_owned(),
+        };
+        assert!(matches!(
+            transition_account(
+                &initial,
+                &AccountAction::Activate,
+                &admin,
+                "2026-07-17T00:00:00Z"
             ),
-            Err(AccountAuthorizationFailure::OperationDenied)
-        );
-        let first = reduce_account_transition(
-            &available,
-            AccountTransitionAction::Deactivate { delete_after: None },
-            "actor-capability",
+            Ok(AccountTransitionOutcome::Unchanged)
+        ));
+        let Ok(AccountTransitionOutcome::Applied {
+            next: deactivated, ..
+        }) = transition_account(
+            &initial,
+            &AccountAction::Deactivate { delete_after: None },
+            &admin,
             "2026-07-17T00:00:00Z",
         )
-        .expect("deactivate");
-        assert_eq!(
-            reduce_account_transition(
-                &available,
-                AccountTransitionAction::Deactivate { delete_after: None },
-                "actor-capability",
-                "not-rfc3339",
+        else {
+            panic!("expected deactivation to apply");
+        };
+        assert!(transition_account(
+            &initial,
+            &AccountAction::Deactivate { delete_after: None },
+            &admin,
+            "not-rfc3339",
+        )
+        .is_err());
+        assert!(matches!(
+            transition_account(
+                &deactivated,
+                &AccountAction::Deactivate { delete_after: None },
+                &admin,
+                "2026-07-17T00:00:01Z",
             ),
-            Err(AccountAuthorizationFailure::InvalidObservation)
-        );
-        let repeated = reduce_account_transition(
-            &available,
-            AccountTransitionAction::Deactivate { delete_after: None },
-            "actor-capability",
-            "2026-07-17T00:00:00Z",
+            Ok(AccountTransitionOutcome::Unchanged)
+        ));
+        let Ok(AccountTransitionOutcome::Applied {
+            next: activated, ..
+        }) = transition_account(
+            &deactivated,
+            &AccountAction::Activate,
+            &admin,
+            "2026-07-17T00:00:02Z",
         )
-        .expect("same request");
-        assert_eq!(first, repeated);
-        let activated = reduce_account_transition(
-            first.availability(),
-            AccountTransitionAction::Activate,
-            "actor-capability",
-            "2026-07-17T00:00:01Z",
-        )
-        .expect("activate");
-        assert!(activated.availability().is_available());
-        assert_eq!(
-            activated.availability().policy(),
-            AccountStatusPolicy::Normal
-        );
+        else {
+            panic!("expected activation to apply");
+        };
+        let avail = derive_availability(&activated).expect("availability");
+        assert!(avail.is_available());
+        assert_eq!(avail.policy(), AccountStatusPolicy::Normal);
     }
 }

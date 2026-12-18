@@ -269,7 +269,8 @@ export class Codec {
 def rust_operations() -> str:
     return '''#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeDescriptor { pub type_id: &'static str, pub kind: &'static str, pub field_names: &'static [&'static str], pub wire_tags: &'static [&'static str], pub encoding: Option<&'static str> }
-struct GraphIndex {
+#[derive(Clone)]
+pub(crate) struct GraphIndex {
     descriptors: std::collections::BTreeMap<&'static str, TypeDescriptor>,
     origins: std::collections::BTreeMap<&'static str, Vec<Origin>>,
     non_codecs: std::collections::BTreeMap<&'static str, &'static str>,
@@ -283,26 +284,31 @@ fn leak_str_slice(values: Vec<String>) -> &'static [&'static str] {
     let leaked: Vec<&'static str> = values.into_iter().map(leak_str).collect();
     Box::leak(leaked.into_boxed_slice())
 }
-fn parse_origin(value: &Value) -> Origin {
-    let source = &value["source"];
-    Origin {
-        source: SourceIdentity {
-            repository: source["repository"].as_str().unwrap_or_default().to_owned(),
-            revision: source["revision"].as_str().unwrap_or_default().to_owned(),
-            path: source["path"].as_str().unwrap_or_default().to_owned(),
-            content_digest: source["content_digest"].as_str().unwrap_or_default().to_owned(),
-        },
-        locator: value["locator"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.as_str().map(str::to_owned))
-            .collect(),
+pub(crate) fn parse_origin(value: &rt::JsonValue) -> Result<Origin, AdapterLoadFailure> {
+    let source = json_field(value, "source").ok_or(AdapterLoadFailure::MissingOriginField("source"))?;
+    let repository = json_field(source, "repository").and_then(json_str).ok_or(AdapterLoadFailure::MissingOriginField("repository"))?.to_owned();
+    let revision = json_field(source, "revision").and_then(json_str).ok_or(AdapterLoadFailure::MissingOriginField("revision"))?.to_owned();
+    let path = json_field(source, "path").and_then(json_str).ok_or(AdapterLoadFailure::MissingOriginField("path"))?.to_owned();
+    let content_digest = json_field(source, "content_digest").and_then(json_str).ok_or(AdapterLoadFailure::MissingOriginField("content_digest"))?.to_owned();
+    let locator_items = json_field(value, "locator").and_then(json_arr).ok_or(AdapterLoadFailure::MissingOriginField("locator"))?;
+    let mut locator = Vec::with_capacity(locator_items.len());
+    for item in locator_items {
+        let text = json_str(item).ok_or(AdapterLoadFailure::MissingOriginField("locator"))?;
+        locator.push(text.to_owned());
     }
+    Ok(Origin {
+        source: SourceIdentity {
+            repository,
+            revision,
+            path,
+            content_digest,
+        },
+        locator,
+    })
 }
 fn resolve_origins(
     identity: &str,
-    types: &std::collections::BTreeMap<String, Value>,
+    types: &std::collections::BTreeMap<String, rt::JsonValue>,
     type_origins: &std::collections::BTreeMap<String, Vec<Origin>>,
     def_origins: &std::collections::BTreeMap<String, Vec<Origin>>,
     associations: &std::collections::BTreeMap<String, Vec<String>>,
@@ -319,8 +325,8 @@ fn resolve_origins(
             return direct.clone();
         }
     }
-    if shape["tag"].as_str() == Some("Alias") {
-        if let Some(target) = shape["fields"]["target"].as_str() {
+    if json_field(shape, "tag").and_then(json_str) == Some("Alias") {
+        if let Some(target) = json_field(shape, "fields").and_then(|f| json_field(f, "target")).and_then(json_str) {
             let resolved = resolve_origins(target, types, type_origins, def_origins, associations, seen);
             if !resolved.is_empty() {
                 return resolved;
@@ -347,164 +353,207 @@ fn resolve_origins(
     }
     values
 }
-fn graph_index() -> &'static GraphIndex {
-    static INDEX: std::sync::OnceLock<GraphIndex> = std::sync::OnceLock::new();
-    INDEX.get_or_init(|| {
-        let graph_doc: Value = serde_json::from_str(graph_document_json()).expect("embedded lexicon graph JSON");
-        let sig = &graph_doc["signatures"];
-        let adapter_doc: Value = serde_json::from_str(adapter_json()).expect("embedded adapter library JSON");
-        let mut descriptors = std::collections::BTreeMap::new();
-        let mut types = std::collections::BTreeMap::new();
-        let mut type_ids_vec = Vec::new();
-        let mut non_codecs = std::collections::BTreeMap::new();
-        if let Some(sets) = adapter_doc["permission_sets"].as_array() {
-            for item in sets {
-                if let Some(marker) = item["marker_type"].as_str() {
-                    non_codecs.insert(leak_str(marker.to_owned()), "permission-set Unit marker");
-                }
+pub(crate) fn graph_index_from(bytes: &[u8]) -> Result<GraphIndex, AdapterLoadFailure> {
+    let graph_text = std::str::from_utf8(bytes).map_err(|source| AdapterLoadFailure::Json {
+        resource: "lexicon.graph.json.gz",
+        source: crate::json_failure::JsonFailure::from_utf8(source),
+    })?;
+    let graph_doc = necoherence::exact_json::parse_json_text(graph_text).map_err(|source| AdapterLoadFailure::Json {
+        resource: "lexicon.graph.json.gz",
+        source: crate::json_failure::JsonFailure::from_syntax(source),
+    })?;
+    let null_value = rt::JsonValue::Null;
+    let sig = json_field(&graph_doc, "signatures").unwrap_or(&null_value);
+    let adapter_doc = necoherence::exact_json::parse_json_text(adapter_json()?).map_err(|source| AdapterLoadFailure::Json {
+        resource: "adapter_library.json.gz",
+        source: crate::json_failure::JsonFailure::from_syntax(source),
+    })?;
+    let mut descriptors = std::collections::BTreeMap::new();
+    let mut types = std::collections::BTreeMap::new();
+    let mut type_ids_vec = Vec::new();
+    let mut non_codecs = std::collections::BTreeMap::new();
+    if let Some(sets) = json_field(&adapter_doc, "permission_sets").and_then(json_arr) {
+        for item in sets {
+            if let Some(marker) = json_field(item, "marker_type").and_then(json_str) {
+                non_codecs.insert(leak_str(marker.to_owned()), "permission-set Unit marker");
             }
         }
-        if let Some(nodes) = sig["nodes"].as_array() {
-            for node in nodes {
-                let id_str = node["id"].as_str().unwrap_or_default().to_owned();
-                let shape = &node["shape"];
-                let kind_str = shape["tag"].as_str().unwrap_or_default().to_owned();
-                if kind_str == "Opaque" {
-                    non_codecs.insert(leak_str(id_str.clone()), "opaque type without value codec");
-                }
-                let field_names = if kind_str == "Product" {
-                    leak_str_slice(
-                        shape["value"]["fields"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|field| field["wire_name"].as_str().map(str::to_owned))
-                            .collect(),
-                    )
-                } else {
-                    &[]
-                };
-                let wire_tags = if kind_str == "TaggedUnion" {
-                    leak_str_slice(
-                        shape["value"]["branches"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|branch| branch["selector"]["tag"].as_str() == Some("InternalTag"))
-                            .filter_map(|branch| branch["wire_tag"].as_str().map(str::to_owned))
-                            .collect(),
-                    )
-                } else if kind_str == "Sealed" {
-                    match shape["fields"]["tag"].as_str() {
-                        Some(tag) => leak_str_slice(vec![tag.to_owned()]),
-                        None => &[],
-                    }
-                } else {
-                    &[]
-                };
-                let encoding = if kind_str == "RawBody" {
-                    shape["fields"]["encoding"].as_str().map(|s| leak_str(s.to_owned()))
-                } else {
-                    None
-                };
-                let id_leaked = leak_str(id_str.clone());
-                let kind_leaked = leak_str(kind_str);
-                type_ids_vec.push(id_leaked);
-                descriptors.insert(
-                    id_leaked,
-                    TypeDescriptor {
-                        type_id: id_leaked,
-                        kind: kind_leaked,
-                        field_names,
-                        wire_tags,
-                        encoding,
-                    },
-                );
-                types.insert(id_str, shape.clone());
+    }
+    if let Some(nodes) = json_field(sig, "nodes").and_then(json_arr) {
+        for node in nodes {
+            let id_str = match json_field(node, "id").and_then(json_str) {
+                Some(id) => id.to_owned(),
+                None => String::new(),
+            };
+            let shape = json_field(node, "shape").unwrap_or(&null_value);
+            let kind_str = match json_field(shape, "tag").and_then(json_str) {
+                Some(tag) => tag.to_owned(),
+                None => String::new(),
+            };
+            if kind_str == "Opaque" {
+                non_codecs.insert(leak_str(id_str.clone()), "opaque type without value codec");
             }
-        }
-        let mut type_origins = std::collections::BTreeMap::new();
-        let mut def_origins = std::collections::BTreeMap::new();
-        if let Some(prov) = sig["provenance"].as_array() {
-            for binding in prov {
-                let tag = binding["target"]["tag"].as_str().unwrap_or_default();
-                let target = binding["target"]["value"].as_str().unwrap_or_default().to_owned();
-                let list: Vec<Origin> = binding["origins"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(parse_origin)
-                    .collect();
-                if tag == "Type" {
-                    type_origins.insert(target, list);
-                } else if tag == "Definition" {
-                    def_origins.insert(target, list);
-                }
-            }
-        }
-        let mut associations: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
-        if let Some(defs) = sig["definitions"].as_array() {
-            for def in defs {
-                let def_id = def["id"].as_str().unwrap_or_default().to_owned();
-                let shape = &def["shape"];
-                let mut ids = Vec::new();
-                match shape["tag"].as_str() {
-                    Some("Value" | "Message") => {
-                        if let Some(tid) = shape["value"].as_str() {
-                            ids.push(tid.to_owned());
+            let field_names = if kind_str == "Product" {
+                let mut names = Vec::new();
+                if let Some(fields) = json_field(shape, "value").and_then(|v| json_field(v, "fields")).and_then(json_arr) {
+                    for field in fields {
+                        if let Some(name) = json_field(field, "wire_name").and_then(json_str) {
+                            names.push(name.to_owned());
                         }
                     }
-                    Some("Operation") => {
-                        for port in shape["value"]["inputs"].as_array().into_iter().flatten() {
-                            if let Some(tid) = port["contract"]["type_id"].as_str() {
-                                ids.push(tid.to_owned());
+                }
+                leak_str_slice(names)
+            } else {
+                &[]
+            };
+            let wire_tags = if kind_str == "TaggedUnion" {
+                let mut tags = Vec::new();
+                if let Some(branches) = json_field(shape, "value").and_then(|v| json_field(v, "branches")).and_then(json_arr) {
+                    for branch in branches {
+                        if json_field(branch, "selector").and_then(|s| json_field(s, "tag")).and_then(json_str) == Some("InternalTag") {
+                            if let Some(tag) = json_field(branch, "wire_tag").and_then(json_str) {
+                                tags.push(tag.to_owned());
                             }
                         }
-                        for outcome in shape["value"]["outcomes"].as_array().into_iter().flatten() {
-                            for port in outcome["value_ports"].as_array().into_iter().flatten() {
-                                if let Some(tid) = port["contract"]["type_id"].as_str() {
+                    }
+                }
+                leak_str_slice(tags)
+            } else if kind_str == "Sealed" {
+                match json_field(shape, "fields").and_then(|f| json_field(f, "tag")).and_then(json_str) {
+                    Some(tag) => leak_str_slice(vec![tag.to_owned()]),
+                    None => &[],
+                }
+            } else {
+                &[]
+            };
+            let encoding = if kind_str == "RawBody" {
+                json_field(shape, "fields").and_then(|f| json_field(f, "encoding")).and_then(json_str).map(|s| leak_str(s.to_owned()))
+            } else {
+                None
+            };
+            let id_leaked = leak_str(id_str.clone());
+            let kind_leaked = leak_str(kind_str);
+            type_ids_vec.push(id_leaked);
+            descriptors.insert(
+                id_leaked,
+                TypeDescriptor {
+                    type_id: id_leaked,
+                    kind: kind_leaked,
+                    field_names,
+                    wire_tags,
+                    encoding,
+                },
+            );
+            types.insert(id_str, shape.clone());
+        }
+    }
+    let mut type_origins = std::collections::BTreeMap::new();
+    let mut def_origins = std::collections::BTreeMap::new();
+    if let Some(prov) = json_field(sig, "provenance").and_then(json_arr) {
+        for binding in prov {
+            let target_obj = json_field(binding, "target").unwrap_or(&null_value);
+            let tag = json_field(target_obj, "tag").and_then(json_str);
+            let target = match json_field(target_obj, "value").and_then(json_str) {
+                Some(value) => value.to_owned(),
+                None => String::new(),
+            };
+            let mut list: Vec<Origin> = Vec::new();
+            if let Some(items) = json_field(binding, "origins").and_then(json_arr) {
+                for item in items {
+                    list.push(parse_origin(item)?);
+                }
+            }
+            match tag {
+                Some("Type") => {
+                    type_origins.insert(target, list);
+                }
+                Some("Definition") => {
+                    def_origins.insert(target, list);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut associations: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    if let Some(defs) = json_field(sig, "definitions").and_then(json_arr) {
+        for def in defs {
+            let def_id = match json_field(def, "id").and_then(json_str) {
+                Some(id) => id.to_owned(),
+                None => String::new(),
+            };
+            let shape = json_field(def, "shape").unwrap_or(&null_value);
+            let mut ids = Vec::new();
+            match json_field(shape, "tag").and_then(json_str) {
+                Some("Value" | "Message") => {
+                    if let Some(tid) = json_field(shape, "value").and_then(json_str) {
+                        ids.push(tid.to_owned());
+                    }
+                }
+                Some("Operation") => {
+                    if let Some(value) = json_field(shape, "value") {
+                        if let Some(inputs) = json_field(value, "inputs").and_then(json_arr) {
+                            for port in inputs {
+                                if let Some(tid) = json_field(port, "contract").and_then(|c| json_field(c, "type_id")).and_then(json_str) {
                                     ids.push(tid.to_owned());
                                 }
                             }
                         }
+                        if let Some(outcomes) = json_field(value, "outcomes").and_then(json_arr) {
+                            for outcome in outcomes {
+                                if let Some(ports) = json_field(outcome, "value_ports").and_then(json_arr) {
+                                    for port in ports {
+                                        if let Some(tid) = json_field(port, "contract").and_then(|c| json_field(c, "type_id")).and_then(json_str) {
+                                            ids.push(tid.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    _ => {}
                 }
-                for tid in ids {
-                    associations.entry(tid).or_default().push(def_id.clone());
-                }
+                _ => {}
+            }
+            for tid in ids {
+                associations.entry(tid).or_default().push(def_id.clone());
             }
         }
-        let mut origins = std::collections::BTreeMap::new();
-        for &id_leaked in &type_ids_vec {
-            let mut seen = std::collections::BTreeSet::new();
-            let resolved = resolve_origins(id_leaked, &types, &type_origins, &def_origins, &associations, &mut seen);
-            origins.insert(id_leaked, resolved);
-        }
-        let metadata_value = serde_json::json!({
-            "groups": sig["groups"],
-            "annotations": sig["annotations"],
-            "definitions": sig["definitions"],
-        });
-        let metadata_json = leak_str(serde_json::to_string(&metadata_value).expect("metadata JSON"));
-        let type_ids = Box::leak(type_ids_vec.into_boxed_slice());
-        GraphIndex {
-            descriptors,
-            origins,
-            non_codecs,
-            type_ids,
-            metadata_json,
-        }
+    }
+    let mut origins = std::collections::BTreeMap::new();
+    for &id_leaked in &type_ids_vec {
+        let mut seen = std::collections::BTreeSet::new();
+        let resolved = resolve_origins(id_leaked, &types, &type_origins, &def_origins, &associations, &mut seen);
+        origins.insert(id_leaked, resolved);
+    }
+    let metadata_value = rt::JsonValue::Obj(vec![
+        ("groups".to_owned(), json_field(sig, "groups").cloned().unwrap_or(rt::JsonValue::Null)),
+        ("annotations".to_owned(), json_field(sig, "annotations").cloned().unwrap_or(rt::JsonValue::Null)),
+        ("definitions".to_owned(), json_field(sig, "definitions").cloned().unwrap_or(rt::JsonValue::Null)),
+    ]);
+    let metadata_json = leak_str(rt::encode_json(&metadata_value).map_err(|err| AdapterLoadFailure::Generation(std::sync::Arc::new(err)))?);
+    let type_ids = Box::leak(type_ids_vec.into_boxed_slice());
+    Ok(GraphIndex {
+        descriptors,
+        origins,
+        non_codecs,
+        type_ids,
+        metadata_json,
     })
 }
-pub fn type_descriptor(type_id: &str) -> Option<TypeDescriptor> {
-    graph_index().descriptors.get(type_id).copied()
+fn graph_index() -> Result<&'static GraphIndex, AdapterLoadFailure> {
+    static INDEX: std::sync::OnceLock<Result<GraphIndex, AdapterLoadFailure>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| graph_index_from(graph_document_json()?.as_bytes())).as_ref().map_err(Clone::clone)
 }
-pub fn origins_for(type_id: &str) -> Vec<Origin> {
-    graph_index().origins.get(type_id).cloned().unwrap_or_default()
+pub fn type_descriptor(type_id: &str) -> Result<Option<TypeDescriptor>, AdapterLoadFailure> {
+    Ok(graph_index()?.descriptors.get(type_id).copied())
 }
-pub fn type_ids() -> &'static [&'static str] {
-    graph_index().type_ids
+pub fn origins_for(type_id: &str) -> Result<Vec<Origin>, AdapterLoadFailure> {
+    Ok(match graph_index()?.origins.get(type_id) {
+        Some(origins) => origins.clone(),
+        None => Vec::new(),
+    })
+}
+pub fn type_ids() -> Result<&'static [&'static str], AdapterLoadFailure> {
+    Ok(graph_index()?.type_ids)
 }
 '''
 

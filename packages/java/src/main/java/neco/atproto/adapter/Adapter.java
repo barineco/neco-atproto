@@ -175,6 +175,7 @@ public final class Adapter {
     public static final List<WireValue> CONSTRAINTS = items(LIBRARY,"constraints");
     public static final List<WireValue> GROUPS = items(SIGNATURE_LIBRARY,"groups");
     public static final List<WireValue> ANNOTATIONS = items(SIGNATURE_LIBRARY,"annotations");
+    public static final Set<String> REFRESH_AUTH_OPERATIONS = Set.of("com.atproto.server.deleteSession", "com.atproto.server.refreshSession");
     public static Optional<Operation> operation(String identity) { return OPERATIONS.stream().filter(item -> item.identity().equals(identity)).findFirst(); }
     public static Optional<Subscription> subscription(String identity) { return SUBSCRIPTIONS.stream().filter(item -> item.identity().equals(identity)).findFirst(); }
     public static Optional<PermissionSet> permissionSet(String identity) { return PERMISSION_SETS.stream().filter(item -> item.identity().equals(identity)).findFirst(); }

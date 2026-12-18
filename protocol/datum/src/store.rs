@@ -193,9 +193,15 @@ impl IndexStore for SharedIndexStore {
 fn lock_inner(
     store: &Arc<Mutex<MstIndexStore>>,
 ) -> Result<std::sync::MutexGuard<'_, MstIndexStore>, DatumError> {
-    store
-        .lock()
-        .map_err(|_| DatumError::Poisoned("shared index store mutex poisoned".to_owned()))
+    match store.lock() {
+        Ok(guard) => Ok(guard),
+        Err(poisoned) => {
+            drop(poisoned);
+            Err(DatumError::Poisoned(
+                "shared index store mutex poisoned".to_owned(),
+            ))
+        }
+    }
 }
 
 impl crate::record_store::RecordStore for SharedIndexStore {
@@ -256,5 +262,27 @@ mod tests {
             .expect("poison should surface as DatumError");
 
         assert!(matches!(error, DatumError::Poisoned(_)));
+    }
+
+    #[test]
+    fn store_lock_failure_names_condition() {
+        use std::error::Error;
+        let shared = Arc::new(Mutex::new(MstIndexStore::new()));
+        let clone = shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = clone.lock().expect("lock for poison");
+            panic!("poison shared index store");
+        })
+        .join();
+
+        let Err(error) = super::lock_inner(&shared) else {
+            panic!("poisoned store must fail");
+        };
+        assert!(error.source().is_none());
+        assert!(matches!(
+            error,
+            DatumError::Poisoned(ref condition)
+                if condition == "shared index store mutex poisoned"
+        ));
     }
 }

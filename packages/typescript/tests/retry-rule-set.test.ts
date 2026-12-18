@@ -14,6 +14,7 @@ import {
   operationDescriptor,
   retryPermission,
 } from "../dist/network-binding.js";
+import { decodeOutput } from "../dist/wire.js";
 
 function requireString(value: unknown, field: string): string {
   if (typeof value !== "string") throw new Error(`expected ${field} to be a string`);
@@ -94,7 +95,10 @@ describe("retry rule set against a real loopback peer", () => {
   test("public operation is denied by the empty production rule set; peer sees one request", async () => {
     const { received, endpoint, closed } = peer(1);
     const { descriptor, result } = await executeFirstAttempt(await endpoint);
-    expect(requireDid(result.value)).toBe("did:plc:alice");
+    const decoded = decodeOutput(descriptor.descriptor_id, result.contentType, result.body);
+    expect(decoded.kind).toBe("output");
+    if (decoded.kind !== "output") throw new Error("expected decoded output");
+    expect(requireDid(decoded.value)).toBe("did:plc:alice");
     const record = networkEffect.networkAttempts(result.execution.state)[0]!;
 
     // (b) the operation has no owner rule in the empty production rule set:

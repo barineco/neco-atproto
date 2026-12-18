@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { semanticValues as V } from "necoherence";
 import { adapter, goals } from "../dist/lib.js";
 
-describe("5-language goals via necoherence 0.4.0", () => {
+describe("5-language goals via necoherence 0.5.0", () => {
   test("catalog lists all 64 goals and 66 recipes", () => {
     expect(goals.goalIds().length).toBe(64);
     expect(goals.recipeIds().length).toBe(66);
@@ -71,7 +71,12 @@ describe("5-language goals via necoherence 0.4.0", () => {
           lxm: "app.bsky.video.uploadVideo",
           exp: 1700000000n,
         },
-        "upload.input": { $bytes: Buffer.from("video-bytes").toString("base64") },
+        "upload.input": {
+          $bytes: V.base64Encode(
+            new TextEncoder().encode("video-bytes"),
+            adapter.profileSignatures.library.profile.bytes_policy!,
+          ),
+        },
       },
       (call) => {
         seen.push(call.siteId);

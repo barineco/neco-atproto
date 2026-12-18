@@ -362,8 +362,10 @@ pub fn namespace_authority(set_nsid: &str, resource_nsid: &str) -> bool {
     }
     let set: Vec<_> = set_nsid.split('.').collect();
     let resource: Vec<_> = resource_nsid.split('.').collect();
-    let group = &set[..set.len() - 1];
-    resource.len() > group.len() && resource[..group.len()] == *group
+    let Some((_, group)) = set.split_last() else {
+        return false;
+    };
+    resource.len() > group.len() && resource.get(..group.len()) == Some(group)
 }
 
 pub fn authorize_permission(

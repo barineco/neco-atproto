@@ -42,10 +42,13 @@ where
     type Receiver = UnboundedEventReceiver<T>;
 
     fn send(&self, value: T) -> Result<(), EventChannelError> {
-        let mut subscribers = self
-            .subscribers
-            .lock()
-            .map_err(|_| EventChannelError::Poisoned)?;
+        let mut subscribers = match self.subscribers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(EventChannelError::Poisoned);
+            }
+        };
         subscribers.retain_mut(|sender: &mut UnboundedSender<T>| {
             sender.unbounded_send(value.clone()).is_ok()
         });

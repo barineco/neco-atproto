@@ -1,0 +1,18 @@
+// SPDX-FileCopyrightText: 2026 barineco
+// SPDX-License-Identifier: MIT
+
+import neco_atproto/client
+import neco_atproto/stream
+import neco_atproto/wire
+
+pub fn removed_decode_message_value(op, val) {
+  wire.decode_message_value(op, val)
+}
+
+pub fn removed_normalize_message_result(ctx, res) {
+  stream.normalize_message_result(ctx, res)
+}
+
+pub fn removed_call_typed(c, op, p, b, d) {
+  client.call_typed(c, op, p, b, d)
+}

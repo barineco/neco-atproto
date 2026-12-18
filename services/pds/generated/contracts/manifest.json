@@ -647,7 +647,7 @@
       "nsid": "com.atproto.sync.getRecord"
     }
   ],
-  "signatures_sha256": "b4255899c0e569b5a680d52e0ab419faa4e8332b4722655961c74d78bce33128",
+  "signatures_sha256": "69e533c70f62a8a56c6fb5f0ed2d7cfd019a4770449a182508323e33d6e74c16",
   "sources": [
     {
       "path": "lexicons/app/bsky/actor/defs.json",

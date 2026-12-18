@@ -22,22 +22,6 @@ public final class ByteString {
     byte[] source() { return source; }
     int offset() { return offset; }
     public String hex() { return HexFormat.of().formatHex(source, offset, offset + length); }
-    public String base64() {
-        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        StringBuilder out = new StringBuilder((length * 4 + 2) / 3);
-        int accumulator = 0;
-        int bits = 0;
-        for (int i = 0; i < length; i++) {
-            accumulator = (accumulator << 8) | unsignedByte(i);
-            bits += 8;
-            while (bits >= 6) {
-                bits -= 6;
-                out.append(alphabet.charAt((accumulator >>> bits) & 63));
-            }
-        }
-        if (bits > 0) out.append(alphabet.charAt((accumulator << (6 - bits)) & 63));
-        return out.toString();
-    }
     public String cidText() {
         if (length >= 2 && unsignedByte(0) == 0x12 && unsignedByte(1) == 0x20) {
             String alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";

@@ -15,7 +15,7 @@ describe('auxiliary definitions follow adapter document grammar', () => {
     [{ type: 'integer', minimum: '2' }, '/minimum', 'AttributeType'],
     [{ type: 'integer', minimum: 2, default: 1 }, '/default', 'InvalidDefault'],
     [{ type: 'string', format: 'did', default: 'wrong' }, '/default', 'InvalidDefault'],
-  ])('rejects the six Gate R2 counterexamples', reject);
+  ])('rejects invalid auxiliary schema attributes and defaults', reject);
   test.each([
     [null, '', 'AttributeType'],
     [{}, '/type', 'MissingAttribute'],

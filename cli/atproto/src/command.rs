@@ -101,7 +101,7 @@ pub fn parse_with_terminal(
     arguments: &[String],
     interactive: bool,
 ) -> Result<Invocation, UsageFailure> {
-    let Some(name) = arguments.first() else {
+    let Some((name, rest)) = arguments.split_first() else {
         return Ok(if interactive {
             Invocation::Repl
         } else {
@@ -109,14 +109,14 @@ pub fn parse_with_terminal(
         });
     };
     if matches!(name.as_str(), "--help" | "-h") {
-        return if arguments.len() == 1 {
+        return if rest.is_empty() {
             Ok(Invocation::Help(None))
         } else {
-            parse_help(&arguments[1..])
+            parse_help(rest)
         };
     }
     if matches!(name.as_str(), "--version" | "-V") {
-        return if arguments.len() == 1 {
+        return if rest.is_empty() {
             Ok(Invocation::Version)
         } else {
             Err(usage("version", "this command takes no arguments"))
@@ -124,7 +124,6 @@ pub fn parse_with_terminal(
     }
     let command = find(name)
         .ok_or_else(|| usage(name, "unknown command; use help to list available commands"))?;
-    let rest = &arguments[1..];
     if requests_help(rest) {
         return Ok(Invocation::Help(Some(command.name.to_owned())));
     }
@@ -195,8 +194,9 @@ fn parse_config(arguments: &[String]) -> Result<Invocation, UsageFailure> {
 fn parse_login(arguments: &[String]) -> Result<Invocation, UsageFailure> {
     match arguments {
         [method, identifier] if method == "app-password" => {
-            neco_atproto_core::AtIdentifier::new(identifier.clone())
-                .map_err(|_| usage("login", "identifier must be a valid account handle (such as account.example.com) or DID (starting with did:)"))?;
+            neco_atproto_core::AtIdentifier::new(identifier.clone()).map_err(|error| {
+                usage("login", "identifier must be a valid account handle (such as account.example.com) or DID (starting with did:)").with_source(error)
+            })?;
             Ok(Invocation::LoginAppPassword {
                 identifier: identifier.clone(),
             })
@@ -253,12 +253,15 @@ fn parse_profile(arguments: &[String]) -> Result<Invocation, UsageFailure> {
                 return Err(usage("profile", "expected profile [ACTOR] [--json]"));
             }
             value if actor.is_none() => {
-                let parsed = neco_atproto_core::AtIdentifier::new(value.to_owned()).map_err(|_| {
-                    usage(
-                        "profile",
-                        "actor must be a valid account handle (such as account.example.com) or DID (starting with did:)",
-                    )
-                })?;
+                let parsed = neco_atproto_core::AtIdentifier::new(value.to_owned()).map_err(
+                    |error| {
+                        usage(
+                            "profile",
+                            "actor must be a valid account handle (such as account.example.com) or DID (starting with did:)",
+                        )
+                        .with_source(error)
+                    },
+                )?;
                 actor = Some(parsed.as_str().to_owned());
             }
             _ => return Err(usage("profile", "expected profile [ACTOR] [--json]")),
@@ -274,17 +277,17 @@ fn parse_page(
     let mut limit = None;
     let mut cursor = None;
     let mut json = false;
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
+    let mut remaining = arguments;
+    while let Some((argument, rest)) = remaining.split_first() {
+        match argument.as_str() {
             "--json" if !json => {
                 json = true;
-                index += 1;
+                remaining = rest;
             }
             "--limit" if limit.is_none() => {
-                let value = arguments
-                    .get(index + 1)
-                    .ok_or_else(|| usage(command, "expected a value after --limit"))?;
+                let Some((value, after)) = rest.split_first() else {
+                    return Err(usage(command, "expected a value after --limit"));
+                };
                 limit = Some(
                     value
                         .parse::<u8>()
@@ -292,14 +295,14 @@ fn parse_page(
                         .filter(|n| (1..=100).contains(n))
                         .ok_or_else(|| usage(command, "limit must be an integer from 1 to 100"))?,
                 );
-                index += 2;
+                remaining = after;
             }
             "--cursor" if cursor.is_none() => {
-                let value = arguments
-                    .get(index + 1)
-                    .ok_or_else(|| usage(command, "expected a value after --cursor"))?;
+                let Some((value, after)) = rest.split_first() else {
+                    return Err(usage(command, "expected a value after --cursor"));
+                };
                 cursor = Some(value.clone());
-                index += 2;
+                remaining = after;
             }
             _ => {
                 return Err(usage(
@@ -334,17 +337,17 @@ fn parse_thread(arguments: &[String]) -> Result<Invocation, UsageFailure> {
     let mut uri = None;
     let mut depth = None;
     let mut json = false;
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
+    let mut remaining = arguments;
+    while let Some((argument, rest)) = remaining.split_first() {
+        match argument.as_str() {
             "--json" if !json => {
                 json = true;
-                index += 1;
+                remaining = rest;
             }
             "--depth" if depth.is_none() => {
-                let value = arguments
-                    .get(index + 1)
-                    .ok_or_else(|| usage("thread", "expected a value after --depth"))?;
+                let Some((value, after)) = rest.split_first() else {
+                    return Err(usage("thread", "expected a value after --depth"));
+                };
                 depth = Some(
                     value
                         .parse::<u16>()
@@ -354,18 +357,20 @@ fn parse_thread(arguments: &[String]) -> Result<Invocation, UsageFailure> {
                             usage("thread", "depth must be an integer from 0 to 1000")
                         })?,
                 );
-                index += 2;
+                remaining = after;
             }
             value if !value.starts_with('-') && uri.is_none() => {
                 uri = Some(value.to_owned());
-                index += 1;
+                remaining = rest;
             }
             _ => return Err(usage("thread", "expected thread URI [--depth N] [--json]")),
         }
     }
     let uri = uri.ok_or_else(|| usage("thread", "expected thread URI [--depth N] [--json]"))?;
     let uri = neco_atproto_core::AtUri::new(uri)
-        .map_err(|_| usage("thread", "URI must start with at:// and contain a valid repository identifier, with an optional collection and record key"))?
+        .map_err(|error| {
+            usage("thread", "URI must start with at:// and contain a valid repository identifier, with an optional collection and record key").with_source(error)
+        })?
         .as_str()
         .to_owned();
     Ok(Invocation::Read(ReadInvocation::Thread {
@@ -478,10 +483,7 @@ fn parse_goal(arguments: &[String]) -> Result<Invocation, UsageFailure> {
 }
 
 pub fn usage(command: &str, detail: &str) -> UsageFailure {
-    UsageFailure {
-        command: command.to_owned(),
-        detail: detail.to_owned(),
-    }
+    UsageFailure::new(command, detail)
 }
 
 #[cfg(test)]

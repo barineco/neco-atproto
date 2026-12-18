@@ -1,0 +1,22 @@
+{
+  "did": "did:plc:xumxqtvbfm2i3fnq24abj5vc",
+  "handle": "legacy.test",
+  "email": "legacy@example.test",
+  "passwordHash": "hash",
+  "indexedAt": "2026-06-01T00:00:00Z",
+  "hosted": true,
+  "availability": {
+    "Available": {
+      "status": null,
+      "receipt": {
+        "identity": "8f3abb1f25882896ff3952cc4489c4138882aae85d4d1283663ad075403444e6",
+        "did": "did:plc:xumxqtvbfm2i3fnq24abj5vc",
+        "endpoint": "https://pds.test",
+        "observation_revision": 1,
+        "availability_identity": "fa2c4c8cd8ffff35cd3a73c70a2310a84d2b159a9fb032a094ac949ece495cd4"
+      }
+    }
+  },
+  "lifecycle": "EmbeddedPdsActive",
+  "lifecycleRevision": 1
+}

@@ -25,7 +25,8 @@ fn record_validator() -> Result<GraphRecordValidator, PdsContextError> {
         .map(GraphRecordValidator::new)
         .map_err(|cause| {
             PdsContextError::Internal(
-                ServerFailure::new("record contracts admission failed").with_source(cause),
+                ServerFailure::new("record_validator", "record contracts admission failed")
+                    .with_source(cause),
             )
         })
 }
@@ -73,7 +74,7 @@ impl PdsOperations<'_> {
             }
             "com.atproto.repo.describeRepo" => self
                 .pds
-                .describe_repo_typed(&ctx_required_string(&input, "repo")?)
+                .describe_repo_typed(&ctx_required_string(&input, "repo").map_err(operation_error)?)
                 .map_err(operation_error),
             "com.atproto.repo.getRecord" => {
                 self.datum_record_get(&input).map_err(|error| match error {
@@ -139,7 +140,7 @@ impl PdsOperations<'_> {
             "com.atproto.sync.getRepo" => self.pds.get_repo(input).map_err(operation_error),
             "com.atproto.sync.getRecord" => self.sync_get_record_typed(&input),
             other => Err(OperationError(PdsContextError::InvalidRequest(
-                ServerFailure::new("XRPC operation is unknown").with_subject(other),
+                ServerFailure::new("execute", "XRPC operation is unknown").with_subject(other),
             ))),
         }
     }
@@ -156,21 +157,21 @@ impl PdsOperations<'_> {
         let query = SyncGetRecordInput {
             did: Did::new(required_string(input, "did")?).map_err(|cause| {
                 OperationError(PdsContextError::InvalidRequest(
-                    ServerFailure::new("did is invalid")
+                    ServerFailure::new("sync_get_record_typed", "did is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 ))
             })?,
             collection: Nsid::new(required_string(input, "collection")?).map_err(|cause| {
                 OperationError(PdsContextError::InvalidRequest(
-                    ServerFailure::new("collection is invalid")
+                    ServerFailure::new("sync_get_record_typed", "collection is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 ))
             })?,
             rkey: RecordKey::new(required_string(input, "rkey")?).map_err(|cause| {
                 OperationError(PdsContextError::InvalidRequest(
-                    ServerFailure::new("rkey is invalid")
+                    ServerFailure::new("sync_get_record_typed", "rkey is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 ))
@@ -184,7 +185,10 @@ impl PdsOperations<'_> {
             "car".to_owned(),
             JsonValue::Obj(vec![(
                 "$bytes".to_owned(),
-                JsonValue::Str(neco_base64::encode_url(&car)),
+                JsonValue::Str(necoherence::semantic_codegen_runtime::base64_encode(
+                    &neco_atproto_server_core::dag_cbor::atproto_bytes_policy(),
+                    &car,
+                )),
             )]),
         )]))
     }
@@ -194,7 +198,7 @@ impl PdsOperations<'_> {
 pub fn decode_apply_writes_input(input: &JsonValue) -> Result<ApplyWritesInput, OperationError> {
     let repo = Did::new(required_string(input, "repo")?).map_err(|cause| {
         OperationError(PdsContextError::InvalidRequest(
-            ServerFailure::new("repo is invalid")
+            ServerFailure::new("decode_apply_writes_input", "repo is invalid")
                 .with_subject(cause.input())
                 .with_source(cause),
         ))
@@ -205,7 +209,7 @@ pub fn decode_apply_writes_input(input: &JsonValue) -> Result<ApplyWritesInput, 
         .transpose()
         .map_err(|cause| {
             OperationError(PdsContextError::InvalidRequest(
-                ServerFailure::new("swapCommit is invalid")
+                ServerFailure::new("decode_apply_writes_input", "swapCommit is invalid")
                     .with_subject(cause.input())
                     .with_source(cause),
             ))
@@ -215,6 +219,7 @@ pub fn decode_apply_writes_input(input: &JsonValue) -> Result<ApplyWritesInput, 
         .and_then(JsonValue::as_array)
         .ok_or_else(|| {
             OperationError(PdsContextError::InvalidRequest(ServerFailure::new(
+                "decode_apply_writes_input",
                 "writes is required",
             )))
         })?;
@@ -223,7 +228,7 @@ pub fn decode_apply_writes_input(input: &JsonValue) -> Result<ApplyWritesInput, 
         let kind = required_string(value, "$type")?;
         let collection = Nsid::new(required_string(value, "collection")?).map_err(|cause| {
             OperationError(PdsContextError::InvalidRequest(
-                ServerFailure::new("collection is invalid")
+                ServerFailure::new("decode_apply_writes_input", "collection is invalid")
                     .with_subject(cause.input())
                     .with_source(cause),
             ))
@@ -233,7 +238,7 @@ pub fn decode_apply_writes_input(input: &JsonValue) -> Result<ApplyWritesInput, 
             .transpose()
             .map_err(|cause| {
                 OperationError(PdsContextError::InvalidRequest(
-                    ServerFailure::new("rkey is invalid")
+                    ServerFailure::new("decode_apply_writes_input", "rkey is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 ))
@@ -244,6 +249,7 @@ pub fn decode_apply_writes_input(input: &JsonValue) -> Result<ApplyWritesInput, 
                 rkey,
                 value: value.get("value").cloned().ok_or_else(|| {
                     OperationError(PdsContextError::InvalidRequest(ServerFailure::new(
+                        "decode_apply_writes_input",
                         "value is required",
                     )))
                 })?,
@@ -252,11 +258,13 @@ pub fn decode_apply_writes_input(input: &JsonValue) -> Result<ApplyWritesInput, 
                 collection,
                 rkey: rkey.ok_or_else(|| {
                     OperationError(PdsContextError::InvalidRequest(ServerFailure::new(
+                        "decode_apply_writes_input",
                         "rkey is required",
                     )))
                 })?,
                 value: value.get("value").cloned().ok_or_else(|| {
                     OperationError(PdsContextError::InvalidRequest(ServerFailure::new(
+                        "decode_apply_writes_input",
                         "value is required",
                     )))
                 })?,
@@ -265,13 +273,17 @@ pub fn decode_apply_writes_input(input: &JsonValue) -> Result<ApplyWritesInput, 
                 collection,
                 rkey: rkey.ok_or_else(|| {
                     OperationError(PdsContextError::InvalidRequest(ServerFailure::new(
+                        "decode_apply_writes_input",
                         "rkey is required",
                     )))
                 })?,
             },
             _ => {
                 return Err(OperationError(PdsContextError::InvalidRequest(
-                    ServerFailure::new("write discriminator is invalid"),
+                    ServerFailure::new(
+                        "decode_apply_writes_input",
+                        "write discriminator is invalid",
+                    ),
                 )))
             }
         };
@@ -398,12 +410,14 @@ pub fn decode_apply_writes_output(
         Some(value) => Some(neco_atproto_server_core::context::CommitMeta {
             cid: Cid::new(required_string(value, "cid")?).map_err(|cause| {
                 OperationError(PdsContextError::Internal(
-                    ServerFailure::new("commit CID is invalid").with_source(cause),
+                    ServerFailure::new("decode_apply_writes_output", "commit CID is invalid")
+                        .with_source(cause),
                 ))
             })?,
             rev: neco_atproto_core::Tid::new(required_string(value, "rev")?).map_err(|cause| {
                 OperationError(PdsContextError::Internal(
-                    ServerFailure::new("commit revision is invalid").with_source(cause),
+                    ServerFailure::new("decode_apply_writes_output", "commit revision is invalid")
+                        .with_source(cause),
                 ))
             })?,
         }),
@@ -418,7 +432,7 @@ pub fn decode_apply_writes_output(
         ),
         Some(_) => {
             return Err(OperationError(PdsContextError::Internal(
-                ServerFailure::new("results is invalid"),
+                ServerFailure::new("decode_apply_writes_output", "results is invalid"),
             )))
         }
     };
@@ -431,7 +445,8 @@ fn decode_apply_write_result(value: &JsonValue) -> Result<ApplyWriteResult, Oper
             uri: required_string(value, "uri")?,
             cid: Cid::new(required_string(value, "cid")?).map_err(|cause| {
                 OperationError(PdsContextError::Internal(
-                    ServerFailure::new("result CID is invalid").with_source(cause),
+                    ServerFailure::new("decode_apply_write_result", "result CID is invalid")
+                        .with_source(cause),
                 ))
             })?,
             validation: decode_validation_status(value)?,
@@ -440,14 +455,18 @@ fn decode_apply_write_result(value: &JsonValue) -> Result<ApplyWriteResult, Oper
             uri: required_string(value, "uri")?,
             cid: Cid::new(required_string(value, "cid")?).map_err(|cause| {
                 OperationError(PdsContextError::Internal(
-                    ServerFailure::new("result CID is invalid").with_source(cause),
+                    ServerFailure::new("decode_apply_write_result", "result CID is invalid")
+                        .with_source(cause),
                 ))
             })?,
             validation: decode_validation_status(value)?,
         }),
         "com.atproto.repo.applyWrites#deleteResult" => Ok(ApplyWriteResult::Delete),
         _ => Err(OperationError(PdsContextError::Internal(
-            ServerFailure::new("result discriminator is invalid"),
+            ServerFailure::new(
+                "decode_apply_write_result",
+                "result discriminator is invalid",
+            ),
         ))),
     }
 }
@@ -459,7 +478,7 @@ fn decode_validation_status(
         "valid" => Ok(ApplyWriteValidationStatus::Valid),
         "unknown" => Ok(ApplyWriteValidationStatus::Unknown),
         _ => Err(OperationError(PdsContextError::Internal(
-            ServerFailure::new("validation status is invalid"),
+            ServerFailure::new("decode_validation_status", "validation status is invalid"),
         ))),
     }
 }
@@ -512,20 +531,21 @@ fn validation_status(value: ApplyWriteValidationStatus) -> &'static str {
 
 fn repository_operation_error(error: RepositoryOperationFailure) -> OperationError {
     OperationError(match error {
-        RepositoryOperationFailure::EmptyWrites => {
-            PdsContextError::InvalidRequest(ServerFailure::new("writes are required"))
-        }
-        RepositoryOperationFailure::InvalidSwap { .. } => {
-            PdsContextError::InvalidRequest(ServerFailure::new("commit swap differs"))
-        }
+        RepositoryOperationFailure::EmptyWrites => PdsContextError::InvalidRequest(
+            ServerFailure::new("repository_operation_error", "writes are required"),
+        ),
+        RepositoryOperationFailure::InvalidSwap { .. } => PdsContextError::InvalidRequest(
+            ServerFailure::new("repository_operation_error", "commit swap differs"),
+        ),
         RepositoryOperationFailure::Context(error) => error,
         RepositoryOperationFailure::RepoNotFound | RepositoryOperationFailure::RecordNotFound => {
             PdsContextError::NotFound
         }
         RepositoryOperationFailure::SigningFailed => PdsContextError::Forbidden,
-        RepositoryOperationFailure::StorageFailed => {
-            PdsContextError::Internal(ServerFailure::new("repository storage failed"))
-        }
+        RepositoryOperationFailure::StorageFailed => PdsContextError::Internal(ServerFailure::new(
+            "repository_operation_error",
+            "repository storage failed",
+        )),
     })
 }
 
@@ -611,59 +631,81 @@ impl PdsOperations<'_> {
         let validated_str = validated
             .as_str()
             .ok_or_else(|| {
-                PdsContextError::InvalidRequest(ServerFailure::new("handle validation failed"))
-            })?
-            .to_owned();
-
-        let unique = self
-            .pds
-            .check_handle_uniqueness(NecoJsonValue::Str(validated_str))?;
-        let unique_str = unique
-            .as_str()
-            .ok_or_else(|| {
                 PdsContextError::InvalidRequest(ServerFailure::new(
-                    "handle uniqueness check failed",
+                    "server_create_account",
+                    "handle validation failed",
                 ))
             })?
             .to_owned();
 
-        self.pds.verify_invite_code(invite_code.as_deref())?;
+        let hash_val = self.pds.hash(NecoJsonValue::Str(password))?;
+        let password_hash = hash_val
+            .as_str()
+            .ok_or_else(|| {
+                PdsContextError::InvalidRequest(ServerFailure::new(
+                    "server_create_account",
+                    "password hash failed",
+                ))
+            })?
+            .to_owned();
 
         let migration_did = optional_string(input, "did");
         let did = if let Some(did) = &migration_did {
+            let unique = self
+                .pds
+                .check_handle_uniqueness(NecoJsonValue::Str(validated_str.clone()))?;
+            let unique_str = unique
+                .as_str()
+                .ok_or_else(|| {
+                    PdsContextError::InvalidRequest(ServerFailure::new(
+                        "server_create_account",
+                        "handle uniqueness check failed",
+                    ))
+                })?
+                .to_owned();
+            let _ = unique_str;
             Did::new(did).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("invalid migration did")
+                    ServerFailure::new("server_create_account", "invalid migration did")
                         .with_subject(cause.input())
                         .with_source(cause),
                 )
             })?;
             did.clone()
         } else {
-            let did_val = self
-                .pds
-                .generate_did(NecoJsonValue::Str(unique_str.clone()))?;
+            let mut gen_fields = vec![
+                (
+                    "unique-handle".to_owned(),
+                    NecoJsonValue::Str(validated_str.clone()),
+                ),
+                (
+                    "password-hash".to_owned(),
+                    NecoJsonValue::Str(password_hash.clone()),
+                ),
+            ];
+            if let Some(email_val) = &email {
+                gen_fields.push(("email".to_owned(), NecoJsonValue::Str(email_val.clone())));
+            }
+            if let Some(code) = &invite_code {
+                gen_fields.push(("inviteCode".to_owned(), NecoJsonValue::Str(code.clone())));
+            }
+            let did_val = self.pds.generate_did(NecoJsonValue::Obj(gen_fields))?;
             did_val
                 .as_str()
                 .ok_or_else(|| {
-                    PdsContextError::InvalidRequest(ServerFailure::new("did generation failed"))
+                    PdsContextError::InvalidRequest(ServerFailure::new(
+                        "server_create_account",
+                        "did generation failed",
+                    ))
                 })?
                 .to_owned()
         };
-
-        let hash_val = self.pds.hash(NecoJsonValue::Str(password))?;
-        let password_hash = hash_val
-            .as_str()
-            .ok_or_else(|| {
-                PdsContextError::InvalidRequest(ServerFailure::new("password hash failed"))
-            })?
-            .to_owned();
 
         let mut store_fields = vec![
             ("did".to_owned(), NecoJsonValue::Str(did.clone())),
             (
                 "unique-handle".to_owned(),
-                NecoJsonValue::Str(unique_str.clone()),
+                NecoJsonValue::Str(validated_str.clone()),
             ),
             (
                 "password-hash".to_owned(),
@@ -683,7 +725,7 @@ impl PdsOperations<'_> {
 
         Ok(NecoJsonValue::Obj(vec![
             ("did".to_owned(), NecoJsonValue::Str(did)),
-            ("handle".to_owned(), NecoJsonValue::Str(unique_str)),
+            ("handle".to_owned(), NecoJsonValue::Str(validated_str)),
         ]))
     }
 
@@ -712,6 +754,7 @@ impl PdsOperations<'_> {
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
                 OperationError(PdsContextError::Internal(ServerFailure::new(
+                    "validate_credentials_op",
                     "did missing in credentials result",
                 )))
             })?
@@ -734,6 +777,7 @@ impl PdsOperations<'_> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 PdsContextError::InvalidRequest(ServerFailure::new(
+                    "issue_session_pair_from_login",
                     "account.from-credentials is required",
                 ))
             })?;
@@ -1042,7 +1086,7 @@ impl PdsOperations<'_> {
     ) -> Result<NecoJsonValue, PdsContextError> {
         let repo = Did::new(&ctx_required_string(input, "repo")?).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid repo identifier")
+                ServerFailure::new("datum_record_create", "invalid repo identifier")
                     .with_subject(cause.input())
                     .with_source(cause),
             )
@@ -1073,7 +1117,10 @@ impl PdsOperations<'_> {
         let output = self.pds.get_record(&repo, &collection, &rkey)?;
         let cid = output.get("cid").cloned();
         let value = output.get("value").cloned().ok_or_else(|| {
-            PdsContextError::Internal(ServerFailure::new("record value is absent"))
+            PdsContextError::Internal(ServerFailure::new(
+                "datum_record_get",
+                "record value is absent",
+            ))
         })?;
         let mut fields = vec![
             (
@@ -1108,7 +1155,7 @@ impl PdsOperations<'_> {
     ) -> Result<NecoJsonValue, PdsContextError> {
         let repo = Did::new(&ctx_required_string(input, "repo")?).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid repo identifier")
+                ServerFailure::new("datum_record_put", "invalid repo identifier")
                     .with_subject(cause.input())
                     .with_source(cause),
             )
@@ -1135,7 +1182,7 @@ impl PdsOperations<'_> {
     ) -> Result<NecoJsonValue, PdsContextError> {
         let repo = Did::new(&ctx_required_string(input, "repo")?).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid repo identifier")
+                ServerFailure::new("datum_record_delete", "invalid repo identifier")
                     .with_subject(cause.input())
                     .with_source(cause),
             )
@@ -1166,12 +1213,13 @@ impl PdsOperations<'_> {
                 .resolve_handle_typed(&handle)
                 .map_err(|error| match error {
                     PdsContextError::NotFound => operation_error(PdsContextError::InvalidRequest(
-                        ServerFailure::new("actor handle is not registered").with_subject(actor),
+                        ServerFailure::new("actor_did", "actor handle is not registered")
+                            .with_subject(actor),
                     )),
                     other => operation_error(other),
                 }),
             Err(cause) => Err(operation_error(PdsContextError::InvalidRequest(
-                ServerFailure::new("actor is invalid")
+                ServerFailure::new("actor_did", "actor is invalid")
                     .with_subject(actor)
                     .with_source(cause),
             ))),
@@ -1191,7 +1239,7 @@ impl PdsOperations<'_> {
     fn get_timeline(&mut self, input: &NecoJsonValue) -> Result<NecoJsonValue, OperationError> {
         let did = Did::new(required_string(input, "did")?).map_err(|cause| {
             OperationError(PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid auth did")
+                ServerFailure::new("get_timeline", "invalid auth did")
                     .with_subject(cause.input())
                     .with_source(cause),
             ))
@@ -1207,7 +1255,7 @@ impl PdsOperations<'_> {
     fn list_notifications(&self, input: &NecoJsonValue) -> Result<NecoJsonValue, OperationError> {
         let did = Did::new(required_string(input, "did")?).map_err(|cause| {
             OperationError(PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid auth did")
+                ServerFailure::new("list_notifications", "invalid auth did")
                     .with_subject(cause.input())
                     .with_source(cause),
             ))
@@ -1217,7 +1265,7 @@ impl PdsOperations<'_> {
             .unwrap_or(25);
         if limit == 0 {
             return Err(OperationError(PdsContextError::InvalidRequest(
-                ServerFailure::new("notification limit must be positive"),
+                ServerFailure::new("list_notifications", "notification limit must be positive"),
             )));
         }
         self.pds
@@ -1229,7 +1277,7 @@ impl PdsOperations<'_> {
         let uri =
             neco_atproto_core::AtUri::new(required_string(input, "uri")?).map_err(|cause| {
                 OperationError(PdsContextError::InvalidRequest(
-                    ServerFailure::new("uri is invalid")
+                    ServerFailure::new("get_post_thread", "uri is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 ))
@@ -1239,11 +1287,13 @@ impl PdsOperations<'_> {
             .filter(|collection| collection.as_str() == "app.bsky.feed.post")
             .ok_or_else(|| {
                 OperationError(PdsContextError::InvalidRequest(ServerFailure::new(
+                    "get_post_thread",
                     "uri must identify an app.bsky.feed.post record",
                 )))
             })?;
         let rkey = uri.record_key().ok_or_else(|| {
             OperationError(PdsContextError::InvalidRequest(ServerFailure::new(
+                "get_post_thread",
                 "uri must identify a record",
             )))
         })?;
@@ -1281,7 +1331,7 @@ impl PdsOperations<'_> {
     ) -> Result<NecoJsonValue, OperationError> {
         if !visited.insert(uri.to_owned()) {
             return Err(OperationError(PdsContextError::InvalidRequest(
-                ServerFailure::new("thread contains a cyclic reply reference"),
+                ServerFailure::new("thread_view", "thread contains a cyclic reply reference"),
             )));
         }
         let post = self.post_view(did, uri, &record)?;
@@ -1318,6 +1368,7 @@ impl PdsOperations<'_> {
                         .and_then(NecoJsonValue::as_str)
                         .ok_or_else(|| {
                             OperationError(PdsContextError::Internal(ServerFailure::new(
+                                "thread_view",
                                 "listed post URI is absent",
                             )))
                         })?;
@@ -1362,11 +1413,13 @@ impl PdsOperations<'_> {
             .and_then(NecoJsonValue::as_str)
             .ok_or_else(|| {
                 OperationError(PdsContextError::Internal(ServerFailure::new(
+                    "post_view",
                     "post record cid is absent",
                 )))
             })?;
         let value = record.get("value").cloned().ok_or_else(|| {
             OperationError(PdsContextError::Internal(ServerFailure::new(
+                "post_view",
                 "post record value is absent",
             )))
         })?;
@@ -1375,6 +1428,7 @@ impl PdsOperations<'_> {
             .and_then(NecoJsonValue::as_str)
             .ok_or_else(|| {
                 OperationError(PdsContextError::Internal(ServerFailure::new(
+                    "post_view",
                     "post record createdAt is absent",
                 )))
             })?
@@ -1388,6 +1442,7 @@ impl PdsOperations<'_> {
             .and_then(NecoJsonValue::as_str)
             .ok_or_else(|| {
                 OperationError(PdsContextError::Internal(ServerFailure::new(
+                    "post_view",
                     "repository handle is absent",
                 )))
             })?;
@@ -1425,7 +1480,8 @@ impl PdsOperations<'_> {
                 | "posts_and_author_threads"
         ) {
             return Err(operation_error(PdsContextError::InvalidRequest(
-                ServerFailure::new("author feed filter is invalid").with_subject(filter),
+                ServerFailure::new("feed_for_repository", "author feed filter is invalid")
+                    .with_subject(filter),
             )));
         }
         let records =
@@ -1435,10 +1491,12 @@ impl PdsOperations<'_> {
             {
                 Ok(records) => records,
                 Err(PdsContextError::NotFound) => {
-                    self.pds.get_account(NecoJsonValue::Obj(vec![(
-                        "did".to_owned(),
-                        NecoJsonValue::Str(did.as_str().to_owned()),
-                    )]))?;
+                    self.pds
+                        .get_account(NecoJsonValue::Obj(vec![(
+                            "did".to_owned(),
+                            NecoJsonValue::Str(did.as_str().to_owned()),
+                        )]))
+                        .map_err(operation_error)?;
                     return Ok(NecoJsonValue::Obj(vec![(
                         "feed".to_owned(),
                         NecoJsonValue::Arr(Vec::new()),
@@ -1518,6 +1576,7 @@ impl PdsOperations<'_> {
                     .and_then(NecoJsonValue::as_str)
                     .ok_or_else(|| {
                         OperationError(PdsContextError::Internal(ServerFailure::new(
+                            "feed_for_repository",
                             "listed post URI is absent",
                         )))
                     })?;
@@ -1542,7 +1601,7 @@ fn required_string(input: &NecoJsonValue, key: &str) -> Result<String, Operation
         .map(str::to_owned)
         .ok_or_else(|| {
             OperationError(PdsContextError::InvalidRequest(
-                ServerFailure::new("required field is absent").with_subject(key),
+                ServerFailure::new("required_string", "required field is absent").with_subject(key),
             ))
         })
 }
@@ -1554,7 +1613,8 @@ fn ctx_required_string(input: &NecoJsonValue, key: &str) -> Result<String, PdsCo
         .map(str::to_owned)
         .ok_or_else(|| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("required field is absent").with_subject(key.to_string()),
+                ServerFailure::new("ctx_required_string", "required field is absent")
+                    .with_subject(key.to_string()),
             )
         })
 }
@@ -1572,13 +1632,15 @@ fn optional_usize(input: &NecoJsonValue, key: &str) -> Result<Option<usize>, Pds
         .get(key)
         .map(|value| {
             let number = match value {
-                NecoJsonValue::Num(number) => usize::try_from(number).ok(),
+                NecoJsonValue::Int(number) => necoherence::Natural::try_from_integer(number)
+                    .ok()
+                    .and_then(|nat| usize::try_from(&nat).ok()),
                 NecoJsonValue::Str(value) => value.parse().ok(),
                 _ => None,
             };
             number.ok_or_else(|| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("must be a nonnegative integer")
+                    ServerFailure::new("optional_usize", "must be a nonnegative integer")
                         .with_subject(key.to_string()),
                 )
             })
@@ -1604,10 +1666,7 @@ fn json_field(input: &NecoJsonValue, key: &str) -> Option<NecoJsonValue> {
 }
 
 fn json_to_string(value: &NecoJsonValue) -> String {
-    serde_json::to_vec(value)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_default()
+    necoherence::semantic_codegen_runtime::encode_json(value).unwrap_or_default()
 }
 
 fn repository_did(context: &mut dyn PdsContext, repository: &str) -> Result<Did, PdsContextError> {
@@ -1622,11 +1681,14 @@ fn repository_did(context: &mut dyn PdsContext, repository: &str) -> Result<Did,
                 .get("did")
                 .and_then(NecoJsonValue::as_str)
                 .ok_or_else(|| {
-                    PdsContextError::InvalidRequest(ServerFailure::new("resolved DID is absent"))
+                    PdsContextError::InvalidRequest(ServerFailure::new(
+                        "repository_did",
+                        "resolved DID is absent",
+                    ))
                 })?;
             Did::new(did).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("resolved DID is invalid")
+                    ServerFailure::new("repository_did", "resolved DID is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 )
@@ -1647,12 +1709,6 @@ fn record_write_output(output: CreateRecordOutput) -> NecoJsonValue {
 
 fn operation_error(err: PdsContextError) -> OperationError {
     OperationError(err)
-}
-
-impl From<PdsContextError> for OperationError {
-    fn from(value: PdsContextError) -> Self {
-        operation_error(value)
-    }
 }
 
 #[cfg(test)]
@@ -1697,7 +1753,7 @@ mod tests {
             )]),
         )]);
         assert!(
-            matches!(post_view_error(record), OperationError(PdsContextError::Internal(failure)) if failure.condition == "post record cid is absent")
+            matches!(post_view_error(record), OperationError(PdsContextError::Internal(failure)) if failure.condition() == "post record cid is absent")
         );
     }
 
@@ -1705,7 +1761,7 @@ mod tests {
     fn post_view_rejects_missing_value() {
         let record = JsonValue::Obj(vec![("cid".into(), JsonValue::Str("cid".into()))]);
         assert!(
-            matches!(post_view_error(record), OperationError(PdsContextError::Internal(failure)) if failure.condition == "post record value is absent")
+            matches!(post_view_error(record), OperationError(PdsContextError::Internal(failure)) if failure.condition() == "post record value is absent")
         );
     }
 
@@ -1716,7 +1772,7 @@ mod tests {
             ("value".into(), JsonValue::Obj(Vec::new())),
         ]);
         assert!(
-            matches!(post_view_error(record), OperationError(PdsContextError::Internal(failure)) if failure.condition == "post record createdAt is absent")
+            matches!(post_view_error(record), OperationError(PdsContextError::Internal(failure)) if failure.condition() == "post record createdAt is absent")
         );
     }
 

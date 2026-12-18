@@ -12,7 +12,8 @@ load_catalog() ->
                         {ok, Resolved} ->
                             Goals = maps:get(<<"goals">>, Resolved),
                             RawRecipes = maps:get(<<"recipes">>, Resolved),
-                            Recipes = [encode_recipe(R, Signatures) || R <- RawRecipes],
+                            SignaturesJson = iolist_to_binary(json:encode(Signatures)),
+                            Recipes = [encode_recipe(R, SignaturesJson) || R <- RawRecipes],
                             Catalog = {Goals, Recipes},
                             persistent_term:put({neco_atproto_goals, catalog}, Catalog),
                             {ok, Catalog};
@@ -128,7 +129,7 @@ catalog_path() ->
             end
     end.
 
-encode_recipe(Recipe, Signatures) ->
+encode_recipe(Recipe, SignaturesJson) ->
     Id = maps:get(<<"id">>, Recipe),
     Goal = maps:get(<<"goal">>, Recipe),
     Args = [maps:get(<<"id">>, A) || A <- maps:get(<<"arguments">>, Recipe)],
@@ -137,14 +138,17 @@ encode_recipe(Recipe, Signatures) ->
         || S <- maps:get(<<"sites">>, Recipe)
     ],
     ExpectedJson = iolist_to_binary(json:encode(maps:get(<<"expected_basis">>, Recipe))),
-    Exchange = #{
-        <<"schema">> => <<"ncoh-checked-generation@5">>,
-        <<"basis">> => maps:get(<<"basis">>, Recipe),
-        <<"signatures">> => Signatures,
-        <<"composition">> => maps:get(<<"composition">>, Recipe),
-        <<"entrypoints">> => []
-    },
-    ExchangeJson = iolist_to_binary(json:encode(Exchange)),
+    BasisJson = iolist_to_binary(json:encode(maps:get(<<"basis">>, Recipe))),
+    CompJson = iolist_to_binary(json:encode(maps:get(<<"composition">>, Recipe))),
+    ExchangeJson = iolist_to_binary([
+        <<"{\"schema\":\"ncoh-checked-generation@5\",\"basis\":">>,
+        BasisJson,
+        <<",\"signatures\":">>,
+        SignaturesJson,
+        <<",\"composition\":">>,
+        CompJson,
+        <<",\"entrypoints\":[]}">>
+    ]),
     {Id, Goal, Args, Sites, ExpectedJson, ExchangeJson}.
 
 cache_get(Key) ->

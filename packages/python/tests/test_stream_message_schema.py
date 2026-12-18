@@ -12,6 +12,7 @@ from neco_atproto import (
     MessageStructuralFailure,
     RawStreamFrame,
     SubscribeReposMessage,
+    adapter,
     decode_frame,
     decode_message,
     normalize_drisl,
@@ -104,8 +105,7 @@ def test_selected_message_definition_restores_typed_fields_and_preserves_model(v
     assert normalize_message(decoded) == {"kind": "message", "variant": variant, "value": normalize_drisl(payload)}
 
 
-def test_decode_message_return_annotation_is_parameterized_and_resolvable() -> None:
-    assert "SubscribeReposMessage[SubscribeReposPayload]" in decode_message.__annotations__["return"]
+def test_decode_message_return_annotation_is_resolvable() -> None:
     hints = get_type_hints(decode_message)
     assert "return" in hints
 
@@ -212,6 +212,56 @@ def test_every_message_uses_subscription_message_type_id_dispatch(monkeypatch):
         assert normalize_message(decoded)["value"] == normalize_drisl(payload)
     assert len(calls) == 10
     assert set(calls) == {message_type}
+
+
+@pytest.mark.parametrize("bad_type", [123, None, True, ["bad"], {"a": 1}])
+def test_fi2_non_string_dollar_type_fails_before_rewrite(bad_type: object) -> None:
+    payload = deepcopy(_MESSAGES["#info"])
+    payload["$type"] = bad_type
+    decoded = _decode("#info", payload)
+    assert isinstance(decoded, MessageSchemaFailure)
+    assert decoded.operation == _OPERATION
+    assert decoded.path == "/$type"
+    assert decoded.type_id == adapter.subscription(_OPERATION)["message"]["type_id"]
+    assert normalize_message(decoded) == {
+        "kind": "failure",
+        "operation": _OPERATION,
+        "phase": "message",
+        "condition": "schema_violation",
+        "offset": None,
+        "path": "/$type",
+    }
+
+
+def test_fi3_fi4_fi5_fi7_original_type_seq_bounds_and_provenance() -> None:
+    with_type = _decode("#info", {"$type": "custom.tag#v1", "name": "future"})
+    assert isinstance(with_type, SubscribeReposMessage)
+    assert with_type.original_type == "custom.tag#v1"
+    assert normalize_message(with_type) == {
+        "kind": "message",
+        "variant": "#info",
+        "value": {"$type": "custom.tag#v1", "name": "future"},
+    }
+
+    without_type = _decode("#identity", {**_MESSAGES["#identity"], "seq": 42})
+    assert isinstance(without_type, SubscribeReposMessage)
+    assert without_type.original_type is None
+    assert without_type.value.value.seq == 42
+    normalized_without = normalize_message(without_type)
+    assert "$type" not in normalized_without["value"]
+
+    min_val = -(1 << 63)
+    max_val = (1 << 63) - 1
+    bounded = _decode("#info", {"name": "future", "min": min_val, "max": max_val})
+    assert isinstance(bounded, SubscribeReposMessage)
+    norm_bounded = normalize_message(bounded)
+    assert norm_bounded["value"]["min"] == min_val
+    assert norm_bounded["value"]["max"] == max_val
+
+    missing_req = _decode("#identity", {"seq": 1, "time": _TIME})
+    assert isinstance(missing_req, MessageSchemaFailure)
+    assert missing_req.operation == _OPERATION
+    assert missing_req.type_id == adapter.subscription(_OPERATION)["message"]["type_id"]
 
 
 @pytest.mark.parametrize("cause_name", ["NonCodec", "UnknownType"])

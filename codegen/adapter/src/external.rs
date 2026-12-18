@@ -118,18 +118,26 @@ pub fn validate_origin(origin: &Origin, sources: &[SourceIdentity], section: boo
     if !section {
         return Ok(());
     }
-    let locator = &origin.locator;
-    if locator.len() != 5 || locator[0] != "section" || locator[2] != "lines" {
+    let [tag, _heading, lines, start_raw, end_raw] = origin.locator.as_slice() else {
+        return Err(failure(
+            "/origin/locator",
+            Condition::AttributeType,
+            "external specification locator requires [section, heading, lines, start, end]",
+        ));
+    };
+    if tag != "section" || lines != "lines" {
         return Err(failure(
             "/origin/locator",
             Condition::AttributeType,
             "external specification locator requires [section, heading, lines, start, end]",
         ));
     }
-    let start = locator[3].parse::<usize>().ok();
-    let end = locator[4].parse::<usize>().ok();
-    if !matches!((start,end), (Some(s),Some(e)) if s > 0 && s <= e && s.to_string() == locator[3] && e.to_string() == locator[4])
-    {
+    let start = start_raw.parse::<usize>().ok();
+    let end = end_raw.parse::<usize>().ok();
+    if !matches!(
+        (start, end),
+        (Some(s), Some(e)) if s > 0 && s <= e && s.to_string() == *start_raw && e.to_string() == *end_raw
+    ) {
         return Err(failure(
             "/origin/locator",
             Condition::InvalidConstraintRange,
@@ -238,8 +246,9 @@ pub fn sdk_selection_auth_basis(
 
 pub fn decode_external_declarations(bytes: &[u8]) -> Result<ExternalDeclarations> {
     crate::parse_json(bytes)?;
-    let mut declarations: ExternalDeclarations = serde_json::from_slice(bytes)
-        .map_err(|e| failure("/external", Condition::AttributeType, e.to_string()))?;
+    let mut declarations: ExternalDeclarations = serde_json::from_slice(bytes).map_err(|e| {
+        failure("/external", Condition::AttributeType, e.to_string()).with_source(e)
+    })?;
     if declarations.schema != "atproto-external-conditions@1" {
         return Err(failure(
             "/schema",
@@ -654,5 +663,35 @@ pub(crate) mod exact_json {
         ExactValue::deserialize(d)?
             .into_exact()
             .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_origin;
+    use crate::failure::Condition;
+    use necoherence::semantic_types::{Origin, SourceIdentity};
+    use std::error::Error;
+
+    #[test]
+    fn external_origin_failure_names_condition() {
+        let source = SourceIdentity {
+            repository: "example/repo".to_owned(),
+            revision: "rev1".to_owned(),
+            path: "spec.md".to_owned(),
+            content_digest: "0".repeat(64),
+        };
+        let origin = Origin {
+            source: source.clone(),
+            locator: vec![
+                "section".to_owned(),
+                "Heading".to_owned(),
+                "lines".to_owned(),
+                "1".to_owned(),
+            ],
+        };
+        let error = validate_origin(&origin, &[source], true).unwrap_err();
+        assert!(error.source().is_none());
+        assert_eq!(error.condition, Condition::AttributeType);
     }
 }

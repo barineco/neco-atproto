@@ -4,7 +4,7 @@
 
 Node.js ESM SDK providing a thin HTTP client entry point, Lexicon-generated types and codecs, pure DRISL, CAR, and firehose decoders, XRPC wire codecs, permission-set evaluation, and multi-step workflow execution for AT Protocol.
 
-Requires TypeScript 5 and Node 22 or later with `necoherence` 0.4.0 and `necoherence-http-adapter` 0.4.0.
+Requires TypeScript 5 and Node 22 or later with `necoherence` 0.5.0 and `necoherence-http-adapter` 0.5.0.
 
 ## Build
 
@@ -59,7 +59,8 @@ The root entry point (`./dist/lib.js`) exposes namespace exports alongside flatt
 | DRISL decoding | `decodeDrisl` (pure deterministic CBOR decoder) |
 | CAR decoding | `decodeCar` (pure bounded CAR v1 archive decoder) |
 | Stream decoding | `decodeFrame`, `decodeMessage` (firehose frame validation) |
-| XRPC wire | `encodeRequest`, `decodeResponse` (XRPC codecs and error decoding) |
+| XRPC request wire | `encodeRequest` (XRPC request codec) |
+| XRPC response wire | `decodeOutput`, `decodeError` (XRPC response and error codecs) |
 | Permissions | `admitPermissionSetDocument`, `authorizePermissionSet` |
 | Low-level HTTP execution | `FetchNetworkExecutor`, `executeNetworkOperation` |
 

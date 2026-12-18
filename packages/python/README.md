@@ -4,7 +4,7 @@
 
 AT Protocol Python SDK providing a thin HTTP client entry point, Lexicon-generated types and codecs, pure DRISL, CAR, and firehose decoders, XRPC wire codecs, permission-set evaluation, and multi-step workflow execution.
 
-Requires Python 3.12 or later with `necoherence` 0.4.0 and `necoherence-http-adapter` 0.4.0.
+Requires Python 3.12 or later with `necoherence` 0.5.0 and `necoherence-http-adapter` 0.5.0.
 
 ## Installation
 
@@ -39,7 +39,7 @@ query = encode_query(operation, params)
 
 | Module | Role |
 |---|---|
-| `neco_atproto.client` | Thin HTTP client entry point (immutable session, generic calls, recipes, and typed errors) |
+| `neco_atproto.client` | Thin HTTP client entry point (atomic session holder, generic calls, recipes, and typed errors) |
 | `neco_atproto.lexicon` | Lexicon-derived types, value codecs, and type stubs (`lexicon.pyi`) |
 | `neco_atproto.adapter` | Type descriptors, default-aware decoding, grapheme and rkey validation, and `NotMaterialized` lookup |
 | `neco_atproto.drisl` | Pure deterministic CBOR decoder |
@@ -51,6 +51,15 @@ query = encode_query(operation, params)
 | `neco_atproto.network_binding` | Single-operation HTTP execution (`HttpNetworkExecutor`) and retry policy |
 
 See [docs/languages.md](../../docs/languages.md) for cross-language correspondence and [docs/terminology.md](../../docs/terminology.md) for concept definitions.
+
+Each client holds an atomic session state:
+
+- `restore_session`: creates a new client from a saved session
+- `with_bearer`: creates a new client with a bearer token
+- `without_session`: creates a new anonymous client
+- `login`: signs in and updates the held session
+- `refresh_session_exchange`: refreshes the held session atomically
+- `delete_session_exchange`: deletes and clears the held session
 
 ## Verification
 

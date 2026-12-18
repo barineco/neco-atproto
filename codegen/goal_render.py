@@ -178,99 +178,150 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         "",
         "const GOALS_CATALOG_GZ: &[u8] = include_bytes!(\"goals_catalog.json.gz\");",
         "",
-        "fn resolve_value(value: &serde_json::Value, resolved: &[serde_json::Value], limit: usize) -> Result<serde_json::Value, GenerationFailure> {",
+        "fn json_field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {",
         "    match value {",
-        "        serde_json::Value::Array(items) => {",
+        "        JsonValue::Obj(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),",
+        "        _ => None,",
+        "    }",
+        "}",
+        "",
+        "fn json_str(value: &JsonValue) -> Option<&str> {",
+        "    match value {",
+        "        JsonValue::Str(text) => Some(text.as_str()),",
+        "        _ => None,",
+        "    }",
+        "}",
+        "",
+        "fn json_arr(value: &JsonValue) -> Option<&[JsonValue]> {",
+        "    match value {",
+        "        JsonValue::Arr(items) => Some(items.as_slice()),",
+        "        _ => None,",
+        "    }",
+        "}",
+        "",
+        "fn resolve_value(value: &JsonValue, resolved: &[JsonValue], limit: usize) -> Result<JsonValue, GenerationFailure> {",
+        "    match value {",
+        "        JsonValue::Arr(items) => {",
         "            let mut out = Vec::with_capacity(items.len());",
         "            for item in items {",
         "                out.push(resolve_value(item, resolved, limit)?);",
         "            }",
-        "            Ok(serde_json::Value::Array(out))",
+        "            Ok(JsonValue::Arr(out))",
         "        }",
-        "        serde_json::Value::Object(map) => {",
+        "        JsonValue::Obj(map) => {",
         "            if map.len() == 1 {",
-        "                if let Some(ref_val) = map.get(\"$catalog_ref\") {",
-        "                    let index = ref_val.as_u64().ok_or_else(|| GenerationFailure::Encoding(\"invalid $catalog_ref index\".into()))? as usize;",
-        "                    if index >= limit {",
-        "                        return Err(GenerationFailure::Encoding(format!(\"missing or cyclic $catalog_ref {index}\")));",
+        "                if let Some((key, ref_val)) = map.first() {",
+        "                    if key == \"$catalog_ref\" {",
+        "                        let index = match ref_val {",
+        "                            JsonValue::Int(int_val) => match int_val.to_string().parse::<usize>() {",
+        "                                Ok(idx) => idx,",
+        "                                Err(err) => {",
+        "                                    let _ = err;",
+        "                                    return Err(GenerationFailure::Syntax { path: \"$\".into(), message: \"invalid $catalog_ref index\".into() });",
+        "                                }",
+        "                            },",
+        "                            _ => return Err(GenerationFailure::Syntax { path: \"$\".into(), message: \"invalid $catalog_ref index\".into() }),",
+        "                        };",
+        "                        if index >= limit {",
+        "                            return Err(GenerationFailure::Syntax { path: \"$\".into(), message: format!(\"missing or cyclic $catalog_ref {index}\") });",
+        "                        }",
+        "                        return match resolved.get(index) {",
+        "                            Some(item) => Ok(item.clone()),",
+        "                            None => Err(GenerationFailure::Syntax { path: \"$\".into(), message: format!(\"missing or cyclic $catalog_ref {index}\") }),",
+        "                        };",
         "                    }",
-        "                    return Ok(resolved[index].clone());",
         "                }",
         "            }",
-        "            let mut out = serde_json::Map::with_capacity(map.len());",
+        "            let mut out = Vec::with_capacity(map.len());",
         "            for (k, v) in map {",
         "                if k == \"$catalog_ref\" {",
-        "                    return Err(GenerationFailure::Encoding(\"malformed $catalog_ref object\".into()));",
+        "                    return Err(GenerationFailure::Syntax { path: \"$\".into(), message: \"malformed $catalog_ref object\".into() });",
         "                }",
-        "                out.insert(k.clone(), resolve_value(v, resolved, limit)?);",
+        "                out.push((k.clone(), resolve_value(v, resolved, limit)?));",
         "            }",
-        "            Ok(serde_json::Value::Object(out))",
+        "            Ok(JsonValue::Obj(out))",
         "        }",
         "        other => Ok(other.clone()),",
         "    }",
         "}",
         "",
-        "pub fn resolve_catalog_json(text: &str) -> Result<serde_json::Value, GenerationFailure> {",
-        "    let mut root: serde_json::Value = serde_json::from_str(text).map_err(|err| GenerationFailure::Encoding(err.to_string()))?;",
-        "    let schema = root.get(\"schema\").and_then(|v| v.as_str()).ok_or_else(|| GenerationFailure::Encoding(\"missing goal catalog schema\".into()))?;",
+        "pub fn resolve_catalog_json(text: &str) -> Result<JsonValue, adapter::AdapterLoadFailure> {",
+        "    let mut root: JsonValue = necoherence::exact_json::parse_json_text(text).map_err(|err| adapter::AdapterLoadFailure::Json { resource: \"goals_catalog.json.gz\", source: crate::json_failure::JsonFailure::from_syntax(err) })?;",
+        "    let schema = json_field(&root, \"schema\").and_then(json_str).ok_or_else(|| adapter::AdapterLoadFailure::Generation(Arc::new(GenerationFailure::Syntax { path: \"$\".into(), message: \"missing goal catalog schema\".into() })))?;",
         "    if schema != \"atproto-goal-catalog@3\" {",
-        "        return Err(GenerationFailure::Encoding(format!(\"unsupported goal catalog schema: {schema}\")));",
+        "        return Err(adapter::AdapterLoadFailure::Generation(Arc::new(GenerationFailure::Syntax { path: \"$\".into(), message: format!(\"unsupported goal catalog schema: {schema}\") })));",
         "    }",
-        "    let shared_raw = root.get(\"shared\").and_then(|v| v.as_array()).ok_or_else(|| GenerationFailure::Encoding(\"missing shared table\".into()))?;",
-        "    let mut shared_resolved: Vec<serde_json::Value> = Vec::with_capacity(shared_raw.len());",
+        "    let shared_raw = json_field(&root, \"shared\").and_then(json_arr).ok_or_else(|| adapter::AdapterLoadFailure::Generation(Arc::new(GenerationFailure::Syntax { path: \"$\".into(), message: \"missing shared table\".into() })))?;",
+        "    let mut shared_resolved: Vec<JsonValue> = Vec::with_capacity(shared_raw.len());",
         "    for (idx, item) in shared_raw.iter().enumerate() {",
-        "        let expanded = resolve_value(item, &shared_resolved, idx)?;",
+        "        let expanded = resolve_value(item, &shared_resolved, idx).map_err(|err| adapter::AdapterLoadFailure::Generation(Arc::new(err)))?;",
         "        shared_resolved.push(expanded);",
         "    }",
-        "    let recipes_raw = root.get(\"recipes\").and_then(|v| v.as_array()).ok_or_else(|| GenerationFailure::Encoding(\"missing recipes array\".into()))?;",
+        "    let recipes_raw = json_field(&root, \"recipes\").and_then(json_arr).ok_or_else(|| adapter::AdapterLoadFailure::Generation(Arc::new(GenerationFailure::Syntax { path: \"$\".into(), message: \"missing recipes array\".into() })))?;",
         "    let mut recipes_resolved = Vec::with_capacity(recipes_raw.len());",
         "    for recipe in recipes_raw {",
-        "        recipes_resolved.push(resolve_value(recipe, &shared_resolved, shared_resolved.len())?);",
+        "        recipes_resolved.push(resolve_value(recipe, &shared_resolved, shared_resolved.len()).map_err(|err| adapter::AdapterLoadFailure::Generation(Arc::new(err)))?);",
         "    }",
-        "    if let Some(obj) = root.as_object_mut() {",
-        "        obj.insert(\"recipes\".into(), serde_json::Value::Array(recipes_resolved));",
-        "        obj.remove(\"shared\");",
+        "    if let JsonValue::Obj(ref mut obj) = root {",
+        "        obj.retain(|(k, _)| k != \"shared\" && k != \"recipes\");",
+        "        obj.push((\"recipes\".into(), JsonValue::Arr(recipes_resolved)));",
         "    }",
         "    Ok(root)",
         "}",
         "",
-        "fn catalog_json() -> Result<&'static serde_json::Value, GenerationFailure> {",
-        "    static CACHE: OnceLock<Result<serde_json::Value, String>> = OnceLock::new();",
+        "fn catalog_json() -> Result<&'static JsonValue, adapter::AdapterLoadFailure> {",
+        "    static CACHE: OnceLock<Result<JsonValue, adapter::AdapterLoadFailure>> = OnceLock::new();",
         "    let loaded = CACHE.get_or_init(|| {",
         "        let mut decoder = GzDecoder::new(GOALS_CATALOG_GZ);",
         "        let mut text = String::new();",
-        "        decoder.read_to_string(&mut text).map_err(|err| err.to_string())?;",
-        "        resolve_catalog_json(&text).map_err(|err| err.to_string())",
+        "        decoder.read_to_string(&mut text).map_err(|source| adapter::AdapterLoadFailure::Gzip { resource: \"goals_catalog.json.gz\", source: Arc::new(source) })?;",
+        "        resolve_catalog_json(&text)",
         "    });",
-        "    match loaded {",
-        "        Ok(value) => Ok(value),",
-        "        Err(message) => Err(GenerationFailure::Encoding(message.clone())),",
-        "    }",
+        "    loaded.as_ref().map_err(Clone::clone)",
         "}",
         "",
-        "pub fn admit_recipe(recipe: RecipeId) -> Result<&'static CheckedSignatureGeneration, GenerationFailure> {",
+        "pub fn admit_recipe(recipe: RecipeId) -> Result<&'static CheckedSignatureGeneration, adapter::AdapterLoadFailure> {",
         "    static CACHE: OnceLock<Mutex<BTreeMap<RecipeId, &'static CheckedSignatureGeneration>>> = OnceLock::new();",
         "    let map = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));",
-        "    if let Some(existing) = map.lock().map_err(|_| GenerationFailure::Encoding(\"recipe admission lock poisoned\".into()))?.get(&recipe).copied() {",
-        "        return Ok(existing);",
+        "    {",
+        "        let guard = match map.lock() {",
+        "            Ok(guard) => guard,",
+        "            Err(poisoned) => {",
+        "                drop(poisoned);",
+        "                return Err(adapter::AdapterLoadFailure::LockPoisoned(\"recipe admission\"));",
+        "            }",
+        "        };",
+        "        if let Some(existing) = guard.get(&recipe).copied() {",
+        "            return Ok(existing);",
+        "        }",
         "    }",
         "    let base = adapter::initialize()?.into_generation();",
         "    let catalog = catalog_json()?;",
-        "    let entry = catalog[\"recipes\"].get(recipe.index()).ok_or_else(|| GenerationFailure::Encoding(format!(\"missing recipe {}\", recipe.as_str())))?;",
-        "    let basis_text = serde_json::to_string(&entry[\"basis\"]).map_err(|err| GenerationFailure::Encoding(err.to_string()))?;",
-        "    let expected_text = serde_json::to_string(&entry[\"expected_basis\"]).map_err(|err| GenerationFailure::Encoding(err.to_string()))?;",
-        "    let basis = wire::decode_signature_basis(&basis_text)?;",
-        "    let expected = wire::decode_expected_signature_basis(&expected_text)?;",
+        "    let entry = json_field(catalog, \"recipes\").and_then(json_arr).and_then(|items| items.get(recipe.index())).ok_or_else(|| adapter::AdapterLoadFailure::MissingRecipe(recipe.as_str()))?;",
+        "    let basis_text = rt::encode_json(json_field(entry, \"basis\").unwrap_or(&JsonValue::Null)).map_err(|err| adapter::AdapterLoadFailure::Generation(Arc::new(err)))?;",
+        "    let expected_text = rt::encode_json(json_field(entry, \"expected_basis\").unwrap_or(&JsonValue::Null)).map_err(|err| adapter::AdapterLoadFailure::Generation(Arc::new(err)))?;",
+        "    let basis = wire::decode_signature_basis(&basis_text).map_err(|err| adapter::AdapterLoadFailure::Generation(Arc::new(err)))?;",
+        "    let expected = wire::decode_expected_signature_basis(&expected_text).map_err(|err| adapter::AdapterLoadFailure::Generation(Arc::new(err)))?;",
+        "    let composition = match json_field(entry, \"composition\") {",
+        "        Some(JsonValue::Null) | None => None,",
+        "        Some(value) => Some(value.clone()),",
+        "    };",
         "    let input = SignatureGenerationInput {",
         "        schema: base.input().schema.clone(),",
         "        basis,",
         "        signatures: base.input().signatures.clone(),",
-        "        composition: Some(entry[\"composition\"].clone()),",
+        "        composition,",
         "        entrypoints: Vec::new(),",
         "    };",
-        "    let admitted = admission::admit_signature_generation(&expected, input).map_err(|err| GenerationFailure::Admission(Box::new(err)))?;",
+        "    let admitted = admission::admit_signature_generation(&expected, input).map_err(|err| adapter::AdapterLoadFailure::Admission(Arc::new(err)))?;",
         "    let leaked: &'static CheckedSignatureGeneration = Box::leak(Box::new(admitted));",
-        "    let mut guard = map.lock().map_err(|_| GenerationFailure::Encoding(\"recipe admission lock poisoned\".into()))?;",
+        "    let mut guard = match map.lock() {",
+        "        Ok(guard) => guard,",
+        "        Err(poisoned) => {",
+        "            drop(poisoned);",
+        "            return Err(adapter::AdapterLoadFailure::LockPoisoned(\"recipe admission\"));",
+        "        }",
+        "    };",
         "    Ok(*guard.entry(recipe).or_insert(leaked))",
         "}",
     ]
@@ -390,7 +441,7 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         + "}}"
     )
     code.append(
-        "pub(crate) fn admit(self,cx:&lexicon::Context<'_>,generation:&CheckedSignatureGeneration)->Result<Self,rt::RuntimeFailure>{let reference=generation.graph().nodes.iter().find(|node|node.reference.definition_name.as_ref()==self.type_id()).map(|node|&node.reference).ok_or_else(||rt::representation(\"goal input type\"))?;match self{"
+        "pub(crate) fn admit(self,cx:&lexicon::Context<'_>,generation:&CheckedSignatureGeneration)->Result<Self,adapter::AdapterRuntimeFailure>{let reference=generation.graph().nodes.iter().find(|node|node.reference.definition_name.as_ref()==self.type_id()).map(|node|&node.reference).ok_or_else(||adapter::AdapterRuntimeFailure::Runtime(rt::RuntimeFailure::UnknownTargetType{target_id:self.type_id().to_owned()}))?;match self{"
     )
     for tid in input_types:
         v = input_variant_name(tid)
@@ -399,27 +450,27 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
             code.append(
                 "Self::"
                 + v
-                + "(value)=>{let wire=rt::encode_json(&value.write_wire(cx)?)?;Ok(Self::"
+                + "(value)=>{let wire=rt::encode_json(&value.write_wire(cx).map_err(adapter::AdapterRuntimeFailure::Runtime)?).map_err(adapter::AdapterRuntimeFailure::Number)?;Ok(Self::"
                 + v
                 + "(lexicon::decode_with_defaults::<lexicon::"
                 + resolved
-                + ">(cx,reference,&wire)?.into_value()))},"
+                + ">(cx,&wire).map_err(adapter::AdapterRuntimeFailure::Runtime)?.into_value()))},"
             )
         else:
             code.append(
                 "Self::"
                 + v
-                + "(value)=>{let wire=rt::encode_json(&value)?;let validator=necoherence::semantic_validation::PreparedValidator::new(generation.graph(),necoherence::semantic_validation::FormatWorkspace::empty());let defaulted=necoherence::semantic_validation::decode_with_defaults(&validator,reference,&wire).map_err(rt::RuntimeFailure::Defaults)?;Ok(Self::"
+                + "(value)=>{let wire=rt::encode_json(&value).map_err(adapter::AdapterRuntimeFailure::Number)?;let validator=necoherence::semantic_validation::PreparedValidator::new(generation.graph(),necoherence::semantic_validation::FormatWorkspace::empty());let defaulted=necoherence::semantic_validation::decode_with_defaults(&validator,reference,&wire).map_err(|err|adapter::AdapterRuntimeFailure::Runtime(rt::RuntimeFailure::Defaults(err)))?;Ok(Self::"
                 + v
                 + "(defaulted.value().clone()))},"
             )
     code.append("}}")
     code.append(
-        "pub(crate) fn write_wire_value(&self,cx:&lexicon::Context<'_>)->Result<JsonValue,rt::RuntimeFailure>{match self{"
+        "pub(crate) fn write_wire_value(&self,cx:&lexicon::Context<'_>)->Result<JsonValue,adapter::AdapterRuntimeFailure>{match self{"
         + ",".join(
             "Self::"
             + input_variant_name(tid)
-            + ("(value)=>value.write_wire(cx)" if resolve_materialized(tid) is not None else "(value)=>Ok(value.clone())")
+            + ("(value)=>value.write_wire(cx).map_err(adapter::AdapterRuntimeFailure::Runtime)" if resolve_materialized(tid) is not None else "(value)=>Ok(value.clone())")
             for tid in input_types
         )
         + "}}}"
@@ -436,21 +487,21 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
                 q(tid)
                 + "=>Some(lexicon::decode_with_defaults::<lexicon::"
                 + resolved
-                + ">(cx,reference,text).map(|value|Self::"
+                + ">(cx,text).map(|value|Self::"
                 + v
-                + "(value.into_value()))),"
+                + "(value.into_value())).map_err(adapter::AdapterRuntimeFailure::Runtime)),"
             )
         else:
             from_json_arms.append(
                 q(tid)
-                + "=>Some(necoherence::exact_json::parse_json_text(text).map_err(|err|rt::RuntimeFailure::Json(format!(\"{err:?}\"))).and_then(|value|{let cx=lexicon::initialize(generation).map_err(|cause|rt::representation(format!(\"{cause:?}\")))?;cx.validate_value("
+                + "=>Some(necoherence::exact_json::parse_json_text(text).map_err(|err|adapter::AdapterRuntimeFailure::Json(adapter::ParseJsonFailure(err))).and_then(|value|{let cx=lexicon::initialize(generation).map_err(adapter::AdapterRuntimeFailure::Basis)?;cx.validate_value("
                 + q(tid)
-                + ",&value)?;Ok(Self::"
+                + ",&value).map_err(adapter::AdapterRuntimeFailure::Runtime)?;Ok(Self::"
                 + v
                 + "(value))})),"
             )
     code.append(
-        "impl GoalInput{pub(crate) fn from_json(type_id:&str,cx:&lexicon::Context<'_>,generation:&CheckedSignatureGeneration,reference:&necoherence::semantic_types::TypeRef,text:&str)->Option<Result<Self,rt::RuntimeFailure>>{match type_id{"
+        "impl GoalInput{pub(crate) fn from_json(type_id:&str,cx:&lexicon::Context<'_>,generation:&CheckedSignatureGeneration,_reference:&necoherence::semantic_types::TypeRef,text:&str)->Option<Result<Self,adapter::AdapterRuntimeFailure>>{match type_id{"
         + "".join(from_json_arms)
         + "_=>None}}"
     )
@@ -501,10 +552,10 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
             return pattern + "(value)=>Ok(GoalValueView::Binary(value))"
         if resolve_materialized(tid) is None:
             return pattern + "(value)=>json_view(value.clone())"
-        return pattern + "(value)=>json_view(value.write_wire(cx)?)"
+        return pattern + "(value)=>json_view(value.write_wire(cx).map_err(adapter::AdapterRuntimeFailure::Runtime)?)"
 
     code.append(
-        "impl GoalValue{pub(crate) fn view(&self,cx:&lexicon::Context<'_>)->Result<GoalValueView<'_>,rt::RuntimeFailure>{match self{"
+        "impl GoalValue{pub(crate) fn view(&self,cx:&lexicon::Context<'_>)->Result<GoalValueView<'_>,adapter::AdapterRuntimeFailure>{match self{"
         + ",".join(goal_view(goal) for goal in catalog["goals"])
         + "}}}"
     )
@@ -645,7 +696,7 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
                 )
             elif op_id == "com.atproto.server.deleteSession":
                 code.append(
-                    "            if effect == \"clear-session\" { *run.effects.session = None; run.completed_effects.push(GoalEffect::SessionCleared { site }); }"
+                    "            if effect == \"clear-session\" { run.clear_session(recipe, site)?; }"
                 )
             elif op_id == "com.atproto.server.getServiceAuth":
                 code.append(
@@ -706,7 +757,7 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         "",
         "pub(crate) fn execute(recipe: RecipeId, inputs: &GoalInputs, run: &mut GoalRun<'_, '_>) -> Result<GoalValue, GoalFailureCause> {",
         "    let admitted_gen = admit_recipe(recipe).map_err(GoalFailureCause::Preparation)?;",
-        "    let prepared_admission = admitted_gen.prepare_admission().map_err(|err| GoalFailureCause::Preparation(GenerationFailure::Encoding(format!(\"{err:?}\"))))?.ok_or_else(|| GoalFailureCause::Preparation(GenerationFailure::Encoding(\"recipe composition absent\".into())))?;",
+        "    let prepared_admission = admitted_gen.prepare_admission().map_err(|err| GoalFailureCause::Preparation(adapter::AdapterLoadFailure::Admission(Arc::new(adapter::CompositionAdmissionFailure(format!(\"{err:?}\"))))))?.ok_or(GoalFailureCause::Preparation(adapter::AdapterLoadFailure::MissingComposition))?;",
         "    let prepared_run = PreparedRun::new(prepared_admission.admitted());",
         "    let descriptor = recipe.descriptor();",
         "    let mut initial_values: Vec<(InputId, SlotValue)> = Vec::new();",
@@ -718,10 +769,16 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         "            }",
         "            PortOwnership::VideoAcquisition => {",
         "                if let Some((audience, lxm, expires_at, _, _)) = &run.video_binding {",
+        "                    let adapter_cx = crate::initialize_lexicon().map_err(|cause| GoalFailureCause::Provider(GoalProviderFailure::Sdk(crate::SdkFailure::new(\"com.atproto.server.getServiceAuth\", crate::ExecutionPhase::Initialization, crate::SdkFailureKind::Initialization, crate::SdkCause::LexiconInitialization(cause)))))?;",
+        "                    let exp = rt::Integer::from(*expires_at);",
+        "                    let validated_exp = crate::execution_policy::service_expiry(adapter_cx, &exp).map_err(|cause| GoalFailureCause::Provider(match cause {",
+        "                        crate::execution_policy::ExpiryFailure::Policy(policy) => GoalProviderFailure::Policy(policy),",
+        "                        crate::execution_policy::ExpiryFailure::Runtime(runtime) => GoalProviderFailure::Sdk(crate::SdkFailure::new(\"com.atproto.server.getServiceAuth\", crate::ExecutionPhase::Codec, crate::SdkFailureKind::Runtime, crate::SdkCause::Runtime(runtime))),",
+        "                    }))?;",
         "                    JsonValue::Obj(vec![",
         "                        (\"aud\".into(), JsonValue::Str(audience.as_str().into())),",
         "                        (\"lxm\".into(), JsonValue::Str(lxm.as_str().into())),",
-        "                        (\"exp\".into(), JsonValue::Num((*expires_at).into())),",
+        "                        (\"exp\".into(), JsonValue::Int(validated_exp.into())),",
         "                    ])",
         "                } else {",
         "                    let input = inputs.get(recipe, port.id).ok_or_else(|| GoalFailureCause::Selection(GoalSelectionFailure::UnknownPort { recipe, port: port.id.into() }))?;",
@@ -739,7 +796,7 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         "    let pending_outputs: Arc<Mutex<BTreeMap<String, JsonValue>>> = Arc::new(Mutex::new(BTreeMap::new()));",
         "    let mut providers: Vec<Provider> = Vec::new();",
         "    for site in descriptor.sites {",
-        "        let signature = prepared_run.input().signatures.iter().find(|sig| sig.reference.identity == site.operation).ok_or_else(|| GoalFailureCause::Preparation(GenerationFailure::Encoding(format!(\"missing signature for {}\", site.operation))))?;",
+        "        let signature = prepared_run.input().signatures.iter().find(|sig| sig.reference.identity == site.operation).ok_or(GoalFailureCause::Preparation(adapter::AdapterLoadFailure::MissingSignature(site.operation)))?;",
         "        let site_id = site.id.to_owned();",
         "        let args_slot = Arc::clone(&pending_args);",
         "        let out_slot = Arc::clone(&pending_outputs);",
@@ -751,11 +808,25 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         "                prepare: Arc::new(move |arguments| {",
         "                    let params = slot_to_json(arguments.owned(&PortId(\"params\".into()))?, \"params\")?;",
         "                    let body = slot_to_json(arguments.owned(&PortId(\"input\".into()))?, \"input\")?;",
-        "                    args_slot.lock().map_err(|_| ExecutionFailure::InvalidPlan(\"goal argument lock poisoned\".into()))?.insert(prepare_site.clone(), (params, body));",
+        "                    let mut guard = match args_slot.lock() {",
+        "                        Ok(guard) => guard,",
+        "                        Err(poisoned) => {",
+        "                            drop(poisoned);",
+        "                            return Err(ExecutionFailure::InvalidPlan(\"goal argument lock poisoned\".into()));",
+        "                        }",
+        "                    };",
+        "                    guard.insert(prepare_site.clone(), (params, body));",
         "                    Ok(PreparedCall::Ready(Arc::new(build_attempt(recipe, &prepare_site, 0))))",
         "                }),",
         "                decode: Arc::new(move |_response| {",
-        "                    let output = out_slot.lock().map_err(|_| ExecutionFailure::InvalidPlan(\"goal output lock poisoned\".into()))?.remove(&decode_site).ok_or_else(|| ExecutionFailure::InvalidPlan(format!(\"missing output for {decode_site}\")))?;",
+        "                    let mut guard = match out_slot.lock() {",
+        "                        Ok(guard) => guard,",
+        "                        Err(poisoned) => {",
+        "                            drop(poisoned);",
+        "                            return Err(ExecutionFailure::InvalidPlan(\"goal output lock poisoned\".into()));",
+        "                        }",
+        "                    };",
+        "                    let output = guard.remove(&decode_site).ok_or_else(|| ExecutionFailure::InvalidPlan(format!(\"missing output for {decode_site}\")))?;",
         "                    Ok(CallResult {",
         "                        outcome: OutcomeId(\"success\".into()),",
         "                        outputs: vec![(PortId(\"output\".into()), SlotValue::Present(output))],",
@@ -770,8 +841,11 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         "    loop {",
         "        match progress {",
         "            Progress::Completed(exec::ExecutionResult::Success(outputs), _) => {",
-        "                let raw = outputs.into_iter().find(|(id, _)| *id == &GoalPortId(\"output\".into())).map(|(_, slot)| slot).unwrap_or(SlotValue::Null);",
-        "                let json = match raw { SlotValue::Present(value) => value, SlotValue::Null => JsonValue::Null, SlotValue::Absent => return Err(GoalFailureCause::Output(rt::representation(\"goal output absent\"))) };",
+        "                let raw = match outputs.into_iter().find(|(id, _)| *id == &GoalPortId(\"output\".into())) {",
+        "                    Some((_, slot)) => slot,",
+        "                    None => SlotValue::Null,",
+        "                };",
+        "                let json = match raw { SlotValue::Present(value) => value, SlotValue::Null => JsonValue::Null, SlotValue::Absent => return Err(GoalFailureCause::Output(adapter::AdapterRuntimeFailure::Contract(\"goal output absent\".to_owned()))) };",
         "                return decode_goal_value(recipe, json, run);",
         "            }",
         "            Progress::Completed(exec::ExecutionResult::Failure(embedding, value), _) => {",
@@ -781,9 +855,18 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         "                let send = execution.send_command().ok_or_else(|| GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::InvalidPlan(\"missing send command\".into()), provider: None }))?;",
         "                let attempt = send.prepared.input.attempt.clone();",
         "                let target_url = &send.prepared.input.instruction.target;",
-        "                let target_site = target_url.strip_prefix(\"https://goal.local/\").unwrap_or(target_url).to_owned();",
+        "                let target_site = match target_url.strip_prefix(\"https://goal.local/\") {",
+        "                    Some(rest) => rest,",
+        "                    None => target_url.as_str(),",
+        "                }.to_owned();",
         "                let site_meta = descriptor.sites.iter().find(|s| s.id == target_site).ok_or_else(|| GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::InvalidPlan(format!(\"unknown site {target_site}\")), provider: None }))?;",
-        "                let (params_json, input_json) = pending_args.lock().map_err(|_| GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::InvalidPlan(\"goal argument lock poisoned\".into()), provider: None }))?.remove(&target_site).ok_or_else(|| GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::InvalidPlan(format!(\"missing prepared arguments for {target_site}\")), provider: None }))?;",
+        "                let (params_json, input_json) = match pending_args.lock() {",
+        "                    Ok(mut guard) => guard.remove(&target_site).ok_or_else(|| GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::InvalidPlan(format!(\"missing prepared arguments for {target_site}\")), provider: None }))?,",
+        "                    Err(poisoned) => {",
+        "                        drop(poisoned);",
+        "                        return Err(GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::InvalidPlan(\"goal argument lock poisoned\".into()), provider: None }));",
+        "                    }",
+        "                };",
         "                let output_json = match dispatch_site(recipe, site_meta.id, site_meta.operation, site_effect(recipe, site_meta.id), params_json, input_json, run) {",
         "                    Ok(value) => value,",
         "                    Err(provider_err) => {",
@@ -791,7 +874,13 @@ def emit_rust_goals(catalog, adapter, signature, sources, selection) -> str:
         "                        return Err(GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::Provider(SiteId(target_site), message), provider: Some(provider_err) }));",
         "                    }",
         "                };",
-        "                pending_outputs.lock().map_err(|_| GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::InvalidPlan(\"goal output lock poisoned\".into()), provider: None }))?.insert(target_site, output_json);",
+        "                match pending_outputs.lock() {",
+        "                    Ok(mut guard) => { guard.insert(target_site, output_json); }",
+        "                    Err(poisoned) => {",
+        "                        drop(poisoned);",
+        "                        return Err(GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: ExecutionFailure::InvalidPlan(\"goal output lock poisoned\".into()), provider: None }));",
+        "                    }",
+        "                }",
         "                let handle = ExecutionHandle { value: Arc::<str>::from(format!(\"goal-{delivery_step}\")) };",
         "                progress = exec::resume(execution, ExecutionObservation::Start(StartObservation::Started { attempt, handle })).map_err(|failure| GoalFailureCause::Execution(GoalExecutionFailure { recipe, cause: failure.cause, provider: None }))?;",
         "            }",

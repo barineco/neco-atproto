@@ -57,9 +57,15 @@ impl<S: BlockStore> PdsState<S> {
         let previous = self.commit_manager.head().map(|(_, commit)| commit.rev());
         let observed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| MutationError::PublishFailed)?;
+            .map_err(|cause| MutationError::PublishFailed {
+                condition: "system time before Unix epoch",
+                source: Some(Box::new(cause)),
+            })?;
         let micros =
-            u64::try_from(observed.as_micros()).map_err(|_| MutationError::PublishFailed)?;
+            u64::try_from(observed.as_micros()).map_err(|cause| MutationError::PublishFailed {
+                condition: "revision timestamp overflow",
+                source: Some(Box::new(cause)),
+            })?;
         Tid::next(previous, micros, 0).map_err(|error| {
             MutationError::CommitInitFailed(neco_atproto_repo::CommitInitError::InvalidRev(error))
         })
@@ -142,10 +148,10 @@ pub fn mutation_err_to_pds(error: MutationError) -> PdsContextError {
         MutationError::RevisionNotIncreasing { .. } => {
             (false, "repository revision must increase", None)
         }
-        MutationError::PublishFailed => (false, "repository publication failed", None),
+        MutationError::PublishFailed { .. } => (false, "repository publication failed", None),
         MutationError::Store { .. } => (false, "repository storage failed", None),
     };
-    let mut failure = ServerFailure::new(condition);
+    let mut failure = ServerFailure::new("mutation_err_to_pds", condition);
     if let Some(subject) = subject {
         failure = failure.with_subject(subject);
     }
@@ -186,14 +192,14 @@ where
     ) -> Result<CreateRecordOutput, PdsContextError> {
         let at_id = AtIdentifier::new(repo.as_str()).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid DID")
+                ServerFailure::new("create_record", "invalid DID")
                     .with_subject(repo.as_str())
                     .with_source(cause),
             )
         })?;
         let nsid = Nsid::new(collection).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid collection NSID")
+                ServerFailure::new("create_record", "invalid collection NSID")
                     .with_subject(collection.to_string())
                     .with_source(cause),
             )
@@ -201,7 +207,7 @@ where
         let rkey_parsed = match rkey {
             Some(k) => RecordKey::new(k).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("invalid record key")
+                    ServerFailure::new("create_record", "invalid record key")
                         .with_subject(k.to_string())
                         .with_source(cause),
                 )
@@ -209,21 +215,22 @@ where
             None => RecordKey::new(self.next_tid().map_err(mutation_err_to_pds)?.as_str())
                 .map_err(|cause| {
                     PdsContextError::Internal(
-                        ServerFailure::new("failed to generate TID").with_source(cause),
+                        ServerFailure::new("create_record", "failed to generate TID")
+                            .with_source(cause),
                     )
                 })?,
         };
 
         let (bytes, cid) = encode_record(record).map_err(|e| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("DAG-CBOR encode failed").with_source(e),
+                ServerFailure::new("create_record", "DAG-CBOR encode failed").with_source(e),
             )
         })?;
 
         let locator = RecordLocator::new(
             neco_atproto_core::Did::new(at_id.as_str()).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("repository DID is invalid")
+                    ServerFailure::new("create_record", "repository DID is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 )
@@ -255,14 +262,14 @@ where
     ) -> Result<JsonValue, PdsContextError> {
         let nsid = Nsid::new(collection).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid collection NSID")
+                ServerFailure::new("get_record", "invalid collection NSID")
                     .with_subject(collection.to_string())
                     .with_source(cause),
             )
         })?;
         let rkey_parsed = RecordKey::new(rkey).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid record key")
+                ServerFailure::new("get_record", "invalid record key")
                     .with_subject(rkey.to_string())
                     .with_source(cause),
             )
@@ -278,7 +285,9 @@ where
         let record_cid = walker
             .find(commit.data(), &mst_key)
             .map_err(|e| {
-                PdsContextError::Internal(ServerFailure::new("MST traversal failed").with_source(e))
+                PdsContextError::Internal(
+                    ServerFailure::new("get_record", "MST traversal failed").with_source(e),
+                )
             })?
             .ok_or(PdsContextError::NotFound)?;
 
@@ -288,16 +297,19 @@ where
             .read_block(&record_cid)
             .map_err(|e| {
                 PdsContextError::Internal(
-                    ServerFailure::new("failed to read record block").with_source(e),
+                    ServerFailure::new("get_record", "failed to read record block").with_source(e),
                 )
             })?
             .ok_or_else(|| {
-                PdsContextError::Internal(ServerFailure::new("record block missing from store"))
+                PdsContextError::Internal(ServerFailure::new(
+                    "get_record",
+                    "record block missing from store",
+                ))
             })?;
 
         let value = decode_record(&bytes).map_err(|e| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("DAG-CBOR decode failed").with_source(e),
+                ServerFailure::new("get_record", "DAG-CBOR decode failed").with_source(e),
             )
         })?;
 
@@ -318,21 +330,21 @@ where
     ) -> Result<CreateRecordOutput, PdsContextError> {
         let at_id = AtIdentifier::new(repo.as_str()).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid DID")
+                ServerFailure::new("put_record", "invalid DID")
                     .with_subject(repo.as_str())
                     .with_source(cause),
             )
         })?;
         let nsid = Nsid::new(collection).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid collection NSID")
+                ServerFailure::new("put_record", "invalid collection NSID")
                     .with_subject(collection.to_string())
                     .with_source(cause),
             )
         })?;
         let rkey_parsed = RecordKey::new(rkey).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid record key")
+                ServerFailure::new("put_record", "invalid record key")
                     .with_subject(rkey.to_string())
                     .with_source(cause),
             )
@@ -340,14 +352,14 @@ where
 
         let (bytes, cid) = encode_record(record).map_err(|e| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("DAG-CBOR encode failed").with_source(e),
+                ServerFailure::new("put_record", "DAG-CBOR encode failed").with_source(e),
             )
         })?;
 
         let locator = RecordLocator::new(
             neco_atproto_core::Did::new(at_id.as_str()).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("repository DID is invalid")
+                    ServerFailure::new("put_record", "repository DID is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 )
@@ -384,21 +396,21 @@ where
     ) -> Result<(), PdsContextError> {
         let at_id = AtIdentifier::new(repo.as_str()).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid DID")
+                ServerFailure::new("delete_record", "invalid DID")
                     .with_subject(repo.as_str())
                     .with_source(cause),
             )
         })?;
         let nsid = Nsid::new(collection).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid collection NSID")
+                ServerFailure::new("delete_record", "invalid collection NSID")
                     .with_subject(collection.to_string())
                     .with_source(cause),
             )
         })?;
         let rkey_parsed = RecordKey::new(rkey).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid record key")
+                ServerFailure::new("delete_record", "invalid record key")
                     .with_subject(rkey.to_string())
                     .with_source(cause),
             )
@@ -407,7 +419,7 @@ where
         let locator = RecordLocator::new(
             neco_atproto_core::Did::new(at_id.as_str()).map_err(|cause| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("repository DID is invalid")
+                    ServerFailure::new("delete_record", "repository DID is invalid")
                         .with_subject(cause.input())
                         .with_source(cause),
                 )
@@ -435,7 +447,7 @@ where
 
         let nsid = Nsid::new(collection).map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("invalid collection NSID")
+                ServerFailure::new("list_records", "invalid collection NSID")
                     .with_subject(collection.to_string())
                     .with_source(cause),
             )
@@ -461,7 +473,7 @@ where
             )
             .map_err(|e| {
                 PdsContextError::Internal(
-                    ServerFailure::new("MST prefix scan failed").with_source(e),
+                    ServerFailure::new("list_records", "MST prefix scan failed").with_source(e),
                 )
             })?;
 
@@ -487,16 +499,20 @@ where
                 .read_block(cid)
                 .map_err(|e| {
                     PdsContextError::Internal(
-                        ServerFailure::new("failed to read record block").with_source(e),
+                        ServerFailure::new("list_records", "failed to read record block")
+                            .with_source(e),
                     )
                 })?
                 .ok_or_else(|| {
-                    PdsContextError::Internal(ServerFailure::new("record block missing from store"))
+                    PdsContextError::Internal(ServerFailure::new(
+                        "list_records",
+                        "record block missing from store",
+                    ))
                 })?;
 
             let value = decode_record(&bytes).map_err(|e| {
                 PdsContextError::InvalidRequest(
-                    ServerFailure::new("DAG-CBOR decode failed").with_source(e),
+                    ServerFailure::new("list_records", "DAG-CBOR decode failed").with_source(e),
                 )
             })?;
 
@@ -528,18 +544,21 @@ where
         _mime: &str,
     ) -> Result<UploadBlobOutput, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "upload_blob_typed",
             "upload_blob is not available in PdsState",
         )))
     }
 
     fn get_blob_typed(&self, _cid: &Cid) -> Result<Vec<u8>, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "get_blob_typed",
             "get_blob is not available in PdsState",
         )))
     }
 
     fn resolve_handle_typed(&self, _handle: &Handle) -> Result<Did, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "resolve_handle_typed",
             "resolve_handle is not available in PdsState",
         )))
     }
@@ -549,6 +568,7 @@ where
         _params: CreateAccountParams<'_>,
     ) -> Result<CreateAccountOpOutput, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "create_account_op",
             "create_account_op is not available in PdsState",
         )))
     }
@@ -558,6 +578,7 @@ where
         _identifier: SessionIdentifier<'_>,
     ) -> Result<SessionPair, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "issue_session_pair_typed",
             "issue_session_pair is not available in PdsState",
         )))
     }
@@ -567,37 +588,50 @@ where
         _refresh_token: &str,
     ) -> Result<SessionPair, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "refresh_session_pair",
             "refresh_session_pair is not available in PdsState",
         )))
     }
 
     fn delete_session(&mut self, _refresh_token: &str) -> Result<(), PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "delete_session",
             "delete_session is not available in PdsState",
         )))
     }
 
     fn get_session(&self, _access_token: &str) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "get_session",
             "get_session is not available in PdsState",
         )))
     }
 
     fn describe_server(&self, _input: &JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "describe_server",
             "describe_server is not available in PdsState",
         )))
     }
 
     fn describe_repo_typed(&self, _repo: &str) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "describe_repo_typed",
             "describe_repo is not available in PdsState",
         )))
     }
 
     fn get_repo_typed(&self, _did: &Did) -> Result<Vec<u8>, PdsContextError> {
         Err(PdsContextError::Unavailable(ServerFailure::new(
+            "get_repo_typed",
             "get_repo is not available in PdsState",
+        )))
+    }
+
+    fn verify_invite_code(&self, _code: Option<&str>) -> Result<(), PdsContextError> {
+        Err(PdsContextError::Internal(ServerFailure::new(
+            "verify_invite_code",
+            "invite code verification is not configured",
         )))
     }
 
@@ -883,5 +917,16 @@ mod tests {
             .apply_writes_batch(vec![write], None, ValidateMode::Disabled, None, &[])
             .unwrap();
         assert_eq!(event.event().ops.len(), 1);
+    }
+
+    #[test]
+    fn pds_state_invite_verification_fails_closed() {
+        let store = MemoryBlockStore::new();
+        let cm = CommitManager::new(store, "did:plc:test", None);
+        let state = PdsState::new(cm, Box::new(FakeSigner));
+        let err = state
+            .verify_invite_code(Some("code-1"))
+            .expect_err("PdsState verify_invite_code must fail closed");
+        assert!(matches!(err, PdsContextError::Internal(_)));
     }
 }

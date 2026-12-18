@@ -4,7 +4,21 @@ import base64
 import math
 import struct
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import Any, TypeAlias
+
+from necoherence.signature_values import base64_encode
+
+_ATPROTO_BYTES_POLICY: dict[str, Any] = {
+    "reference": {
+        "identity": "atproto-data-model",
+        "revision": "1",
+        "content_digest": "fd9932c6520dec75975131d25ad0d5624c4f8979e035ee15eee9381008c95af2",
+    },
+    "padding_optional": True,
+    "alphabet": {"tag": "Standard"},
+    "strict_pad_bits": True,
+    "wrapper": "binary",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,7 +288,7 @@ def normalize_drisl(value: DrislValue) -> object:
     while pending:
         current, target, key = pending.pop()
         if isinstance(current, bytes):
-            target[key] = {"$bytes": base64.b64encode(current).decode("ascii").rstrip("=")}
+            target[key] = {"$bytes": base64_encode(_ATPROTO_BYTES_POLICY, current)}
         elif isinstance(current, CidLink):
             target[key] = {"$link": _cid_string(current.cid)}
         elif isinstance(current, list):

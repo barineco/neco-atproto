@@ -57,7 +57,7 @@ fn remaining(deadline: Instant, timeout: Duration) -> Result<Duration, CliFailur
     deadline
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| SessionFailure::OAuthCallbackTimeout { timeout }.into())
+        .ok_or_else(|| CliFailure::Session(SessionFailure::OAuthCallbackTimeout { timeout }))
 }
 
 fn read_request(
@@ -87,7 +87,7 @@ fn read_request(
         }
         if bytes.ends_with(b"\r\n\r\n") {
             return String::from_utf8(bytes)
-                .map_err(|_| io_failure(io::Error::from(io::ErrorKind::InvalidData)));
+                .map_err(|error| io_failure(io::Error::new(io::ErrorKind::InvalidData, error)));
         }
     }
     stream

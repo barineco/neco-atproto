@@ -88,19 +88,22 @@ export function validateValue(targetId: string, raw: V.ExactJson) { return lexic
 
 
 def rust_profile() -> str:
-    return '''pub fn initialize() -> Result<Context, necoherence::semantic_exchange::GenerationFailure> {
-    let generation = lexicon::initialize_from_bytes(LEXICON_GRAPH_GZ)
-        .map_err(|err| necoherence::semantic_exchange::GenerationFailure::Encoding(err.to_string()))?;
+    return '''pub fn initialize() -> Result<Context, AdapterLoadFailure> {
+    initialize_from(LEXICON_GRAPH_GZ)
+}
+pub fn initialize_from(bytes: &[u8]) -> Result<Context, AdapterLoadFailure> {
+    let generation = lexicon::initialize_from_bytes(bytes)
+        .map_err(|err| AdapterLoadFailure::Generation(std::sync::Arc::new(err)))?;
     Ok(Context { generation })
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct GraphemeComponent { pub unicode_version: String, pub uax29_revision: String, pub cluster_profile: String }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct GraphemeSource { pub role: String, pub origin: Origin }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct GraphemeProfile { pub component: GraphemeComponent, pub table_sha256: String, pub sources: Vec<GraphemeSource> }
-pub fn grapheme_profile(context: &Context) -> Result<GraphemeProfile, RuntimeFailure> {
-    let rules = context.graph().profile.grapheme_rules.as_ref().ok_or_else(|| rt::representation("MissingGraphemeRules"))?;
+pub fn grapheme_profile(context: &Context) -> Result<GraphemeProfile, AdapterRuntimeFailure> {
+    let rules = context.graph().profile.grapheme_rules.as_ref().ok_or_else(|| AdapterRuntimeFailure::Contract("MissingGraphemeRules".to_owned()))?;
     Ok(GraphemeProfile {
         component: GraphemeComponent { unicode_version: rules.component.unicode_version.clone(), uax29_revision: rules.component.uax29_revision.clone(), cluster_profile: rules.component.cluster_profile.clone() },
         table_sha256: rules.table_sha256.clone(),
@@ -113,28 +116,28 @@ pub fn format_defined(context: &Context, name: &str) -> bool { context.graph().p
 pub fn recognize_format(context: &Context, name: &str, text: &str) -> Option<bool> {
     context.graph().profile.format_bindings.iter().find(|binding| binding.name == name).map(|binding| necoherence::semantic_validation::recognize_format(&binding.rule, context.graph().profile.grapheme_rules.as_ref(), text))
 }
-pub fn grapheme_count(context: &Context, text: &str) -> Result<usize, RuntimeFailure> {
-    let rules = context.graph().profile.grapheme_rules.as_ref().ok_or_else(|| rt::representation("MissingGraphemeRules"))?;
+pub fn grapheme_count(context: &Context, text: &str) -> Result<usize, AdapterRuntimeFailure> {
+    let rules = context.graph().profile.grapheme_rules.as_ref().ok_or_else(|| AdapterRuntimeFailure::Contract("MissingGraphemeRules".to_owned()))?;
     Ok(necoherence::semantic_validation::grapheme_count(rules, text))
 }
-pub fn validate_record_key<'a>(context: &Context, type_id: &str, key: &'a str) -> Result<&'a str, RuntimeFailure> {
-    let library = library().map_err(|cause| rt::representation(format!("record metadata: {cause}")))?;
-    let record = library.records.iter().find(|record| record["type_id"].as_str() == Some(type_id)).ok_or_else(|| rt::representation(format!("RecordType: {type_id}")))?;
-    let rule = record["key_rule"].as_str().ok_or_else(|| rt::representation("record key rule"))?;
+pub fn validate_record_key<'a>(context: &Context, type_id: &str, key: &'a str) -> Result<&'a str, AdapterRuntimeFailure> {
+    let library = library().map_err(AdapterRuntimeFailure::Load)?;
+    let record = library.records.iter().find(|record| json_field(record, "type_id").and_then(json_str) == Some(type_id)).ok_or_else(|| AdapterRuntimeFailure::Contract(format!("RecordType: {type_id}")))?;
+    let rule = json_field(record, "key_rule").and_then(json_str).ok_or_else(|| AdapterRuntimeFailure::Contract("record key rule".to_owned()))?;
     let specialized = match rule { "any" => true, "tid" | "nsid" => recognize_format(context, &format!("key:{rule}"), key) == Some(true), _ => rule.strip_prefix("literal:") == Some(key) };
-    if recognize_format(context, "record-key", key) != Some(true) || !specialized { return Err(rt::representation(format!("InvalidRecordKey: {type_id}: {key}"))); }
+    if recognize_format(context, "record-key", key) != Some(true) || !specialized { return Err(AdapterRuntimeFailure::Contract(format!("InvalidRecordKey: {type_id}: {key}"))); }
     Ok(key)
 }
 pub fn materialization_manifest() -> rt::MaterializationManifest { lexicon::materialization_manifest() }
 pub fn materialization_requirement() -> rt::MaterializationRequirement { lexicon::materialization_requirement() }
 pub fn lookup_definition(target_id: &str) -> rt::MaterializationLookup<rt::MaterializedDefinition> { lexicon::lookup_definition(target_id) }
-pub fn lookup_type(context: &Context, target_id: &str) -> Result<rt::MaterializationLookup<rt::MaterializedType>, RuntimeFailure> {
+pub fn lookup_type(context: &Context, target_id: &str) -> Result<rt::MaterializationLookup<rt::MaterializedType>, AdapterRuntimeFailure> {
     let wire_cx = context.wire_context()?;
     Ok(lexicon::lookup_type(&wire_cx, target_id))
 }
-pub fn validate_value(context: &Context, target_id: &str, value: &rt::JsonValue) -> Result<(), RuntimeFailure> {
-    let mut wire_cx = context.wire_context()?;
-    wire_cx.validate_value(target_id, value)
+pub fn validate_value(context: &Context, target_id: &str, value: &rt::JsonValue) -> Result<(), AdapterRuntimeFailure> {
+    let wire_cx = context.wire_context()?;
+    wire_cx.validate_value(target_id, value).map_err(AdapterRuntimeFailure::Runtime)
 }
 pub fn initialize_with_requirement(context: &Context, expected: &rt::MaterializationRequirement) -> Result<rt::CheckedMaterializationScope, rt::MaterializationAdmissionFailure> {
     lexicon::initialize_with_requirement(context.generation(), expected)

@@ -76,10 +76,12 @@ fn well_formed(value: &str) -> bool {
     {
         return false;
     }
-    if parts[0] == "x" {
+    let Some(&primary) = parts.first() else {
+        return false;
+    };
+    if primary == "x" {
         return parts.len() > 1;
     }
-    let primary = parts[0];
     if !(2..=8).contains(&primary.len()) || !alpha(primary) {
         return false;
     }
@@ -102,17 +104,18 @@ fn well_formed(value: &str) -> bool {
         i += 1;
     }
     let mut variants = std::collections::HashSet::new();
-    while parts.get(i).is_some_and(|s| {
-        (5..=8).contains(&s.len()) || (s.len() == 4 && s.as_bytes()[0].is_ascii_digit())
+    while let Some(&part) = parts.get(i).filter(|s| {
+        (5..=8).contains(&s.len())
+            || (s.len() == 4 && s.as_bytes().first().is_some_and(u8::is_ascii_digit))
     }) {
-        if !variants.insert(parts[i]) {
+        if !variants.insert(part) {
             return false;
         }
         i += 1;
     }
     let mut singletons = std::collections::HashSet::new();
-    while parts.get(i).is_some_and(|s| s.len() == 1 && *s != "x") {
-        if !singletons.insert(parts[i]) {
+    while let Some(&part) = parts.get(i).filter(|s| s.len() == 1 && **s != "x") {
+        if !singletons.insert(part) {
             return false;
         }
         i += 1;

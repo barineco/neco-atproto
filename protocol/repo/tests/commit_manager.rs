@@ -86,10 +86,10 @@ fn adoption_requires_the_verified_publication_blocks() {
         .unwrap()
         .into_publication();
 
-    assert_eq!(
+    assert!(matches!(
         manager.adopt_published(&publication),
-        Err(MutationError::PublishFailed)
-    );
+        Err(MutationError::PublishFailed { source: None, .. })
+    ));
     assert!(manager.head().is_none());
 
     for (cid, bytes) in publication.staged_blocks() {
@@ -386,7 +386,6 @@ fn empty_batch_initializes_repository_and_is_rejected_after_genesis() {
     let genesis = apply_published(&mut manager, Vec::new(), &signer);
     assert!(genesis.ops.is_empty());
     assert!(genesis.prev.is_none());
-    assert!(!genesis.commit.sig().is_empty());
     let block_count = manager.store().iter().count();
     let error = manager
         .apply(Vec::new(), &signer, &revision(&manager))

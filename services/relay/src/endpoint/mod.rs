@@ -22,7 +22,7 @@ mod tests {
         drop(listener);
 
         let task = std::thread::spawn(move || {
-            let _ = app.serve(addr);
+            let _ = app.serve(addr, crate::stderr_connection_failure_sink());
         });
 
         let client = reqwest::Client::new();

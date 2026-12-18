@@ -1,9 +1,12 @@
 [package]
 name = "neco-atproto-cli-interaction"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 publish = false
 
 [dependencies]
 ctrlc = "3"
 libc = "0.2"
+
+[lints]
+workspace = true

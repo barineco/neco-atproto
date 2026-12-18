@@ -16,7 +16,9 @@ impl Tid {
             if !value.as_bytes().iter().all(|b| TID_ALPHABET.contains(b)) {
                 return Err(TidCondition::InvalidCharacter);
             }
-            let first = value.as_bytes()[0];
+            let Some(&first) = value.as_bytes().first() else {
+                return Err(TidCondition::InvalidLength);
+            };
             if !b"234567abcdefghij".contains(&first) {
                 return Err(TidCondition::HighBitSet);
             }
@@ -52,9 +54,13 @@ impl Tid {
             }
             let timestamp = match previous {
                 Some(previous) => {
-                    let raw = previous.0.bytes().fold(0u64, |raw, byte| {
-                        (raw << 5) | TID_ALPHABET.iter().position(|b| *b == byte).unwrap() as u64
-                    });
+                    let raw = previous.0.bytes().try_fold(0u64, |raw, byte| {
+                        let digit = TID_ALPHABET
+                            .iter()
+                            .position(|b| *b == byte)
+                            .ok_or(TidCondition::InvalidCharacter)?;
+                        Ok((raw << 5) | digit as u64)
+                    })?;
                     observed_micros.max((raw >> 10) + 1)
                 }
                 None => observed_micros,
@@ -83,15 +89,52 @@ pub enum TidCondition {
     TimestampOverflow,
 }
 
-fn encode_tid(mut raw: u64) -> String {
-    let mut chars = [b'2'; 13];
+fn encode_tid_char(index: u64) -> char {
+    match index & 0x1f {
+        0 => '2',
+        1 => '3',
+        2 => '4',
+        3 => '5',
+        4 => '6',
+        5 => '7',
+        6 => 'a',
+        7 => 'b',
+        8 => 'c',
+        9 => 'd',
+        10 => 'e',
+        11 => 'f',
+        12 => 'g',
+        13 => 'h',
+        14 => 'i',
+        15 => 'j',
+        16 => 'k',
+        17 => 'l',
+        18 => 'm',
+        19 => 'n',
+        20 => 'o',
+        21 => 'p',
+        22 => 'q',
+        23 => 'r',
+        24 => 's',
+        25 => 't',
+        26 => 'u',
+        27 => 'v',
+        28 => 'w',
+        29 => 'x',
+        30 => 'y',
+        _ => 'z',
+    }
+}
 
-    for index in (0..chars.len()).rev() {
-        chars[index] = TID_ALPHABET[(raw & 0x1f) as usize];
+fn encode_tid(mut raw: u64) -> String {
+    let mut chars = ['2'; 13];
+
+    for slot in chars.iter_mut().rev() {
+        *slot = encode_tid_char(raw);
         raw >>= 5;
     }
 
-    String::from_utf8(chars.to_vec()).expect("TID alphabet is valid ASCII")
+    chars.into_iter().collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

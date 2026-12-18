@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "hickory-resolver",
@@ -926,8 +926,6 @@ dependencies = [
  "neco-base64 0.1.0",
  "neco-cid",
  "neco-json 0.2.0",
- "neco-p256",
- "neco-secp",
  "neco-sha2",
  "necoherence",
  "parking_lot",
@@ -942,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-adapter"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "necoherence",
  "num-bigint",
@@ -953,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto",
  "neco-atproto-cli-interaction",
@@ -968,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-cli-interaction"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "ctrlc",
  "libc",
@@ -976,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-cid",
  "neco-json 0.2.0",
@@ -986,9 +984,10 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-datum"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-core",
+ "neco-atproto-identity",
  "neco-atproto-repo",
  "neco-car",
  "neco-cid",
@@ -1000,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-docker-pds"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-identity",
@@ -1015,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-generator"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-adapter",
  "neco-quotient-certificate",
@@ -1031,10 +1030,11 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-identity"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-xrpc",
+ "neco-base64 0.1.0",
  "neco-cbor",
  "neco-cid",
  "neco-json 0.2.0",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-pds"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-pds-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "neco-atproto",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-relay"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1117,9 +1117,10 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-repo"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-core",
+ "neco-atproto-identity",
  "neco-car",
  "neco-cbor",
  "neco-cid",
@@ -1131,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-server"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-pds",
  "neco-atproto-relay",
@@ -1141,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-server-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "neco-atproto-core",
  "neco-atproto-repo",
@@ -1161,12 +1162,13 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-sync"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "futures-channel",
  "futures-util",
  "hickory-resolver",
  "neco-atproto-core",
+ "neco-atproto-identity",
  "neco-atproto-repo",
  "neco-cbor",
  "neco-cid",
@@ -1181,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "neco-atproto-xrpc"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "mime",
  "neco-atproto-core",
@@ -1360,9 +1362,9 @@ checksum = "f34d63950b473703f7effb0cf54fe379d96e52ec92f19286ddb70b56192742cd"
 
 [[package]]
 name = "necoherence"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35e80f7c7cf24af3256e9ccc58a00673ac6ec37f3f3596819396d79cc022bf4f"
+checksum = "841e94f2fc8f48e7abeea4a1d3899d5f4e94a414c662cbd9801d181e4561898d"
 dependencies = [
  "neco-quotient-application",
  "neco-quotient-certificate",
@@ -1378,9 +1380,9 @@ dependencies = [
 
 [[package]]
 name = "necoherence-composition-solver"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3103a0a60fb7e78d6206c82093abe67436ba35ad4135d2677525ac96ff4b98b"
+checksum = "9d1dba81b4e0ec6d0282d189dcb976a1b9fe85e6383028d73be8fa3f3287340b"
 dependencies = [
  "neco-quotient-certificate",
  "necoherence",
@@ -1393,9 +1395,9 @@ dependencies = [
 
 [[package]]
 name = "necoherence-generator"
-version = "0.4.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b48df8608bd0cb3fe339cd74af0c89bac94a34dfc0ef6c7988b084e0d34d195"
+checksum = "00bfdf453fdc44333d6bdcddcd81b98e0a54ee9de3a85a9df329caa5712a5476"
 dependencies = [
  "neco-quotient-certificate",
  "necoherence",
@@ -1405,9 +1407,9 @@ dependencies = [
 
 [[package]]
 name = "necoherence-http-adapter"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9217d5a9eeef8a624f4b981c86d0c645c180e463a291546655ee612c62be716a"
+checksum = "1d70cc6f402ccc6c1ef5a9f8a123c1cba5fc983788eb23cadef79dce010cce52"
 dependencies = [
  "necoherence",
  "ureq",
@@ -1416,9 +1418,9 @@ dependencies = [
 
 [[package]]
 name = "necoherence-solver"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ce060f8a34bda67dfb3022728350c864c1fd9abe728b18f776be9cb93903077"
+checksum = "8f3a610d7460748e906a0cd82c48cbcbb55a0e3794da1f0336ac4b48d72acf79"
 dependencies = [
  "necoherence",
 ]

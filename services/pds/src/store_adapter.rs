@@ -1,230 +1,147 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::persistent_state::{
-    PendingPlcGenesis, PersistenceFailure, PersistentStateStore, PlcGenesisStage, SharedBlockStore,
+    reject_symlink_dir, PersistenceFailure, PersistentStateStore, SharedBlockStore,
 };
+use crate::redb_store::RedbMetadataStore;
 use crate::repository_store::RepositoryStore;
-use crate::storage_ports::{
-    MetadataBatchOp, TABLE_ACCOUNTS, TABLE_DID_DOC_RECEIPTS, TABLE_PENDING_PLC_GENESES,
-    TABLE_REPO_HEADS, TABLE_REPO_RETENTION, TABLE_SIGNING_KEY_REFS,
+#[cfg(test)]
+use crate::storage_ports::{BlobWrite, PdsMetadataWrite};
+use crate::write_transaction::{
+    Decision, Operation, Outcome, TransactionFailure, TransactionTarget, TransactionView,
 };
 
 #[derive(Clone)]
 pub struct PdsStoreAdapter {
     persistent: Arc<Mutex<PersistentStateStore>>,
     repo_blocks_dir: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) fail_next_event_commit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PdsStoreAdapter {
-    pub fn new() -> Self {
-        Self {
-            persistent: Arc::new(Mutex::new(PersistentStateStore::in_memory())),
+    pub fn new() -> Result<Self, PersistenceFailure> {
+        Ok(Self {
+            persistent: Arc::new(Mutex::new(PersistentStateStore::in_memory()?)),
             repo_blocks_dir: None,
-        }
+            #[cfg(test)]
+            fail_next_event_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
     }
 
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, PersistenceFailure> {
         let directory = directory.as_ref();
-        let persistent = PersistentStateStore::open(directory)?;
-        Ok(Self {
+        fs::create_dir_all(directory).map_err(|err| {
+            PersistenceFailure::io_with_source(
+                "create storage directory",
+                directory.display().to_string(),
+                err,
+            )
+        })?;
+        reject_symlink_dir(directory)?;
+        let redb = Arc::new(
+            RedbMetadataStore::open_for_migration(directory)
+                .map_err(PersistenceFailure::from_storage)?,
+        );
+        let persistent = PersistentStateStore::open_from_redb(directory, redb)?;
+        let blobs_read = Arc::clone(persistent.blobs_read());
+        let adapter = Self {
             persistent: Arc::new(Mutex::new(persistent)),
             repo_blocks_dir: Some(directory.join("repository-blocks")),
+            #[cfg(test)]
+            fail_next_event_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let _ = crate::migration::migrate_adapter(
+            &adapter,
+            &directory.join("events"),
+            crate::migration::MIGRATION_CHUNK_LEN,
+            crate::migration::StopAt::None,
+        )
+        .map_err(crate::migration::into_persistence_failure)?;
+        let _ = adapter
+            .transact(
+                Operation::EventGeneration,
+                TransactionTarget::StoreMeta,
+                |view| crate::write_transaction::decide_event_generation(view, directory),
+            )
+            .map_err(transaction_failure_to_persistence)?;
+        crate::migration::complete_legacy_journals(&adapter, blobs_read.as_ref())
+            .map_err(crate::migration::into_persistence_failure)?;
+        Ok(adapter)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        metadata: Arc<dyn PdsMetadataWrite>,
+        blobs: Arc<dyn BlobWrite>,
+        blocks: SharedBlockStore,
+    ) -> Result<Self, PersistenceFailure> {
+        let persistent = PersistentStateStore::from_parts(metadata, blobs, blocks)?;
+        Ok(Self {
+            persistent: Arc::new(Mutex::new(persistent)),
+            repo_blocks_dir: None,
+            #[cfg(test)]
+            fail_next_event_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
-    pub fn from_shared(persistent: Arc<Mutex<PersistentStateStore>>) -> Self {
-        let repo_blocks_dir = persistent
-            .lock()
-            .ok()
-            .and_then(|guard| guard.repository_blocks_directory());
-        Self {
-            persistent,
-            repo_blocks_dir,
-        }
+    pub fn repository(&self) -> RepositoryStore<'_> {
+        RepositoryStore::new(self)
     }
 
-    pub fn repository_store(&self) -> RepositoryStore {
-        RepositoryStore::from_shared(Arc::clone(&self.persistent))
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub(crate) fn persistent_clone(&self) -> Result<PersistentStateStore, PersistenceFailure> {
+        Ok(self.lock()?.clone())
+    }
+
+    pub(crate) fn blobs_read(
+        &self,
+    ) -> Result<Arc<dyn crate::storage_ports::BlobRead>, PersistenceFailure> {
+        Ok(Arc::clone(self.lock()?.blobs_read()))
+    }
+
+    pub(crate) fn put_blob_file(&self, cid: &str, data: &[u8]) -> Result<(), PersistenceFailure> {
+        self.put_blob(cid, data)
     }
 
     pub fn repository_blocks_directory(&self) -> Option<&Path> {
         self.repo_blocks_dir.as_deref()
     }
 
-    pub fn shared_blocks(&self) -> Result<SharedBlockStore, PersistenceFailure> {
-        Ok(self.lock()?.blocks().clone())
+    pub(crate) fn shared_blocks(&self) -> Result<SharedBlockStore, PersistenceFailure> {
+        Ok(self.lock()?.shared_blocks().clone())
     }
 
-    pub fn metadata_store(
+    pub(crate) fn metadata_store(
         &self,
-    ) -> Result<Arc<dyn crate::storage_ports::PdsMetadataStore>, PersistenceFailure> {
+    ) -> Result<Arc<dyn crate::storage_ports::PdsMetadataRead>, PersistenceFailure> {
         Ok(Arc::clone(self.lock()?.metadata()))
     }
 
-    pub fn put_account(
+    pub(crate) fn write_blocks(
         &self,
-        did: &str,
-        handle: &str,
-        value: &[u8],
+        blocks: &std::collections::BTreeMap<String, crate::persistent_state::StoredBlock>,
     ) -> Result<(), PersistenceFailure> {
-        self.lock()?.put_account(did, handle, value)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn put_account_with_authority(
-        &self,
-        did: &str,
-        handle: &str,
-        value: &[u8],
-        key_identity: &str,
-        authority_receipt: &[u8],
-        repository: &crate::account_creation::CreatedRepository,
-        invite_code_required: bool,
-        invite_code: Option<&str>,
-        consumed_at: &str,
-    ) -> Result<(), neco_atproto_server_core::context::PdsContextError> {
-        use neco_atproto_server_core::context::{PdsContextError, ServerFailure};
-        let storage_err = |error: PersistenceFailure| {
-            PdsContextError::Internal(
-                ServerFailure::new("account persistence failed").with_source(error),
-            )
-        };
-        let persistent = self.lock().map_err(storage_err)?;
-        let invite_op = crate::admin::prepare_invite_code_consumption(
-            persistent.metadata().as_ref(),
-            invite_code_required,
-            invite_code,
-            did,
-            consumed_at,
-        )?;
-        for (cid, block) in &repository.blocks {
-            persistent.write_block(cid, block).map_err(storage_err)?;
+        let persistent = self.lock()?;
+        for (cid, block) in blocks {
+            persistent.write_block(cid, block)?;
         }
-        for event in &repository.events {
-            persistent.append_event(event).map_err(storage_err)?;
-        }
-        let mut retention = persistent
-            .get_repository_retention(did)
-            .map_err(storage_err)?
-            .unwrap_or_default();
-        retention.retain(
-            crate::retention::RetentionOwner::PublishedRepository(did.to_owned()),
-            repository.blocks.keys().cloned(),
-            std::iter::empty(),
-        );
-        let head_bytes = serde_json::to_vec(&repository.head)
-            .map_err(|err| PersistenceFailure::decode_with_source("encode repo head", did, err))
-            .map_err(storage_err)?;
-        let retention_bytes = serde_json::to_vec(&retention)
-            .map_err(|err| {
-                PersistenceFailure::decode_with_source("encode repository retention", did, err)
-            })
-            .map_err(storage_err)?;
-        let mut ops = vec![
-            MetadataBatchOp::Put {
-                table: TABLE_ACCOUNTS,
-                key: did.to_owned(),
-                value: value.to_vec(),
-            },
-            MetadataBatchOp::PutHandleIndex {
-                handle: handle.to_owned(),
-                did: did.to_owned(),
-            },
-            MetadataBatchOp::Put {
-                table: TABLE_SIGNING_KEY_REFS,
-                key: did.to_owned(),
-                value: key_identity.as_bytes().to_vec(),
-            },
-            MetadataBatchOp::Put {
-                table: TABLE_DID_DOC_RECEIPTS,
-                key: did.to_owned(),
-                value: authority_receipt.to_vec(),
-            },
-            MetadataBatchOp::Put {
-                table: TABLE_REPO_HEADS,
-                key: did.to_owned(),
-                value: head_bytes,
-            },
-            MetadataBatchOp::Put {
-                table: TABLE_REPO_RETENTION,
-                key: did.to_owned(),
-                value: retention_bytes,
-            },
-        ];
-        if let Some(op) = invite_op {
-            ops.push(op);
-        }
-        for pending in persistent.all_pending_plc_geneses().map_err(storage_err)? {
-            if pending.did == did {
-                ops.push(MetadataBatchOp::Delete {
-                    table: TABLE_PENDING_PLC_GENESES,
-                    key: pending.handle,
-                });
-            }
-        }
-        persistent
-            .metadata()
-            .apply_batch(&ops)
-            .map_err(|err| storage_err(PersistenceFailure::from(err)))?;
         Ok(())
-    }
-
-    pub(crate) fn put_pending_plc_genesis(
-        &self,
-        intent: PendingPlcGenesis,
-    ) -> Result<(), PersistenceFailure> {
-        self.lock()?.put_pending_plc_genesis(&intent)
     }
 
     pub(crate) fn pending_plc_genesis(
         &self,
         handle: &str,
-    ) -> Result<Option<PendingPlcGenesis>, PersistenceFailure> {
+    ) -> Result<Option<crate::persistent_state::PendingPlcGenesis>, PersistenceFailure> {
         self.lock()?.get_pending_plc_genesis(handle)
     }
 
     pub(crate) fn all_pending_plc_geneses(
         &self,
-    ) -> Result<Vec<PendingPlcGenesis>, PersistenceFailure> {
+    ) -> Result<Vec<crate::persistent_state::PendingPlcGenesis>, PersistenceFailure> {
         self.lock()?.all_pending_plc_geneses()
-    }
-
-    pub(crate) fn advance_pending_plc_genesis(
-        &self,
-        handle: &str,
-        stage: PlcGenesisStage,
-        bound_key_identity: Option<String>,
-    ) -> Result<(), PersistenceFailure> {
-        let persistent = self.lock()?;
-        let mut current = persistent.get_pending_plc_genesis(handle)?.ok_or_else(|| {
-            PersistenceFailure::decode(
-                "advance pending plc genesis",
-                handle,
-                "pending PLC genesis is absent",
-            )
-        })?;
-        let allowed = matches!(
-            (&current.stage, &stage),
-            (PlcGenesisStage::Prepared, PlcGenesisStage::Prepared)
-                | (PlcGenesisStage::Prepared, PlcGenesisStage::Submitted)
-                | (PlcGenesisStage::Prepared, PlcGenesisStage::Observed)
-                | (PlcGenesisStage::Submitted, PlcGenesisStage::Submitted)
-                | (PlcGenesisStage::Submitted, PlcGenesisStage::Observed)
-                | (PlcGenesisStage::Observed, PlcGenesisStage::Observed)
-                | (PlcGenesisStage::Observed, PlcGenesisStage::KeyBound)
-                | (PlcGenesisStage::KeyBound, PlcGenesisStage::KeyBound)
-        );
-        if !allowed || (stage == PlcGenesisStage::KeyBound) != bound_key_identity.is_some() {
-            return Err(PersistenceFailure::decode(
-                "advance pending plc genesis",
-                handle,
-                "pending PLC genesis transition is invalid",
-            ));
-        }
-        current.stage = stage;
-        current.bound_key_identity = bound_key_identity;
-        persistent.put_pending_plc_genesis(&current)
     }
 
     pub fn get_account_by_did(&self, did: &str) -> Result<Option<Vec<u8>>, PersistenceFailure> {
@@ -244,49 +161,37 @@ impl PdsStoreAdapter {
         Ok(self.lock()?.resolve_handle(handle)?.into_iter().collect())
     }
 
-    pub fn delete_account(&self, did: &str, handle: &str) -> Result<(), PersistenceFailure> {
-        self.lock()?.delete_account(did, handle)
-    }
-
-    pub fn put_session(&self, token_hash: &str, value: &[u8]) -> Result<(), PersistenceFailure> {
-        self.lock()?.put_session(token_hash, value)
-    }
-
-    pub fn put_session_pair(
-        &self,
-        first_hash: &str,
-        first: &[u8],
-        second_hash: &str,
-        second: &[u8],
-    ) -> Result<(), PersistenceFailure> {
-        self.lock()?
-            .put_session_pair(first_hash, first, second_hash, second)
-    }
-
     pub fn get_session(&self, token_hash: &str) -> Result<Option<Vec<u8>>, PersistenceFailure> {
         self.lock()?.get_session(token_hash)
     }
 
-    pub fn delete_session(&self, token_hash: &str) -> Result<(), PersistenceFailure> {
-        self.lock()?.delete_session(token_hash)
+    pub(crate) fn put_blob(&self, cid: &str, data: &[u8]) -> Result<(), PersistenceFailure> {
+        self.lock()?.put_blob(cid, data)
     }
 
-    pub fn delete_sessions_for_did(&self, did: &str) -> Result<(), PersistenceFailure> {
-        self.lock()?.delete_sessions_for_did(did)?;
-        Ok(())
-    }
-
-    pub fn put_blob(&self, cid: &str, data: &[u8]) -> Result<(), PersistenceFailure> {
-        self.lock()?.put_blob(cid, data, None)
-    }
-
-    pub fn put_blob_with_mime(
+    pub(crate) fn put_blob_with_mime(
         &self,
         cid: &str,
         data: &[u8],
         mime: &str,
     ) -> Result<(), PersistenceFailure> {
-        self.lock()?.put_blob(cid, data, Some(mime))
+        self.put_blob_file(cid, data)?;
+        let parsed_cid = neco_atproto_core::Cid::new(cid)
+            .map_err(|err| PersistenceFailure::decode_with_source("parse blob cid", cid, err))?;
+        let intent = crate::write_transaction::session::BlobRegistrationIntent {
+            cid: cid.to_owned(),
+            mime: mime.to_owned(),
+            size: u64::try_from(data.len())
+                .map_err(|err| PersistenceFailure::io_with_source("convert blob size", cid, err))?,
+        };
+        let _ = self
+            .transact(
+                Operation::BlobRegistration,
+                TransactionTarget::Blob(parsed_cid),
+                |view| crate::write_transaction::session::decide_blob_registration(view, &intent),
+            )
+            .map_err(transaction_failure_to_persistence)?;
+        Ok(())
     }
 
     pub fn get_blob(&self, cid: &str) -> Result<Option<Vec<u8>>, PersistenceFailure> {
@@ -297,24 +202,116 @@ impl PdsStoreAdapter {
         self.lock()?.has_blob(cid)
     }
 
-    pub fn delete_blob(&self, cid: &str) -> Result<(), PersistenceFailure> {
+    #[cfg(test)]
+    pub(crate) fn delete_blob(&self, cid: &str) -> Result<(), PersistenceFailure> {
         self.lock()?.delete_blob(cid)
     }
 
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(&TransactionView<'_>) -> T,
+    ) -> Result<T, PersistenceFailure> {
+        let persistent = self.lock()?;
+        let view = TransactionView::new(
+            persistent.metadata_read().as_ref(),
+            persistent.block_reader(),
+        );
+        Ok(f(&view))
+    }
+
+    pub(crate) fn transact<A, R, F>(
+        &self,
+        operation: Operation,
+        target: TransactionTarget,
+        decide: F,
+    ) -> Result<Outcome<A, R>, TransactionFailure>
+    where
+        F: FnOnce(&TransactionView<'_>) -> Result<Decision<A, R>, PersistenceFailure>,
+    {
+        let persistent = self.lock().map_err(|source| TransactionFailure::Read {
+            operation,
+            target: target.clone(),
+            source,
+        })?;
+        let view = TransactionView::new(
+            persistent.metadata_read().as_ref(),
+            persistent.block_reader(),
+        );
+        let decision = decide(&view).map_err(|source| TransactionFailure::Read {
+            operation,
+            target: target.clone(),
+            source,
+        })?;
+        crate::core::pause_at(crate::core::PausePoint::ConfirmationDecided);
+        let seq_range = decision.writes.event_seq_range();
+        #[cfg(test)]
+        if let Some(ref seq_range) = seq_range {
+            if self
+                .fail_next_event_commit
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(TransactionFailure::CommitEvents {
+                    operation,
+                    target,
+                    seq_range: seq_range.clone(),
+                    source: PersistenceFailure::storage(crate::storage_ports::StorageError::new(
+                        "apply_batch",
+                        crate::storage_ports::TABLE_EVENTS,
+                        crate::storage_ports::StorageErrorKind::Database,
+                        "injected TABLE_EVENTS commit failure",
+                    )),
+                });
+            }
+        }
+        if operation == Operation::AccountCreation && !decision.writes.is_empty() {
+            crate::core::crash_account_creation_at("before_commit");
+        }
+        if let Err(err) = persistent
+            .metadata_write()
+            .apply_batch(decision.writes.ops())
+        {
+            let source = PersistenceFailure::storage(err);
+            return Err(match seq_range {
+                Some(seq_range) => TransactionFailure::CommitEvents {
+                    operation,
+                    target,
+                    seq_range,
+                    source,
+                },
+                None => TransactionFailure::Commit {
+                    operation,
+                    target,
+                    source,
+                },
+            });
+        }
+        if operation == Operation::AccountCreation && !decision.writes.is_empty() {
+            crate::core::crash_account_creation_at("EventStored");
+            crate::core::crash_account_creation_at("after_commit");
+        }
+        Ok(decision.outcome)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, PersistentStateStore>, PersistenceFailure> {
-        self.persistent.lock().map_err(|_| {
-            PersistenceFailure::io(
-                "lock persistent state",
-                "store_adapter",
-                "pds persistent store mutex poisoned",
-            )
-        })
+        match self.persistent.lock() {
+            Ok(guard) => Ok(guard),
+            Err(poisoned) => {
+                drop(poisoned);
+                Err(PersistenceFailure::io(
+                    "lock persistent state",
+                    "store_adapter",
+                    "pds persistent store mutex poisoned",
+                ))
+            }
+        }
     }
 }
 
-impl Default for PdsStoreAdapter {
-    fn default() -> Self {
-        Self::new()
+pub(crate) fn transaction_failure_to_persistence(err: TransactionFailure) -> PersistenceFailure {
+    match err {
+        TransactionFailure::Read { source, .. }
+        | TransactionFailure::Commit { source, .. }
+        | TransactionFailure::CommitEvents { source, .. } => source,
     }
 }
 
@@ -324,17 +321,23 @@ mod tests {
 
     #[test]
     fn pending_plc_stage_rejects_rollback_and_bound_identity_mismatch() {
+        use crate::persistent_state::{PendingPlcGenesis, PlcGenesisStage};
+        use crate::write_transaction::{
+            decide_advance_pending_plc_genesis, decide_put_pending_plc_genesis,
+            AdvancePendingPlcGenesisIntent,
+        };
         use neco_atproto_identity::plc::PlcOperationBuilder;
 
         let directory = tempfile::tempdir().expect("data directory");
         let adapter = PdsStoreAdapter::open(directory.path()).expect("adapter");
+        let handle = neco_atproto_core::Handle::new("alice.test").expect("handle");
         let rotation = crate::api::PdsSigningKey::from_bytes([0x31; 32]).expect("rotation key");
         let repository = crate::api::PdsSigningKey::from_bytes([0x32; 32]).expect("repository key");
         let repository_did_key = repository.did_key().to_owned();
         let operation = PlcOperationBuilder::new()
             .rotation_key(rotation.did_key())
             .verification_method("atproto", &repository_did_key)
-            .handle(&neco_atproto_core::Handle::new("alice.test").expect("handle"))
+            .handle(&handle)
             .pds_endpoint("https://pds.test")
             .build_genesis()
             .expect("unsigned genesis")
@@ -345,39 +348,62 @@ mod tests {
             .expect("genesis DID")
             .as_str()
             .to_owned();
-        let sig = operation.raw()["sig"]
-            .as_str()
-            .expect("signature")
-            .to_owned();
+        let sig = match operation.raw() {
+            necoherence::exact_json::JsonValue::Obj(members) => members
+                .iter()
+                .find(|(key, _)| key == "sig")
+                .and_then(|(_, value)| match value {
+                    necoherence::exact_json::JsonValue::Str(text) => Some(text.as_str()),
+                    _ => None,
+                }),
+            _ => None,
+        }
+        .expect("signature")
+        .to_owned();
+        let intent_id =
+            crate::persistent_state::compute_plc_genesis_intent_id(&operation).expect("intent id");
+        let intent = PendingPlcGenesis {
+            did,
+            handle: "alice.test".to_owned(),
+            pds_endpoint: "https://pds.test".to_owned(),
+            rotation_did_key: rotation.did_key().to_owned(),
+            preparation_identity: "prepared-key".to_owned(),
+            repository_did_key: repository_did_key.clone(),
+            signature: sig,
+            stage: PlcGenesisStage::Prepared,
+            bound_key_identity: None,
+            email: None,
+            password_hash: "hash".to_owned(),
+            invite_code: None,
+            intent_id,
+        };
         adapter
-            .put_pending_plc_genesis(PendingPlcGenesis {
-                did,
-                handle: "alice.test".to_owned(),
-                pds_endpoint: "https://pds.test".to_owned(),
-                rotation_did_key: rotation.did_key().to_owned(),
-                preparation_identity: "prepared-key".to_owned(),
-                repository_did_key: repository_did_key.clone(),
-                signature: sig,
-                stage: PlcGenesisStage::Prepared,
-                bound_key_identity: None,
-            })
-            .expect("prepared stage");
-        adapter
-            .advance_pending_plc_genesis("alice.test", PlcGenesisStage::Submitted, None)
-            .expect("submitted stage");
-        assert!(adapter
-            .advance_pending_plc_genesis("alice.test", PlcGenesisStage::Prepared, None)
-            .is_err());
-        assert!(adapter
-            .advance_pending_plc_genesis("alice.test", PlcGenesisStage::KeyBound, None)
-            .is_err());
-        assert!(adapter
-            .advance_pending_plc_genesis(
-                "alice.test",
-                PlcGenesisStage::KeyBound,
-                Some("wrong-key".to_owned()),
+            .transact(
+                Operation::PlcGenesis,
+                TransactionTarget::Handle(handle.clone()),
+                |view| decide_put_pending_plc_genesis(view, &intent),
             )
-            .is_err());
+            .expect("prepared stage");
+        let advance = |stage: PlcGenesisStage, bound_key_identity: Option<String>| {
+            adapter.transact(
+                Operation::PlcGenesis,
+                TransactionTarget::Handle(handle.clone()),
+                |view| {
+                    decide_advance_pending_plc_genesis(
+                        view,
+                        &AdvancePendingPlcGenesisIntent {
+                            handle: "alice.test".to_owned(),
+                            stage,
+                            bound_key_identity,
+                        },
+                    )
+                },
+            )
+        };
+        advance(PlcGenesisStage::Submitted, None).expect("submitted stage");
+        assert!(advance(PlcGenesisStage::Prepared, None).is_err());
+        assert!(advance(PlcGenesisStage::KeyBound, None).is_err());
+        assert!(advance(PlcGenesisStage::KeyBound, Some("wrong-key".to_owned())).is_err());
         assert_eq!(
             adapter
                 .pending_plc_genesis("alice.test")
@@ -386,66 +412,169 @@ mod tests {
                 .stage,
             PlcGenesisStage::Submitted
         );
-        adapter
-            .advance_pending_plc_genesis("alice.test", PlcGenesisStage::Observed, None)
-            .expect("observed stage");
+        advance(PlcGenesisStage::Observed, None).expect("observed stage");
         let key_identity =
             crate::signing::RepositoryPublicKey::from_did_key_for_state(&repository_did_key)
                 .expect("repository public key")
                 .identity()
                 .expect("identity");
+        advance(PlcGenesisStage::KeyBound, Some(key_identity)).expect("bound stage");
+    }
+
+    #[test]
+    fn pending_plc_genesis_stage_transitions_follow_the_table() {
+        use crate::persistent_state::{PendingPlcGenesis, PlcGenesisStage};
+        use crate::write_transaction::{
+            decide_advance_pending_plc_genesis, decide_put_pending_plc_genesis,
+            AdvancePendingPlcGenesisIntent,
+        };
+        use neco_atproto_identity::plc::PlcOperationBuilder;
+
+        let directory = tempfile::tempdir().expect("data directory");
+        let adapter = PdsStoreAdapter::open(directory.path()).expect("adapter");
+        let handle = neco_atproto_core::Handle::new("stages.test").expect("handle");
+        let rotation = crate::api::PdsSigningKey::from_bytes([0x35; 32]).expect("rotation key");
+        let repository = crate::api::PdsSigningKey::from_bytes([0x36; 32]).expect("repository key");
+        let repository_did_key = repository.did_key().to_owned();
+        let operation = PlcOperationBuilder::new()
+            .rotation_key(rotation.did_key())
+            .verification_method("atproto", &repository_did_key)
+            .handle(&handle)
+            .pds_endpoint("https://pds.test")
+            .build_genesis()
+            .expect("unsigned genesis")
+            .sign_genesis(&rotation)
+            .expect("PLC genesis");
+        let did = operation
+            .genesis_did()
+            .expect("genesis DID")
+            .as_str()
+            .to_owned();
+        let sig = match operation.raw() {
+            necoherence::exact_json::JsonValue::Obj(members) => members
+                .iter()
+                .find(|(key, _)| key == "sig")
+                .and_then(|(_, value)| match value {
+                    necoherence::exact_json::JsonValue::Str(text) => Some(text.as_str()),
+                    _ => None,
+                }),
+            _ => None,
+        }
+        .expect("signature")
+        .to_owned();
+        let intent_id =
+            crate::persistent_state::compute_plc_genesis_intent_id(&operation).expect("intent id");
+        let key_identity =
+            crate::signing::RepositoryPublicKey::from_did_key_for_state(&repository_did_key)
+                .expect("repository public key")
+                .identity()
+                .expect("identity");
+        let intent = PendingPlcGenesis {
+            did,
+            handle: "stages.test".to_owned(),
+            pds_endpoint: "https://pds.test".to_owned(),
+            rotation_did_key: rotation.did_key().to_owned(),
+            preparation_identity: "prepared-stages".to_owned(),
+            repository_did_key,
+            signature: sig,
+            stage: PlcGenesisStage::Prepared,
+            bound_key_identity: None,
+            email: Some("stages@example.test".to_owned()),
+            password_hash: "hash".to_owned(),
+            invite_code: Some("pds-test".to_owned()),
+            intent_id,
+        };
         adapter
-            .advance_pending_plc_genesis(
-                "alice.test",
-                PlcGenesisStage::KeyBound,
-                Some(key_identity),
+            .transact(
+                Operation::PlcGenesis,
+                TransactionTarget::Handle(handle.clone()),
+                |view| decide_put_pending_plc_genesis(view, &intent),
             )
-            .expect("bound stage");
+            .expect("put Prepared");
+
+        let advance = |stage: PlcGenesisStage, bound: Option<String>| {
+            adapter.transact(
+                Operation::PlcGenesis,
+                TransactionTarget::Handle(handle.clone()),
+                |view| {
+                    decide_advance_pending_plc_genesis(
+                        view,
+                        &AdvancePendingPlcGenesisIntent {
+                            handle: "stages.test".to_owned(),
+                            stage,
+                            bound_key_identity: bound,
+                        },
+                    )
+                },
+            )
+        };
+
+        assert!(advance(PlcGenesisStage::Observed, None).is_err());
+        assert!(advance(PlcGenesisStage::KeyBound, Some(key_identity.clone())).is_err());
+        advance(PlcGenesisStage::Prepared, None).expect("Prepared -> Prepared");
+        advance(PlcGenesisStage::Submitted, None).expect("Prepared -> Submitted");
+
+        assert!(advance(PlcGenesisStage::Prepared, None).is_err());
+        assert!(advance(PlcGenesisStage::KeyBound, Some(key_identity.clone())).is_err());
+        advance(PlcGenesisStage::Submitted, None).expect("Submitted -> Submitted");
+        advance(PlcGenesisStage::Observed, None).expect("Submitted -> Observed");
+
+        assert!(advance(PlcGenesisStage::Prepared, None).is_err());
+        assert!(advance(PlcGenesisStage::Submitted, None).is_err());
+        assert!(advance(PlcGenesisStage::KeyBound, None).is_err());
+        assert!(advance(PlcGenesisStage::KeyBound, Some("wrong".to_owned())).is_err());
+        advance(PlcGenesisStage::Observed, None).expect("Observed -> Observed");
+        advance(PlcGenesisStage::KeyBound, Some(key_identity.clone()))
+            .expect("Observed -> KeyBound");
+
+        assert!(advance(PlcGenesisStage::Prepared, None).is_err());
+        assert!(advance(PlcGenesisStage::Submitted, None).is_err());
+        assert!(advance(PlcGenesisStage::Observed, None).is_err());
+        assert!(advance(PlcGenesisStage::KeyBound, None).is_err());
+        advance(PlcGenesisStage::KeyBound, Some(key_identity)).expect("KeyBound -> KeyBound");
     }
 
     #[test]
-    fn account_put_get_and_handle_lookup() {
-        let a = PdsStoreAdapter::new();
-        a.put_account("did:plc:alice", "alice.test", b"record")
-            .unwrap();
-        assert_eq!(
-            a.get_account_by_did("did:plc:alice").unwrap().as_deref(),
-            Some(b"record".as_ref())
-        );
-        assert_eq!(a.resolve_handle("alice.test").unwrap(), ["did:plc:alice"]);
-        assert!(a.resolve_handle("nobody").unwrap().is_empty());
-    }
-
-    #[test]
-    fn account_delete_clears_index() {
-        let a = PdsStoreAdapter::new();
-        a.put_account("did:plc:bob", "bob.test", b"r").unwrap();
-        a.delete_account("did:plc:bob", "bob.test").unwrap();
-        assert!(a.get_account_by_did("did:plc:bob").unwrap().is_none());
-        assert!(a.resolve_handle("bob.test").unwrap().is_empty());
-    }
-
-    #[test]
-    fn session_crud() {
-        let a = PdsStoreAdapter::new();
-        a.put_session("h1", br#"{"did":"did:plc:alice","pairedTokenHash":"p"}"#)
-            .unwrap();
+    fn session_pair_transact_and_delete_for_did() {
+        let a = PdsStoreAdapter::new().expect("in-memory PDS store adapter");
+        let did = neco_atproto_core::Did::new("did:plc:alice").expect("did");
+        let intent = crate::write_transaction::session::SessionPairIntent {
+            first_hash: "h1".to_owned(),
+            first_bytes: br#"{"did":"did:plc:alice","pairedTokenHash":"h2"}"#.to_vec(),
+            second_hash: "h2".to_owned(),
+            second_bytes: br#"{"did":"did:plc:alice","pairedTokenHash":"h1"}"#.to_vec(),
+        };
+        a.transact(
+            Operation::SessionCreation,
+            TransactionTarget::Account(did.clone()),
+            |view| crate::write_transaction::session::decide_session_creation(view, &intent),
+        )
+        .unwrap();
         assert_eq!(
             a.get_session("h1").unwrap().as_deref(),
-            Some(br#"{"did":"did:plc:alice","pairedTokenHash":"p"}"#.as_ref())
+            Some(br#"{"did":"did:plc:alice","pairedTokenHash":"h2"}"#.as_ref())
         );
-        a.delete_session("h1").unwrap();
+        a.transact(
+            Operation::SessionDeletion,
+            TransactionTarget::Account(did),
+            |view| {
+                crate::write_transaction::session::decide_session_deletion(view, "did:plc:alice")
+            },
+        )
+        .unwrap();
         assert!(a.get_session("h1").unwrap().is_none());
+        assert!(a.get_session("h2").unwrap().is_none());
     }
 
     #[test]
     fn blob_crud() {
-        let a = PdsStoreAdapter::new();
+        let a = PdsStoreAdapter::new().expect("in-memory PDS store adapter");
         let data = b"bytes";
         let cid = neco_cid::Cid::compute(neco_cid::Codec::Raw, data)
             .unwrap()
             .to_multibase(neco_cid::Base::Base32Lower);
-        a.put_blob(&cid, data).unwrap();
+        a.put_blob_with_mime(&cid, data, "application/octet-stream")
+            .unwrap();
         assert_eq!(a.get_blob(&cid).unwrap().as_deref(), Some(data.as_ref()));
         a.delete_blob(&cid).unwrap();
         assert!(a.get_blob(&cid).unwrap().is_none());
@@ -461,34 +590,47 @@ mod tests {
         {
             let adapter = PdsStoreAdapter::open(directory.path()).unwrap();
             let did = neco_atproto_core::Did::new("did:plc:alice").unwrap();
-            let availability = crate::account::AccountAvailability::from_wire(
-                &did,
+            let declaration = crate::account_lifecycle::AccountDeclaration::initial(
+                did.clone(),
                 "https://pds.example",
-                true,
-                None,
-                1,
             )
             .unwrap();
             let account = serde_json::to_vec(&serde_json::json!({
                 "did": did.as_str(),
                 "handle": "alice.test",
                 "passwordHash": "hash",
+                "indexedAt": "2026-07-17T00:00:00Z",
                 "hosted": true,
-                "availability": availability,
-                "lifecycle": "EmbeddedPdsActive",
-                "lifecycleRevision": 1,
+                "stateDeclaration": declaration,
             }))
             .unwrap();
             adapter
-                .put_account("did:plc:alice", "alice.test", &account)
+                .lock()
+                .unwrap()
+                .metadata_write()
+                .put_account_with_handle("did:plc:alice", "alice.test", &account)
                 .unwrap();
+            let session_intent = crate::write_transaction::session::SessionPairIntent {
+                first_hash: "session".to_owned(),
+                first_bytes: br#"{"did":"did:plc:alice","pairedTokenHash":"paired"}"#.to_vec(),
+                second_hash: "paired".to_owned(),
+                second_bytes: br#"{"did":"did:plc:alice","pairedTokenHash":"session"}"#.to_vec(),
+            };
             adapter
-                .put_session(
-                    "session",
-                    br#"{"did":"did:plc:alice","pairedTokenHash":"paired"}"#,
+                .transact(
+                    Operation::SessionCreation,
+                    TransactionTarget::Account(did),
+                    |view| {
+                        crate::write_transaction::session::decide_session_creation(
+                            view,
+                            &session_intent,
+                        )
+                    },
                 )
                 .unwrap();
-            adapter.put_blob(&blob_cid, blob).unwrap();
+            adapter
+                .put_blob_with_mime(&blob_cid, blob, "application/octet-stream")
+                .unwrap();
         }
 
         let reopened = PdsStoreAdapter::open(directory.path()).unwrap();
@@ -504,7 +646,7 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("did:plc:alice")
         );
-        assert!(reopened_value.get("availability").is_some());
+        assert!(reopened_value.get("stateDeclaration").is_some());
         assert_eq!(
             reopened.get_session("session").unwrap().as_deref(),
             Some(br#"{"did":"did:plc:alice","pairedTokenHash":"paired"}"#.as_slice())

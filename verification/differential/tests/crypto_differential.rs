@@ -1,9 +1,10 @@
 use k256::ecdsa::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
 use neco_atproto_core::Cid;
+use neco_atproto_identity::{DidKeyVerifyFailure, EcdsaSignature, KeyAlgorithm, ParsedDidKey, SRule};
 use neco_atproto_repo::blockstore::MemoryBlockStore;
 use neco_atproto_repo::{
-    sign_commit, verify_commit_signature, CommitData, P256CommitSigner, SecpCommitSigner,
-    SigningKey, VerifiedUnsignedCommit,
+    sign_commit, verify_commit_signature, P256CommitSigner, SecpCommitSigner, SigningKey,
+    UnsignedCommitData, VerifiedUnsignedCommit,
 };
 use neco_cid::{Base, Codec};
 use neco_sha2::Sha256;
@@ -72,6 +73,7 @@ proptest! {
         let neco_pk = neco_sk.public_key().unwrap();
         let ref_pk = ref_sk.verifying_key();
         let neco_pk_bytes = neco_pk.to_sec1_bytes();
+        let parsed_neco_pk = ParsedDidKey::new(KeyAlgorithm::Secp256k1, &neco_pk_bytes).unwrap();
         let ref_pk_point = ref_pk.to_encoded_point(true);
         prop_assert_eq!(neco_pk_bytes.as_slice(), ref_pk_point.as_bytes());
 
@@ -88,27 +90,42 @@ proptest! {
         let parsed_for_ref = k256::ecdsa::Signature::from_slice(&neco_sig.to_bytes()).unwrap();
         prop_assert!(ref_pk.verify_prehash(&ref_digest, &parsed_for_ref).is_ok());
 
-        let parsed_for_neco = neco_secp::EcdsaSignature::from_bytes(ref_sig_bytes);
-        prop_assert!(neco_pk.verify_ecdsa_prehash(neco_digest, &parsed_for_neco).is_ok());
+        let parsed_for_neco = EcdsaSignature::from_bytes(&ref_sig_bytes).unwrap();
+        prop_assert!(parsed_neco_pk
+            .verify_prehash(&neco_digest, &parsed_for_neco, SRule::LowSRequired)
+            .is_ok());
 
         if let Some(high_s) = secp256k1_malleate_high_s(neco_sig.to_bytes()) {
-            let high_neco = neco_secp::EcdsaSignature::from_bytes(high_s);
-            prop_assert!(neco_pk.verify_ecdsa_prehash(neco_digest, &high_neco).is_err());
+            let high_neco = EcdsaSignature::from_bytes(&high_s).unwrap();
+            prop_assert_eq!(
+                parsed_neco_pk.verify_prehash(&neco_digest, &high_neco, SRule::LowSRequired),
+                Err(DidKeyVerifyFailure::HighSRejected {
+                    algorithm: KeyAlgorithm::Secp256k1
+                })
+            );
             let high_ref = k256::ecdsa::Signature::from_slice(&high_s).unwrap();
             prop_assert!(ref_pk.verify_prehash(&ref_digest, &high_ref).is_err());
         }
 
         let mut tampered = neco_sig.to_bytes();
         tampered[flip_index] ^= 1u8 << flip_bit;
-        let tampered_neco = neco_secp::EcdsaSignature::from_bytes(tampered);
-        prop_assert!(neco_pk.verify_ecdsa_prehash(neco_digest, &tampered_neco).is_err());
+        let tampered_neco = EcdsaSignature::from_bytes(&tampered).unwrap();
+        prop_assert!(parsed_neco_pk
+            .verify_prehash(&neco_digest, &tampered_neco, SRule::LowSRequired)
+            .is_err());
         if let Ok(tampered_ref) = k256::ecdsa::Signature::from_slice(&tampered) {
             prop_assert!(ref_pk.verify_prehash(&ref_digest, &tampered_ref).is_err());
         }
 
         let mut flipped_digest = neco_digest;
         flipped_digest[flip_index % 32] ^= 1u8 << flip_bit;
-        prop_assert!(neco_pk.verify_ecdsa_prehash(flipped_digest, &neco_sig).is_err());
+        let neco_sig_wrapped = EcdsaSignature::from_bytes(&neco_sig.to_bytes()).unwrap();
+        prop_assert_eq!(
+            parsed_neco_pk.verify_prehash(&flipped_digest, &neco_sig_wrapped, SRule::LowSRequired),
+            Err(DidKeyVerifyFailure::SignatureMismatch {
+                algorithm: KeyAlgorithm::Secp256k1
+            })
+        );
         prop_assert!(ref_pk.verify_prehash(&flipped_digest, &parsed_for_ref).is_err());
     }
 
@@ -125,6 +142,7 @@ proptest! {
         let neco_pk = neco_sk.public_key().unwrap();
         let ref_pk = ref_sk.verifying_key();
         let neco_pk_bytes = neco_pk.to_sec1_bytes();
+        let parsed_neco_pk = ParsedDidKey::new(KeyAlgorithm::P256, &neco_pk_bytes).unwrap();
         let ref_pk_point = ref_pk.to_encoded_point(true);
         prop_assert_eq!(neco_pk_bytes.as_slice(), ref_pk_point.as_bytes());
 
@@ -138,18 +156,27 @@ proptest! {
         let parsed_for_ref = p256::ecdsa::Signature::from_slice(&neco_sig.to_bytes()).unwrap();
         prop_assert!(ref_pk.verify_prehash(&digest, &parsed_for_ref).is_ok());
 
-        let parsed_for_neco = neco_p256::EcdsaSignature::from_bytes(ref_sig_bytes);
-        prop_assert!(neco_pk.verify_ecdsa_prehash(digest, &parsed_for_neco).is_ok());
+        let parsed_for_neco = EcdsaSignature::from_bytes(&ref_sig_bytes).unwrap();
+        prop_assert!(parsed_neco_pk
+            .verify_prehash(&digest, &parsed_for_neco, SRule::LowSRequired)
+            .is_ok());
 
         if let Some(high_s) = p256_malleate_high_s(neco_sig.to_bytes()) {
-            let high_neco = neco_p256::EcdsaSignature::from_bytes(high_s);
-            prop_assert!(neco_pk.verify_ecdsa_prehash(digest, &high_neco).is_err());
+            let high_neco = EcdsaSignature::from_bytes(&high_s).unwrap();
+            prop_assert_eq!(
+                parsed_neco_pk.verify_prehash(&digest, &high_neco, SRule::LowSRequired),
+                Err(DidKeyVerifyFailure::HighSRejected {
+                    algorithm: KeyAlgorithm::P256
+                })
+            );
         }
 
         let mut tampered = neco_sig.to_bytes();
         tampered[flip_index] ^= 1u8 << flip_bit;
-        let tampered_neco = neco_p256::EcdsaSignature::from_bytes(tampered);
-        prop_assert!(neco_pk.verify_ecdsa_prehash(digest, &tampered_neco).is_err());
+        let tampered_neco = EcdsaSignature::from_bytes(&tampered).unwrap();
+        prop_assert!(parsed_neco_pk
+            .verify_prehash(&digest, &tampered_neco, SRule::LowSRequired)
+            .is_err());
         if let Ok(tampered_ref) = p256::ecdsa::Signature::from_slice(&tampered) {
             prop_assert!(ref_pk.verify_prehash(&digest, &tampered_ref).is_err());
         }
@@ -172,7 +199,7 @@ proptest! {
                 .to_multibase(Base::Base32Lower);
             Cid::new(text).unwrap()
         });
-        let unsigned = CommitData::new(
+        let unsigned = UnsignedCommitData::new(
             "did:plc:z72i7hdynmk6r22z27h6tvur".to_owned(),
             "3jzfcijpj2z2a".to_owned(),
             data_cid,
@@ -187,23 +214,25 @@ proptest! {
         let mut store = MemoryBlockStore::new();
         let (signed_k, _cid_k) = sign_commit(&secp_signer, &unsigned, &mut store).unwrap();
         let neco_k_pub = secp_signer.public_key().unwrap();
-        prop_assert!(verify_commit_signature(&signed_k, &SigningKey::K256(neco_k_pub)).is_ok());
+        let key_k = SigningKey::new(KeyAlgorithm::Secp256k1, &neco_k_pub.to_sec1_bytes()).unwrap();
+        prop_assert!(verify_commit_signature(&signed_k, &key_k).is_ok());
 
         let ref_k_sk = k256::ecdsa::SigningKey::from_slice(&k256_secret).unwrap();
-        let ref_k_sig = k256::ecdsa::Signature::from_slice(signed_k.sig()).unwrap();
+        let ref_k_sig = k256::ecdsa::Signature::from_slice(signed_k.sig().as_bytes()).unwrap();
         prop_assert!(ref_k_sk.verifying_key().verify_prehash(&prehash, &ref_k_sig).is_ok());
 
         let p256_signer =
             P256CommitSigner::new(neco_p256::SecretKey::from_bytes(p256_secret).unwrap());
         let (signed_p, _cid_p) = sign_commit(&p256_signer, &unsigned, &mut store).unwrap();
         let neco_p_pub = p256_signer.public_key().unwrap();
-        prop_assert!(verify_commit_signature(&signed_p, &SigningKey::P256(neco_p_pub)).is_ok());
+        let key_p = SigningKey::new(KeyAlgorithm::P256, &neco_p_pub.to_sec1_bytes()).unwrap();
+        prop_assert!(verify_commit_signature(&signed_p, &key_p).is_ok());
 
         let ref_p_sk = p256::ecdsa::SigningKey::from_slice(&p256_secret).unwrap();
-        let ref_p_sig = p256::ecdsa::Signature::from_slice(signed_p.sig()).unwrap();
+        let ref_p_sig = p256::ecdsa::Signature::from_slice(signed_p.sig().as_bytes()).unwrap();
         prop_assert!(ref_p_sk.verifying_key().verify_prehash(&prehash, &ref_p_sig).is_ok());
 
-        prop_assert!(verify_commit_signature(&signed_k, &SigningKey::P256(neco_p_pub)).is_err());
-        prop_assert!(verify_commit_signature(&signed_p, &SigningKey::K256(neco_k_pub)).is_err());
+        prop_assert!(verify_commit_signature(&signed_k, &key_p).is_err());
+        prop_assert!(verify_commit_signature(&signed_p, &key_k).is_err());
     }
 }

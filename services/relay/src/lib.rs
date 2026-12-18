@@ -14,6 +14,10 @@ pub mod state;
 pub use app::BgsApp;
 pub use builder::BgsBuilder;
 pub use consumer::BgsConsumerHandler;
+pub use error::{BgsCause, BgsFailure, RelayFailure};
+pub use neco_atproto_server_core::http_host::{
+    stderr_connection_failure_sink, ConnectionFailure, ConnectionFailureSink, ConnectionStage,
+};
 pub use state::{build_bgs_event_bus, BgsEventBus, BgsState, HostEntry};
 
 #[cfg(test)]

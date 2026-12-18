@@ -18,7 +18,6 @@ use neco_atproto_repo::{
 };
 use neco_atproto_server_core::http_host::IntoResponse;
 use necoherence::exact_json::JsonValue;
-use serde_json::from_slice as json_parse;
 
 struct TestClient {}
 
@@ -188,7 +187,9 @@ fn json_string(v: &JsonValue, key: &str) -> String {
 }
 
 fn build_request_body(value: &JsonValue) -> Vec<u8> {
-    serde_json::to_vec(value).expect("json encode")
+    necoherence::semantic_codegen_runtime::encode_json(value)
+        .expect("json encode")
+        .into_bytes()
 }
 
 fn obj_get<'a>(v: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
@@ -239,7 +240,9 @@ fn assert_ok(resp: TestResponse, ctx: &str) -> JsonValue {
     if body.is_empty() {
         return JsonValue::Null;
     }
-    json_parse::<JsonValue>(&body).unwrap_or_else(|e| panic!("{ctx}: json parse error: {e:?}"))
+    let text = std::str::from_utf8(&body).unwrap_or_else(|e| panic!("{ctx}: utf8 error: {e:?}"));
+    necoherence::exact_json::parse_json_text(text)
+        .unwrap_or_else(|e| panic!("{ctx}: json parse error: {e:?}"))
 }
 
 fn spawn_pds() -> (String, u16) {
@@ -254,7 +257,8 @@ fn spawn_pds() -> (String, u16) {
         .enable_firehose()
         .build_test_fixture();
     thread::spawn(move || {
-        app.serve_listener(listener).expect("serve");
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve");
     });
     (endpoint, port)
 }
@@ -327,7 +331,10 @@ fn deletion_token_is_distinct_one_use_and_revokes_all_credentials() {
         .email_token_delivery(Arc::new(delivery.clone()))
         .build_file_test_fixture()
         .expect("file PDS");
-    thread::spawn(move || app.serve_listener(listener).expect("serve"));
+    thread::spawn(move || {
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve")
+    });
     let client = TestClient::new();
     wait_ready(&client, &endpoint);
     let account = assert_ok(
@@ -351,8 +358,6 @@ fn deletion_token_is_distinct_one_use_and_revokes_all_credentials() {
                 "{endpoint}/xrpc/com.atproto.server.requestAccountDelete"
             ))
             .header("authorization", format!("Bearer {access}"))
-            .header("content-type", "application/json")
-            .body(b"{}".to_vec())
             .send()
             .expect("request account delete"),
         "request account delete",
@@ -508,12 +513,15 @@ fn apply_writes_and_sync_get_record_share_the_durable_head() {
     let snapshot =
         CurrentHeadSnapshot::verify(archive.blockstore(), &did, commit, "e2e-durable-head")
             .expect("verified current head");
-    let key = SigningKey::K256(
-        neco_secp::SecretKey::from_bytes([0x51; 32])
+    let key = SigningKey::new(
+        neco_atproto_identity::KeyAlgorithm::Secp256k1,
+        &neco_secp::SecretKey::from_bytes([0x51; 32])
             .expect("fixture secret")
             .public_key()
-            .expect("fixture public key"),
-    );
+            .expect("fixture public key")
+            .to_sec1_bytes(),
+    )
+    .expect("fixture signing key");
     let limits = RecordProofLimits {
         max_total_bytes: 4 * 1024 * 1024,
         max_block_count: 4_096,
@@ -565,13 +573,20 @@ fn account_lifecycle_routes_publish_typed_state_changes() {
         .build_file_test_fixture()
         .expect("file PDS");
     let durable_store = app.persistent_state().expect("durable store");
-    thread::spawn(move || app.serve_listener(listener).expect("serve"));
+    thread::spawn(move || {
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve")
+    });
     let client = TestClient::new();
     wait_ready(&client, &endpoint);
     let (did, access) = create_account_and_session(&client, &endpoint);
     let record = JsonValue::Obj(vec![
         ("$type".into(), JsonValue::Str("app.bsky.feed.post".into())),
         ("text".into(), JsonValue::Str("lifecycle head".into())),
+        (
+            "createdAt".into(),
+            JsonValue::Str("2026-07-17T00:00:00Z".into()),
+        ),
     ]);
     let create = build_request_body(&JsonValue::Obj(vec![
         ("repo".into(), JsonValue::Str(did.clone())),
@@ -605,7 +620,7 @@ fn account_lifecycle_routes_publish_typed_state_changes() {
     let blob_cid = extract_blob_cid(&blob).expect("lifecycle blob CID");
     for body in [
         br#"{"deleteAfter":"invalid"}"#.as_slice(),
-        br#"{"unknown":true}"#.as_slice(),
+        br#"{"deleteAfter":123}"#.as_slice(),
     ] {
         let response = client
             .post(format!(
@@ -638,16 +653,16 @@ fn account_lifecycle_routes_publish_typed_state_changes() {
     let mut active_status = None;
 
     for expected_active in [false, true] {
-        let route = if expected_active {
-            "activateAccount"
+        let (route, body) = if expected_active {
+            ("activateAccount", b"".as_slice())
         } else {
-            "deactivateAccount"
+            ("deactivateAccount", b"{}".as_slice())
         };
         let response = client
             .post(format!("{endpoint}/xrpc/com.atproto.server.{route}"))
             .header("authorization", format!("Bearer {access}"))
             .header("content-type", "application/json")
-            .body(b"{}".to_vec())
+            .body(body.to_vec())
             .send()
             .expect("lifecycle request");
         assert_ok(response, route);
@@ -768,6 +783,10 @@ fn account_lifecycle_routes_publish_typed_state_changes() {
             JsonValue::Obj(vec![
                 ("$type".into(), JsonValue::Str("app.bsky.feed.post".into())),
                 ("text".into(), JsonValue::Str("other account".into())),
+                (
+                    "createdAt".into(),
+                    JsonValue::Str("2026-07-17T00:00:00Z".into()),
+                ),
             ]),
         ),
     ]));
@@ -894,7 +913,8 @@ fn pds_endpoints_full_cycle() {
         .build_test_fixture();
 
     thread::spawn(move || {
-        app.serve_listener(listener).expect("serve");
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve");
     });
 
     let client = TestClient::new();
@@ -1271,7 +1291,8 @@ fn builder_custom_get_route_is_served() {
         .build_test_fixture();
 
     thread::spawn(move || {
-        app.serve_listener(listener).expect("serve");
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve");
     });
 
     let client = TestClient::new();

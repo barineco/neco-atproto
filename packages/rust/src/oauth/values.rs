@@ -10,8 +10,18 @@ use url::Url;
 pub(crate) fn invalid(p: OAuthPredicate) -> OAuthFailure {
     OAuthFailure::predicate(OAuthOperation::Decode, OAuthStage::Input, p)
 }
+pub(crate) fn invalid_with_source(
+    p: OAuthPredicate,
+    field: &'static str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> OAuthFailure {
+    let mut failure = invalid(p);
+    failure.cause.field = Some(field);
+    failure.cause.source = Some(std::sync::Arc::new(source));
+    failure
+}
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Secret(String);
+pub struct Secret(String);
 impl Secret {
     pub fn parse(s: String) -> Result<Self, OAuthFailure> {
         if s.is_empty() || s.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
@@ -19,7 +29,7 @@ impl Secret {
         }
         Ok(Self(s))
     }
-    pub fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.0
     }
 }
@@ -29,7 +39,7 @@ impl fmt::Debug for Secret {
     }
 }
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct DpopNonce(Secret);
+pub struct DpopNonce(Secret);
 impl DpopNonce {
     pub fn parse(value: String) -> Result<Self, OAuthFailure> {
         if value.is_empty()
@@ -148,11 +158,39 @@ impl Nonces {
     pub fn new() -> Self {
         Self(BTreeMap::new())
     }
-    pub fn get(&self, origin: &ServerOrigin, ns: DpopNonceNamespace) -> Option<&str> {
-        self.0.get(&(origin.clone(), ns)).map(DpopNonce::text)
-    }
     pub fn put(&mut self, origin: &ServerOrigin, ns: DpopNonceNamespace, value: DpopNonce) {
         self.0.insert((origin.clone(), ns), value);
+    }
+    pub(crate) fn get_by_key(&self, key: &super::store::NonceKey) -> Option<&DpopNonce> {
+        self.0.iter().find_map(|((origin, ns), nonce)| {
+            if *ns == key.namespace()
+                && origin.as_url().origin().ascii_serialization() == key.origin()
+            {
+                Some(nonce)
+            } else {
+                None
+            }
+        })
+    }
+    pub(crate) fn put_by_key(&mut self, key: &super::store::NonceKey, value: DpopNonce) {
+        let existing_key = self
+            .0
+            .keys()
+            .find(|(origin, ns)| {
+                *ns == key.namespace()
+                    && origin.as_url().origin().ascii_serialization() == key.origin()
+            })
+            .cloned();
+        if let Some(existing_key) = existing_key {
+            self.0.insert(existing_key, value);
+        } else if let Ok(origin) = ServerOrigin::parse(OAuthNetwork::Development, key.origin()) {
+            self.0.insert((origin, key.namespace()), value);
+        }
+    }
+    pub(crate) fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&(ServerOrigin, DpopNonceNamespace), &DpopNonce)> {
+        self.0.iter()
     }
     pub fn wire(&self) -> Vec<NonceWire> {
         self.0
@@ -173,7 +211,7 @@ impl Nonces {
         let mut m = Self::new();
         for item in items {
             let origin = ServerOrigin::parse(network, &item.origin)
-                .map_err(|_| invalid(OAuthPredicate::Nonce))?;
+                .map_err(|cause| invalid_with_source(OAuthPredicate::Nonce, "origin", cause))?;
             let allowed = match item.namespace {
                 DpopNonceNamespace::Authorization => Some(issuer),
                 DpopNonceNamespace::Resource => resource,
@@ -190,7 +228,8 @@ impl Nonces {
     }
 }
 pub(crate) fn endpoint(network: OAuthNetwork, s: &str) -> Result<Url, OAuthFailure> {
-    let u = Url::parse(s).map_err(|_| invalid(OAuthPredicate::Input))?;
+    let u = Url::parse(s)
+        .map_err(|cause| invalid_with_source(OAuthPredicate::Input, "endpoint", cause))?;
     if !network.permits_url(&u)
         || u.host().is_none()
         || !u.username().is_empty()

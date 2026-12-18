@@ -461,7 +461,7 @@ fn standard_flags_subcommand_help_config_list_unset_and_repl_work() {
 #[test]
 fn offline_logout_prompts_and_force_removes_local_session() {
     use neco_atproto::credentials::StoredSession;
-    use neco_atproto::oauth::OAuthSessionStore;
+    use neco_atproto::oauth::{slot::Occupant, OAuthSessionStore};
     use std::io::Write;
     use std::net::TcpListener;
     use std::process::Stdio;
@@ -483,13 +483,15 @@ fn offline_logout_prompts_and_force_removes_local_session() {
     );
     let session = StoredSession::bearer(
         neco_atproto_core::Did::new("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-        url::Url::parse(&endpoint).unwrap(),
+        neco_atproto::HttpUrl::parse(&endpoint).unwrap(),
         "access-secret".into(),
         Some("refresh-secret".into()),
     )
     .unwrap();
-    let encoded = session.encode().unwrap();
-    store.save(&session.store_key(), &encoded).unwrap();
+    let rev = store.read_active().unwrap().revision;
+    let _rev = store
+        .replace_active(rev, Occupant::Session(session.clone()))
+        .unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_neco-atproto-cli"))
         .arg("logout")
@@ -505,7 +507,32 @@ fn offline_logout_prompts_and_force_removes_local_session() {
     let declined = child.wait_with_output().unwrap();
     assert_eq!(declined.status.code(), Some(1));
     assert!(stderr(&declined).contains("Remove local session anyway? [y/N]:"));
-    assert!(store.load_active().unwrap().is_some());
+    assert!(matches!(
+        store.read_active().unwrap().value,
+        Occupant::Session(_)
+    ));
+
+    let second_without_force = invoke(directory.path(), &["logout"]);
+    assert_eq!(second_without_force.status.code(), Some(1));
+    assert!(stderr(&second_without_force).contains("refresh_consumed"));
+
+    let forced_after_consumed = invoke(directory.path(), &["logout", "--force"]);
+    assert_eq!(
+        forced_after_consumed.status.code(),
+        Some(0),
+        "{}",
+        stderr(&forced_after_consumed)
+    );
+    assert_eq!(stdout(&forced_after_consumed), "logged out locally\n");
+    assert!(matches!(
+        store.read_active().unwrap().value,
+        Occupant::Vacant
+    ));
+
+    let rev = store.read_active().unwrap().revision;
+    store
+        .replace_active(rev, Occupant::Session(session.clone()))
+        .unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_neco-atproto-cli"))
         .arg("logout")
@@ -521,11 +548,20 @@ fn offline_logout_prompts_and_force_removes_local_session() {
     let confirmed = child.wait_with_output().unwrap();
     assert_eq!(confirmed.status.code(), Some(0), "{}", stderr(&confirmed));
     assert_eq!(stdout(&confirmed), "logged out locally\n");
-    assert!(store.load_active().unwrap().is_none());
+    assert!(matches!(
+        store.read_active().unwrap().value,
+        Occupant::Vacant
+    ));
 
-    store.save(&session.store_key(), &encoded).unwrap();
+    let rev = store.read_active().unwrap().revision;
+    store
+        .replace_active(rev, Occupant::Session(session))
+        .unwrap();
     let forced = invoke(directory.path(), &["logout", "--force"]);
     assert_eq!(forced.status.code(), Some(0), "{}", stderr(&forced));
     assert_eq!(stdout(&forced), "logged out locally\n");
-    assert!(store.load_active().unwrap().is_none());
+    assert!(matches!(
+        store.read_active().unwrap().value,
+        Occupant::Vacant
+    ));
 }

@@ -1,23 +1,36 @@
 use super::{
     http::{OAuthResponse, Request},
     metadata::{AuthorizationAuthority, ResourceMetadata, ServerOrigin},
+    nonce::{NonceAccess, StoreNonces},
+    nonce_retry::{send_with_dpop_nonce, send_with_dpop_nonce_report, wrap_report},
     runtime::Scope,
+    slot::{
+        plan_refresh_post, ConsumeOutcome, ConsumePurpose, ConsumeRejection, ExchangeDisposition,
+        NoncePutOutcome, Occupant, RefreshConsumer, StoreWriteOutcome,
+    },
+    store::{NonceKey, PendingKey},
     values::{
-        endpoint, DpopNonce, DpopNonceNamespace, NonceWire, Nonces, PrivateKey, Scopes, Secret,
-        State, Verifier,
+        endpoint, DpopNonceNamespace, NonceWire, Nonces, PrivateKey, Scopes, Secret, State,
+        Verifier,
     },
     *,
 };
 use crate::credentials::{
     OAuthDpopCredential, RefreshState, SessionCredential, StoredSession, StoredSessionBinding,
 };
+use crate::http_url::HttpUrl;
+use crate::refresh_exchange::{
+    ExchangeOperation, ExchangeReport, RefreshExchange, UnknownCause, UnknownFailure,
+};
 use neco_atproto_core::Did;
 use neco_atproto_identity::IdentityInfo;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fmt;
+use std::{fmt, time::Duration};
 use url::Url;
+
+const DEFAULT_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct OAuthClient {
@@ -28,9 +41,10 @@ pub struct OAuthClient {
 }
 impl OAuthClient {
     pub fn loopback(
-        callback: Url,
+        callback: HttpUrl,
         scopes: impl IntoIterator<Item = String>,
     ) -> Result<Self, OAuthFailure> {
+        let callback = callback.into_url();
         let scopes = Scopes::parse(scopes)?;
         if callback.scheme() != "http"
             || !callback.host().is_some_and(|h| {
@@ -47,11 +61,13 @@ impl OAuthClient {
                 OAuthPredicate::Client,
             ));
         }
-        let mut id = Url::parse("http://localhost/").map_err(|_| {
-            fail(
+        let mut id = Url::parse("http://localhost/").map_err(|cause| {
+            fail_with_source(
                 OAuthOperation::Begin,
                 OAuthStage::Input,
                 OAuthPredicate::Client,
+                "client",
+                cause,
             )
         })?;
         id.query_pairs_mut()
@@ -66,10 +82,12 @@ impl OAuthClient {
     }
     pub fn hosted(
         network: OAuthNetwork,
-        id: Url,
-        redirect: Url,
+        id: HttpUrl,
+        redirect: HttpUrl,
         scopes: impl IntoIterator<Item = String>,
     ) -> Result<Self, OAuthFailure> {
+        let id = id.into_url();
+        let redirect = redirect.into_url();
         endpoint(network, id.as_str())?;
         endpoint(network, redirect.as_str())?;
         if id.fragment().is_some() || id.port().is_some() || redirect.fragment().is_some() {
@@ -92,18 +110,22 @@ impl OAuthClient {
         redirect: &str,
         scopes: Vec<String>,
     ) -> Result<Self, OAuthFailure> {
-        let id = Url::parse(id).map_err(|_| {
-            fail(
+        let id = Url::parse(id).map_err(|cause| {
+            fail_with_source(
                 OAuthOperation::Decode,
                 OAuthStage::Input,
                 OAuthPredicate::Client,
+                "client_id",
+                cause,
             )
         })?;
-        let redirect = Url::parse(redirect).map_err(|_| {
-            fail(
+        let redirect = Url::parse(redirect).map_err(|cause| {
+            fail_with_source(
                 OAuthOperation::Decode,
                 OAuthStage::Input,
                 OAuthPredicate::Client,
+                "redirect",
+                cause,
             )
         })?;
         if id.scheme() == "http"
@@ -111,7 +133,7 @@ impl OAuthClient {
             && id.path() == "/"
             && id.query_pairs().any(|(name, _)| name == "redirect_uri")
         {
-            let client = Self::loopback(redirect, scopes)?;
+            let client = Self::loopback(HttpUrl::from_url(redirect), scopes)?;
             if id != client.id {
                 return Err(fail(
                     OAuthOperation::Decode,
@@ -121,7 +143,12 @@ impl OAuthClient {
             }
             Ok(client)
         } else {
-            Self::hosted(network, id, redirect, scopes)
+            Self::hosted(
+                network,
+                HttpUrl::from_url(id),
+                HttpUrl::from_url(redirect),
+                scopes,
+            )
         }
     }
     pub(crate) fn id(&self) -> &Url {
@@ -143,16 +170,16 @@ pub struct OAuthLoginSubject {
 }
 #[derive(Clone, Debug)]
 pub struct OAuthPendingHandle {
-    key: OAuthStoreKey,
+    key: PendingKey,
 }
 impl OAuthPendingHandle {
-    pub fn store_key(&self) -> &OAuthStoreKey {
+    pub fn store_key(&self) -> &PendingKey {
         &self.key
     }
 }
 pub struct OAuthAuthorization {
     pub pending: OAuthPendingHandle,
-    pub authorization_url: Url,
+    pub authorization_url: HttpUrl,
 }
 impl fmt::Debug for OAuthAuthorization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -257,27 +284,33 @@ impl Pending {
                 expires_in: r.expires_in,
             }),
         };
-        let b = serde_json::to_vec(&w).map_err(|_| {
-            fail(
+        let b = serde_json::to_vec(&w).map_err(|cause| {
+            fail_with_source(
                 OAuthOperation::Decode,
                 OAuthStage::Pending,
                 OAuthPredicate::Schema,
+                "pending",
+                cause,
             )
         })?;
-        OAuthStoredBytes::from_bytes(b).map_err(|_| {
-            fail(
+        OAuthStoredBytes::from_bytes(b).map_err(|cause| {
+            fail_with_source(
                 OAuthOperation::Decode,
                 OAuthStage::Pending,
                 OAuthPredicate::Schema,
+                "stored_bytes",
+                cause,
             )
         })
     }
     fn decode(network: OAuthNetwork, bytes: &OAuthStoredBytes) -> Result<Self, OAuthFailure> {
-        let w: PendingWire = serde_json::from_slice(bytes.as_bytes()).map_err(|_| {
-            fail(
+        let w: PendingWire = serde_json::from_slice(bytes.as_bytes()).map_err(|cause| {
+            fail_with_source(
                 OAuthOperation::Decode,
                 OAuthStage::Pending,
                 OAuthPredicate::Schema,
+                "pending",
+                cause,
             )
         })?;
         if w.network != network
@@ -290,28 +323,34 @@ impl Pending {
                 OAuthPredicate::Schema,
             ));
         }
-        let issuer = ServerOrigin::parse(network, &w.issuer).map_err(|_| {
-            fail(
+        let issuer = ServerOrigin::parse(network, &w.issuer).map_err(|cause| {
+            fail_with_source(
                 OAuthOperation::Decode,
                 OAuthStage::Pending,
                 OAuthPredicate::Issuer,
+                "issuer",
+                cause,
             )
         })?;
         Ok(Self {
             network,
             id: OAuthDispatchId(w.id),
-            did: Did::new(w.did).map_err(|_| {
-                fail(
+            did: Did::new(w.did).map_err(|cause| {
+                fail_with_source(
                     OAuthOperation::Decode,
                     OAuthStage::Pending,
                     OAuthPredicate::Subject,
+                    "did",
+                    cause,
                 )
             })?,
-            resource: ServerOrigin::parse(network, &w.resource).map_err(|_| {
-                fail(
+            resource: ServerOrigin::parse(network, &w.resource).map_err(|cause| {
+                fail_with_source(
                     OAuthOperation::Decode,
                     OAuthStage::Pending,
                     OAuthPredicate::Resource,
+                    "resource",
+                    cause,
                 )
             })?,
             nonces: Nonces::decode(network, w.nonces, &issuer, None)?,
@@ -327,18 +366,32 @@ impl Pending {
             login_hint: Secret::parse(w.login_hint)?,
             state: State::parse(w.state)?,
             verifier: Verifier::parse(w.verifier)?,
-            key: PrivateKey::parse(neco_base64::decode_url_strict(&w.key).map_err(|_| {
-                fail(
+            key: PrivateKey::parse(neco_base64::decode_url_strict(&w.key).map_err(|cause| {
+                fail_with_source(
                     OAuthOperation::Decode,
                     OAuthStage::Pending,
                     OAuthPredicate::Key,
+                    "key",
+                    cause,
                 )
             })?)?,
         })
     }
 }
-fn fail(op: OAuthOperation, stage: OAuthStage, p: OAuthPredicate) -> OAuthFailure {
+pub(super) fn fail(op: OAuthOperation, stage: OAuthStage, p: OAuthPredicate) -> OAuthFailure {
     OAuthFailure::predicate(op, stage, p)
+}
+pub(super) fn fail_with_source(
+    op: OAuthOperation,
+    stage: OAuthStage,
+    p: OAuthPredicate,
+    field: &'static str,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> OAuthFailure {
+    let mut failure = fail(op, stage, p);
+    failure.cause.field = Some(field);
+    failure.cause.source = Some(std::sync::Arc::new(source));
+    failure
 }
 fn store_failure(op: OAuthOperation, stage: OAuthStage, f: OAuthStoreFailure) -> OAuthFailure {
     OAuthFailure::store(op, stage, f)
@@ -402,95 +455,10 @@ fn form(fields: Vec<(&str, &str)>) -> Vec<u8> {
     s.extend_pairs(fields);
     s.finish().into_bytes()
 }
-fn field<'a>(v: &'a Value, name: &str) -> Option<&'a str> {
+pub(super) fn field<'a>(v: &'a Value, name: &str) -> Option<&'a str> {
     v.get(name)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-}
-fn nonce(
-    response: &OAuthResponse,
-    op: OAuthOperation,
-    stage: OAuthStage,
-) -> Result<DpopNonce, OAuthFailure> {
-    let values = response.values("dpop-nonce");
-    let first = values
-        .first()
-        .ok_or_else(|| fail(op, stage, OAuthPredicate::Nonce).observed(response))?;
-    if values.iter().any(|v| v != first) {
-        return Err(fail(op, stage, OAuthPredicate::Nonce).observed(response));
-    }
-    let text = std::str::from_utf8(first)
-        .map_err(|_| fail(op, stage, OAuthPredicate::Nonce).observed(response))?;
-    DpopNonce::parse(text.into())
-        .map_err(|_| fail(op, stage, OAuthPredicate::Nonce).observed(response))
-}
-fn challenge(r: &OAuthResponse, namespace: DpopNonceNamespace) -> bool {
-    match namespace {
-        DpopNonceNamespace::Authorization => {
-            r.status == 400
-                && serde_json::from_slice::<Value>(&r.body)
-                    .is_ok_and(|v| field(&v, "error") == Some("use_dpop_nonce"))
-        }
-        DpopNonceNamespace::Resource => {
-            r.status == 401
-                && r.values("www-authenticate")
-                    .iter()
-                    .any(auth_header_has_dpop_nonce_challenge)
-        }
-    }
-}
-#[allow(clippy::too_many_arguments)]
-fn signed(
-    http: &mut OAuthHttpClient,
-    scope: &Scope,
-    stage: OAuthStage,
-    target: Url,
-    method: Method,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    key: &PrivateKey,
-    origin: &ServerOrigin,
-    namespace: DpopNonceNamespace,
-    nonces: &mut Nonces,
-    access: Option<&str>,
-    mut prepared_proof: Option<String>,
-) -> Result<OAuthResponse, OAuthFailure> {
-    for retry in 0..=1 {
-        let proof = match prepared_proof.take() {
-            Some(proof) => proof,
-            None => dpop::proof(
-                &mut http.runtime,
-                key,
-                method.as_str(),
-                &target,
-                nonces.get(origin, namespace),
-                access,
-            )
-            .map_err(|f| f.at(scope.operation, stage))?,
-        };
-        let mut h = headers.clone();
-        h.push(("dpop".into(), proof));
-        if let Some(token) = access {
-            h.push(("authorization".into(), format!("DPoP {token}")));
-        }
-        let r = http.execute(
-            scope,
-            stage,
-            Request {
-                method: method.clone(),
-                target: target.clone(),
-                headers: h,
-                body: body.clone(),
-            },
-        )?;
-        let n = nonce(&r, scope.operation, stage)?;
-        nonces.put(origin, namespace, n);
-        if challenge(&r, namespace) && retry == 0 {
-            continue;
-        }
-        return Ok(r);
-    }
-    Err(fail(scope.operation, stage, OAuthPredicate::Nonce))
 }
 
 pub fn oauth_begin<S: OAuthSessionStore + ?Sized>(
@@ -508,16 +476,30 @@ pub fn oauth_begin<S: OAuthSessionStore + ?Sized>(
         return Err(fail(op, OAuthStage::Input, OAuthPredicate::Client));
     }
     let scope = http.runtime.enter(op, control)?;
-    let resource = ServerOrigin::parse(
-        http.network,
-        subject
-            .identity
-            .document()
+    let resource = {
+        let document = subject.identity.document();
+        let endpoint = document
             .pds_endpoint()
-            .map_err(|_| fail(op, OAuthStage::Input, OAuthPredicate::Identity))?
-            .ok_or_else(|| fail(op, OAuthStage::Input, OAuthPredicate::Resource))?,
-    )
-    .map_err(|_| fail(op, OAuthStage::Input, OAuthPredicate::Resource))?;
+            .map_err(|cause| {
+                fail_with_source(
+                    op,
+                    OAuthStage::Input,
+                    OAuthPredicate::Identity,
+                    "pds_endpoint",
+                    cause.clone(),
+                )
+            })?
+            .ok_or_else(|| fail(op, OAuthStage::Input, OAuthPredicate::Resource))?;
+        ServerOrigin::parse(http.network, endpoint).map_err(|cause| {
+            fail_with_source(
+                op,
+                OAuthStage::Input,
+                OAuthPredicate::Resource,
+                "resource",
+                cause,
+            )
+        })?
+    };
     let (v, r) = metadata(
         http,
         &scope,
@@ -530,10 +512,7 @@ pub fn oauth_begin<S: OAuthSessionStore + ?Sized>(
     let a = authority(http, &scope, &issuer)?;
     let id = http.runtime.identity()?;
     let handle = OAuthPendingHandle {
-        key: OAuthStoreKey {
-            slot: OAuthStoreSlot::Pending,
-            identity: id.0.clone(),
-        },
+        key: PendingKey::new(id.0.clone()),
     };
     let mut p = Pending {
         network: http.network,
@@ -568,7 +547,7 @@ pub fn oauth_begin<S: OAuthSessionStore + ?Sized>(
         ("code_challenge_method", "S256"),
         ("login_hint", p.login_hint.text()),
     ]);
-    let r = signed(
+    let (raw_par, observed_par_nonce) = send_with_dpop_nonce(
         http,
         &scope,
         OAuthStage::Par,
@@ -585,7 +564,12 @@ pub fn oauth_begin<S: OAuthSessionStore + ?Sized>(
         &mut p.nonces,
         None,
         None,
-    )?;
+    );
+    if let Some(nonce) = observed_par_nonce {
+        p.nonces
+            .put(&p.issuer, DpopNonceNamespace::Authorization, nonce);
+    }
+    let r = raw_par?;
     let v = r.json(op, OAuthStage::Par, 201)?;
     let request_uri = field(&v, "request_uri")
         .ok_or_else(|| fail(op, OAuthStage::Par, OAuthPredicate::RequestUri).observed(&r))?;
@@ -607,7 +591,7 @@ pub fn oauth_begin<S: OAuthSessionStore + ?Sized>(
         .append_pair("request_uri", request_uri);
     Ok(OAuthAuthorization {
         pending: handle,
-        authorization_url,
+        authorization_url: HttpUrl::from_url(authorization_url),
     })
 }
 
@@ -631,7 +615,9 @@ fn tokens(
             .split(' ')
             .map(str::to_owned),
     )
-    .map_err(|_| fail(OAuthPredicate::Scope))?;
+    .map_err(|cause| {
+        fail_with_source(op, OAuthStage::Token, OAuthPredicate::Scope, "scope", cause).observed(r)
+    })?;
     if !requested.includes(&scope) {
         return Err(fail(OAuthPredicate::Scope));
     }
@@ -640,12 +626,30 @@ fn tokens(
             .ok_or_else(|| fail(OAuthPredicate::Token))?
             .into(),
     )
-    .map_err(|_| fail(OAuthPredicate::Token))?;
+    .map_err(|cause| {
+        fail_with_source(
+            op,
+            OAuthStage::Token,
+            OAuthPredicate::Token,
+            "access_token",
+            cause,
+        )
+        .observed(r)
+    })?;
     let refresh = match v.get("refresh_token") {
         None => RefreshState::Unavailable,
-        Some(Value::String(s)) => RefreshState::Available(
-            Secret::parse(s.clone()).map_err(|_| fail(OAuthPredicate::Refresh))?,
-        ),
+        Some(Value::String(s)) => {
+            RefreshState::Available(Secret::parse(s.clone()).map_err(|cause| {
+                fail_with_source(
+                    op,
+                    OAuthStage::Token,
+                    OAuthPredicate::Refresh,
+                    "refresh_token",
+                    cause,
+                )
+                .observed(r)
+            })?)
+        }
         _ => return Err(fail(OAuthPredicate::Refresh)),
     };
     Ok((access, refresh, scope))
@@ -691,7 +695,7 @@ pub fn oauth_complete<S: OAuthSessionStore + ?Sized>(
     if p.receipt.is_none() {
         return Err(fail(op, OAuthStage::Pending, OAuthPredicate::RequestUri));
     }
-    if p.id.0 != handle.key.identity {
+    if p.id.0 != handle.key.opaque_id() {
         return Err(fail(op, OAuthStage::Pending, OAuthPredicate::Identity));
     }
     let mut query = std::collections::BTreeMap::new();
@@ -729,10 +733,11 @@ pub fn oauth_complete<S: OAuthSessionStore + ?Sized>(
         ("code_verifier", p.verifier.text()),
     ]);
     http.runtime.remaining(&scope)?;
-    store
-        .remove(&handle.key)
-        .map_err(|f| store_failure(op, OAuthStage::Pending, f))?;
-    let r = signed(
+    let r_before = store
+        .read_active()
+        .map_err(|f| store_failure(op, OAuthStage::Active, f))?
+        .revision;
+    let (raw_token, observed_token_nonce) = send_with_dpop_nonce(
         http,
         &scope,
         OAuthStage::Token,
@@ -749,15 +754,29 @@ pub fn oauth_complete<S: OAuthSessionStore + ?Sized>(
         &mut p.nonces,
         None,
         None,
-    )?;
+    );
+    if let Some(nonce) = observed_token_nonce {
+        p.nonces
+            .put(&p.issuer, DpopNonceNamespace::Authorization, nonce);
+    }
+    let r = raw_token?;
     let v = r.json(op, OAuthStage::Token, 200)?;
     token_authority(http.network, &v, &p.issuer, &p.resource, op, &r)?;
     let (access, refresh, scope) = tokens(&v, &p.did, &p.client.scopes, op, &r)?;
     let session = StoredSession {
         binding: StoredSessionBinding::new(
             p.did,
-            neco_atproto_xrpc::XrpcOrigin::parse(p.resource.as_url().as_str())
-                .map_err(|_| fail(op, OAuthStage::Active, OAuthPredicate::Resource))?,
+            neco_atproto_xrpc::XrpcOrigin::parse(p.resource.as_url().as_str()).map_err(
+                |cause| {
+                    fail_with_source(
+                        op,
+                        OAuthStage::Active,
+                        OAuthPredicate::Resource,
+                        "resource",
+                        cause,
+                    )
+                },
+            )?,
         ),
         credential: SessionCredential::OAuthDpop(OAuthDpopCredential {
             network: http.network,
@@ -765,15 +784,25 @@ pub fn oauth_complete<S: OAuthSessionStore + ?Sized>(
             client: p.client,
             scope,
             key: p.key,
-            nonces: p.nonces,
             access,
             refresh,
-            generation: 0,
         }),
     };
     store
-        .save(&session.store_key(), &session.encode()?)
+        .replace_active(r_before, Occupant::Session(session.clone()))
         .map_err(|f| store_failure(op, OAuthStage::Active, f).observed(&r))?;
+    {
+        let mut store_nonces = StoreNonces::new(store);
+        for ((origin, namespace), nonce) in p.nonces.iter() {
+            let key = NonceKey::new(origin, *namespace);
+            store_nonces
+                .put(&key, nonce)
+                .map_err(|f| store_failure(op, OAuthStage::Active, f).observed(&r))?;
+        }
+    }
+    store
+        .remove(&handle.key)
+        .map_err(|f| store_failure(op, OAuthStage::Pending, f).observed(&r))?;
     Ok(session)
 }
 pub fn oauth_abandon<S: OAuthSessionStore + ?Sized>(
@@ -798,119 +827,376 @@ fn active<S: OAuthSessionStore + ?Sized>(
     store: &mut S,
     op: OAuthOperation,
 ) -> Result<StoredSession, OAuthFailure> {
-    let b = store
-        .load(&OAuthStoreKey::active())
-        .map_err(|f| store_failure(op, OAuthStage::Active, f))?
-        .ok_or_else(|| {
-            OAuthFailure::new(op, OAuthStage::Active, OAuthFailureKind::MissingSession)
-        })?;
-    StoredSession::decode(network, &b).map_err(|f| f.at(op, OAuthStage::Active))
+    let record = store
+        .read_active()
+        .map_err(|f| store_failure(op, OAuthStage::Active, f))?;
+    let Occupant::Session(session) = record.value else {
+        return Err(OAuthFailure::new(
+            op,
+            OAuthStage::Active,
+            OAuthFailureKind::MissingSession,
+        ));
+    };
+    if let SessionCredential::OAuthDpop(d) = &session.credential {
+        if d.network != network {
+            return Err(OAuthFailure::new(
+                op,
+                OAuthStage::Active,
+                OAuthFailureKind::Decode,
+            ));
+        }
+    }
+    Ok(session)
 }
 pub fn oauth_refresh<S: OAuthSessionStore + ?Sized>(
     http: &mut OAuthHttpClient,
     store: &mut S,
     control: OAuthExecutionControl,
-) -> Result<StoredSession, OAuthFailure> {
+) -> Result<ExchangeReport<StoredSession>, OAuthFailure> {
     let op = OAuthOperation::Refresh;
     let scope = http.runtime.enter(op, control)?;
-    let mut s = active(http.network, store, op)?;
-    let SessionCredential::OAuthDpop(d) = &mut s.credential else {
+    let before = store
+        .read_active()
+        .map_err(|f| store_failure(op, OAuthStage::Active, f))?;
+    let Occupant::Session(s_before) = before.value else {
+        return Err(OAuthFailure::new(
+            op,
+            OAuthStage::Active,
+            OAuthFailureKind::MissingSession,
+        ));
+    };
+    let SessionCredential::OAuthDpop(d_before) = &s_before.credential else {
         return Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh));
     };
-    let refresh = match &d.refresh {
-        RefreshState::Available(t) => t.clone(),
-        RefreshState::Consumed => {
+    if d_before.network != http.network {
+        return Err(OAuthFailure::new(
+            op,
+            OAuthStage::Active,
+            OAuthFailureKind::Decode,
+        ));
+    }
+    let preflight = if let RefreshState::Available(refresh) = &d_before.refresh {
+        let a = authority(http, &scope, &d_before.issuer)?;
+        let initial_nonce = StoreNonces::new(store)
+            .get(&NonceKey::new(
+                &d_before.issuer,
+                DpopNonceNamespace::Authorization,
+            ))
+            .map_err(|f| store_failure(op, OAuthStage::Active, f))?;
+        let prepared_proof = dpop::proof(
+            &mut http.runtime,
+            &d_before.key,
+            "POST",
+            a.token_endpoint(),
+            initial_nonce.as_ref().map(|n| n.text()),
+            None,
+        )
+        .map_err(|f| f.at(op, OAuthStage::Token))?;
+        http.runtime.remaining(&scope)?;
+        Some((a, refresh.clone(), prepared_proof))
+    } else {
+        None
+    };
+
+    let grant = match store
+        .consume(
+            before.revision,
+            ConsumePurpose::Refresh,
+            DEFAULT_REFRESH_LOCK_WAIT,
+        )
+        .map_err(|f| store_failure(op, OAuthStage::Active, f))?
+    {
+        ConsumeOutcome::Grant(grant) => grant,
+        ConsumeOutcome::AlreadyRefreshed(reread) => {
+            if let SessionCredential::OAuthDpop(d) = &reread.value.credential {
+                if d.network != http.network {
+                    return Err(OAuthFailure::new(
+                        op,
+                        OAuthStage::Active,
+                        OAuthFailureKind::Decode,
+                    ));
+                }
+            }
+            return Ok(ExchangeReport::NotChallenged(RefreshExchange::Accepted(
+                reread.value,
+            )));
+        }
+        ConsumeOutcome::Rejected(ConsumeRejection::MissingSession) => {
+            return Err(OAuthFailure::new(
+                op,
+                OAuthStage::Active,
+                OAuthFailureKind::MissingSession,
+            ));
+        }
+        ConsumeOutcome::Rejected(ConsumeRejection::RefreshConsumed) => {
             return Err(OAuthFailure::new(
                 op,
                 OAuthStage::Active,
                 OAuthFailureKind::Consumed,
-            ))
+            ));
         }
-        RefreshState::Unavailable => {
-            return Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh))
+        ConsumeOutcome::Rejected(ConsumeRejection::MissingRefreshToken)
+        | ConsumeOutcome::Cleared(_) => {
+            return Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh));
+        }
+        ConsumeOutcome::Rejected(ConsumeRejection::Superseded { expected, found }) => {
+            return Err(store_failure(
+                op,
+                OAuthStage::Active,
+                OAuthStoreFailure::superseded(expected, found),
+            ));
         }
     };
-    let a = authority(http, &scope, &d.issuer)?;
-    let generation = d
-        .generation
-        .checked_add(1)
-        .ok_or_else(|| fail(op, OAuthStage::Active, OAuthPredicate::Generation))?;
+
+    let (a, refresh, prepared_proof) = match preflight {
+        Some(parts) => parts,
+        None => {
+            let mut s_grant = grant.session().clone();
+            let SessionCredential::OAuthDpop(d_grant) = &mut s_grant.credential else {
+                return Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh));
+            };
+            let refresh = match &d_grant.refresh {
+                RefreshState::Available(t) => t.clone(),
+                _ => return Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh)),
+            };
+            let a = match authority(http, &scope, &d_grant.issuer) {
+                Ok(a) => a,
+                Err(err) => {
+                    let _ = grant.restore(store);
+                    return Err(err);
+                }
+            };
+            let initial_nonce = match StoreNonces::new(store).get(&NonceKey::new(
+                &d_grant.issuer,
+                DpopNonceNamespace::Authorization,
+            )) {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = grant.restore(store);
+                    return Err(store_failure(op, OAuthStage::Active, err));
+                }
+            };
+            let proof = match dpop::proof(
+                &mut http.runtime,
+                &d_grant.key,
+                "POST",
+                a.token_endpoint(),
+                initial_nonce.as_ref().map(|n| n.text()),
+                None,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = grant.restore(store);
+                    return Err(err.at(op, OAuthStage::Token));
+                }
+            };
+            (a, refresh, proof)
+        }
+    };
+
+    let mut s = grant.session().clone();
+    let SessionCredential::OAuthDpop(d) = &mut s.credential else {
+        return Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh));
+    };
+    let issuer_origin = d.issuer.clone();
     let body = form(vec![
         ("grant_type", "refresh_token"),
         ("client_id", d.client.id.as_str()),
         ("refresh_token", refresh.text()),
     ]);
-    let prepared_proof = dpop::proof(
-        &mut http.runtime,
-        &d.key,
-        "POST",
-        a.token_endpoint(),
-        d.nonces.get(&d.issuer, DpopNonceNamespace::Authorization),
-        None,
-    )
-    .map_err(|f| f.at(op, OAuthStage::Token))?;
-    http.runtime.remaining(&scope)?;
-    d.refresh = RefreshState::Consumed;
-    let bytes = s.encode()?;
-    store
-        .save(&s.store_key(), &bytes)
-        .map_err(|f| store_failure(op, OAuthStage::Active, f))?;
-    let SessionCredential::OAuthDpop(d) = &mut s.credential else {
-        return Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh));
+    let outcome = {
+        let mut store_nonces = StoreNonces::new(store);
+        send_with_dpop_nonce_report(
+            http,
+            &scope,
+            OAuthStage::Token,
+            a.token_endpoint().clone(),
+            Method::POST,
+            vec![(
+                "content-type".into(),
+                "application/x-www-form-urlencoded".into(),
+            )],
+            body,
+            &d.key,
+            &issuer_origin,
+            DpopNonceNamespace::Authorization,
+            &mut store_nonces,
+            None,
+            Some(prepared_proof),
+            ExchangeOperation::OAuthRefresh,
+        )
     };
-    let result = signed(
-        http,
-        &scope,
-        OAuthStage::Token,
-        a.token_endpoint().clone(),
-        Method::POST,
-        vec![(
-            "content-type".into(),
-            "application/x-www-form-urlencoded".into(),
-        )],
-        body,
-        &d.key,
-        &d.issuer,
-        DpopNonceNamespace::Authorization,
-        &mut d.nonces,
-        None,
-        Some(prepared_proof),
-    );
-    store
-        .save(&OAuthStoreKey::active(), &s.encode()?)
-        .map_err(|f| result_store_failure(op, f, &result))?;
-    let r = result?;
-    let SessionCredential::OAuthDpop(d) = &mut s.credential else {
-        return Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh));
+    let observed_nonce = outcome.observed_nonce;
+    let nonce_key = NonceKey::new(&issuer_origin, DpopNonceNamespace::Authorization);
+
+    enum ValidationOutcome {
+        Accepted { retried: bool, next: StoredSession },
+        InvalidSchema { retried: bool, cause: UnknownCause },
+    }
+
+    let final_report: ExchangeReport<StoredSession> = match outcome.report {
+        ExchangeReport::NotChallenged(RefreshExchange::Accepted(r)) => {
+            match validate_refresh_response(http.network, &r, &mut s, op) {
+                Ok(()) => ValidationOutcome::Accepted {
+                    retried: false,
+                    next: s,
+                },
+                Err(Err(err)) => {
+                    drop(grant);
+                    return Err(err);
+                }
+                Err(Ok(cause)) => ValidationOutcome::InvalidSchema {
+                    retried: false,
+                    cause,
+                },
+            }
+            .into_report()
+        }
+        ExchangeReport::Retried(RefreshExchange::Accepted(r)) => {
+            match validate_refresh_response(http.network, &r, &mut s, op) {
+                Ok(()) => ValidationOutcome::Accepted {
+                    retried: true,
+                    next: s,
+                },
+                Err(Err(err)) => {
+                    drop(grant);
+                    return Err(err);
+                }
+                Err(Ok(cause)) => ValidationOutcome::InvalidSchema {
+                    retried: true,
+                    cause,
+                },
+            }
+            .into_report()
+        }
+        ExchangeReport::NotChallenged(RefreshExchange::NotSent(failure)) => {
+            ExchangeReport::NotChallenged(RefreshExchange::NotSent(failure))
+        }
+        ExchangeReport::NotChallenged(RefreshExchange::Rejected(rejection)) => {
+            ExchangeReport::NotChallenged(RefreshExchange::Rejected(rejection))
+        }
+        ExchangeReport::NotChallenged(RefreshExchange::Unknown(failure)) => {
+            ExchangeReport::NotChallenged(RefreshExchange::Unknown(failure))
+        }
+        ExchangeReport::Retried(RefreshExchange::NotSent(failure)) => {
+            ExchangeReport::Retried(RefreshExchange::NotSent(failure))
+        }
+        ExchangeReport::Retried(RefreshExchange::Rejected(rejection)) => {
+            ExchangeReport::Retried(RefreshExchange::Rejected(rejection))
+        }
+        ExchangeReport::Retried(RefreshExchange::Unknown(failure)) => {
+            ExchangeReport::Retried(RefreshExchange::Unknown(failure))
+        }
+        ExchangeReport::ChallengedAgain(observation) => {
+            ExchangeReport::ChallengedAgain(observation)
+        }
     };
-    let v = r.json(op, OAuthStage::Token, 200)?;
-    let resource = ServerOrigin::parse(http.network, s.binding.resource().as_str())
-        .map_err(|_| fail(op, OAuthStage::Active, OAuthPredicate::Resource))?;
-    token_authority(http.network, &v, &d.issuer, &resource, op, &r)?;
-    let (access, replacement, scope) = tokens(&v, s.binding.did(), &d.scope, op, &r)?;
+
+    impl ValidationOutcome {
+        fn into_report(self) -> ExchangeReport<StoredSession> {
+            match self {
+                Self::Accepted { retried, next } => {
+                    wrap_report(retried, RefreshExchange::Accepted(next))
+                }
+                Self::InvalidSchema { retried, cause } => wrap_report(
+                    retried,
+                    RefreshExchange::Unknown(UnknownFailure {
+                        operation: ExchangeOperation::OAuthRefresh,
+                        cause,
+                    }),
+                ),
+            }
+        }
+    }
+
+    let disposition = ExchangeDisposition::from_report(&final_report);
+    let write_result = match disposition {
+        ExchangeDisposition::NotSent => grant.restore(store).map(|_| ()),
+        ExchangeDisposition::Accepted => match &final_report {
+            ExchangeReport::NotChallenged(RefreshExchange::Accepted(next))
+            | ExchangeReport::Retried(RefreshExchange::Accepted(next)) => grant
+                .complete(store, Occupant::Session(next.clone()))
+                .map(|_| ()),
+            _ => Err(OAuthStoreFailure::InvalidBytes),
+        },
+        ExchangeDisposition::Rejected | ExchangeDisposition::Unknown(_) => {
+            drop(grant);
+            Ok(())
+        }
+    };
+    let write_outcome = if matches!(
+        disposition,
+        ExchangeDisposition::Rejected | ExchangeDisposition::Unknown(_)
+    ) {
+        StoreWriteOutcome::NotNeeded
+    } else {
+        StoreWriteOutcome::from_result(&write_result)
+    };
+    if let Err(err) = write_result {
+        let _ = plan_refresh_post(disposition, write_outcome, NoncePutOutcome::NoneOrOk);
+        return Err(result_store_failure(op, err, &outcome.raw));
+    }
+
+    let nonce_put_result = match observed_nonce {
+        Some(nonce) => StoreNonces::new(store).put(&nonce_key, &nonce),
+        None => Ok(()),
+    };
+    let nonce_outcome = match &nonce_put_result {
+        Ok(()) => NoncePutOutcome::NoneOrOk,
+        Err(_) => NoncePutOutcome::Io,
+    };
+    let _decision = plan_refresh_post(disposition, write_outcome, nonce_outcome);
+    if let Err(err) = nonce_put_result {
+        return Err(result_store_failure(op, err, &outcome.raw));
+    }
+
+    Ok(final_report)
+}
+
+fn validate_refresh_response(
+    network: OAuthNetwork,
+    r: &OAuthResponse,
+    s: &mut StoredSession,
+    op: OAuthOperation,
+) -> Result<(), Result<UnknownCause, OAuthFailure>> {
+    let SessionCredential::OAuthDpop(d) = &mut s.credential else {
+        return Err(Err(fail(op, OAuthStage::Active, OAuthPredicate::Refresh)));
+    };
+    let Ok(v) = r.json(op, OAuthStage::Token, 200) else {
+        let cause = if r.status != 200 {
+            UnknownCause::UnexpectedStatus(r.status)
+        } else {
+            UnknownCause::MalformedResponseBody
+        };
+        return Err(Ok(cause));
+    };
+    let resource =
+        ServerOrigin::parse(network, s.binding.resource().as_str()).map_err(|cause| {
+            Err(fail_with_source(
+                op,
+                OAuthStage::Active,
+                OAuthPredicate::Resource,
+                "resource",
+                cause,
+            ))
+        })?;
+    if token_authority(network, &v, &d.issuer, &resource, op, r).is_err() {
+        return Err(Ok(UnknownCause::InvalidResponseSchema));
+    }
+    let Ok((access, replacement, scope)) = tokens(&v, s.binding.did(), &d.scope, op, r) else {
+        return Err(Ok(UnknownCause::InvalidResponseSchema));
+    };
     if !matches!(replacement, RefreshState::Available(_)) {
-        return Err(fail(op, OAuthStage::Token, OAuthPredicate::Refresh).observed(&r));
+        return Err(Ok(UnknownCause::InvalidResponseSchema));
     }
     d.access = access;
     d.refresh = replacement;
     d.scope = scope;
-    d.generation = generation;
-    store
-        .save(&s.store_key(), &s.encode()?)
-        .map_err(|f| store_failure(op, OAuthStage::Active, f).observed(&r))?;
-    Ok(s)
+    Ok(())
 }
 pub(crate) struct ResourceFailure {
     pub(crate) cause: OAuthFailure,
     pub(crate) observation: Option<OAuthResponse>,
-}
-impl From<OAuthFailure> for ResourceFailure {
-    fn from(cause: OAuthFailure) -> Self {
-        Self {
-            cause,
-            observation: None,
-        }
-    }
 }
 
 pub(crate) struct ResourceEntry {
@@ -959,10 +1245,24 @@ fn resource_with_session<S: OAuthSessionStore + ?Sized>(
 ) -> Result<OAuthResponse, ResourceFailure> {
     let op = OAuthOperation::Resource;
     let req = request.inner;
-    let resource = ServerOrigin::parse(http.network, s.binding.resource().as_str())
-        .map_err(|_| fail(op, OAuthStage::Resource, OAuthPredicate::Resource))?;
+    let resource =
+        ServerOrigin::parse(http.network, s.binding.resource().as_str()).map_err(|cause| {
+            ResourceFailure {
+                cause: fail_with_source(
+                    op,
+                    OAuthStage::Resource,
+                    OAuthPredicate::Resource,
+                    "resource",
+                    cause,
+                ),
+                observation: None,
+            }
+        })?;
     if req.target.origin() != resource.as_url().origin() {
-        return Err(fail(op, OAuthStage::Resource, OAuthPredicate::Resource).into());
+        return Err(ResourceFailure {
+            cause: fail(op, OAuthStage::Resource, OAuthPredicate::Resource),
+            observation: None,
+        });
     }
     match &mut s.credential {
         SessionCredential::Bearer(b) => {
@@ -981,10 +1281,14 @@ fn resource_with_session<S: OAuthSessionStore + ?Sized>(
                     body: req.body,
                 },
             )
-            .map_err(ResourceFailure::from)
+            .map_err(|cause| ResourceFailure {
+                cause,
+                observation: None,
+            })
         }
         SessionCredential::OAuthDpop(d) => {
-            let result = signed(
+            let mut store_nonces = StoreNonces::new(store);
+            let (result, observed_nonce) = send_with_dpop_nonce(
                 http,
                 &scope,
                 OAuthStage::Resource,
@@ -995,21 +1299,23 @@ fn resource_with_session<S: OAuthSessionStore + ?Sized>(
                 &d.key,
                 &resource,
                 DpopNonceNamespace::Resource,
-                &mut d.nonces,
+                &mut store_nonces,
                 Some(d.access.text()),
                 None,
             );
-            let encoded = s.encode().map_err(|cause| ResourceFailure {
+            if let Some(nonce) = observed_nonce {
+                let key = NonceKey::new(&resource, DpopNonceNamespace::Resource);
+                store_nonces
+                    .put(&key, &nonce)
+                    .map_err(|failure| ResourceFailure {
+                        cause: result_store_failure(op, failure, &result),
+                        observation: result.as_ref().ok().cloned(),
+                    })?;
+            }
+            result.map_err(|cause| ResourceFailure {
                 cause,
-                observation: result.as_ref().ok().cloned(),
-            })?;
-            store
-                .save(&s.store_key(), &encoded)
-                .map_err(|failure| ResourceFailure {
-                    cause: result_store_failure(op, failure, &result),
-                    observation: result.as_ref().ok().cloned(),
-                })?;
-            result.map_err(ResourceFailure::from)
+                observation: None,
+            })
         }
     }
 }
@@ -1031,7 +1337,7 @@ fn result_store_failure(
     failure
 }
 
-fn auth_header_has_dpop_nonce_challenge(value: impl AsRef<[u8]>) -> bool {
+pub(super) fn auth_header_has_dpop_nonce_challenge(value: impl AsRef<[u8]>) -> bool {
     parse_auth_challenges(value).is_some_and(|challenges| {
         challenges.iter().any(|challenge| {
             challenge.scheme.eq_ignore_ascii_case(b"DPoP")
@@ -1097,15 +1403,14 @@ fn parse_auth_challenges(value: impl AsRef<[u8]>) -> Option<Vec<AuthChallenge>> 
             continue;
         }
         let segment = trim_auth_ows(segment);
-        let scheme_end = segment
-            .iter()
-            .position(|byte| *byte == b' ')
-            .unwrap_or(segment.len());
-        let scheme = &segment[..scheme_end];
+        let (scheme, rest) = match segment.iter().position(|byte| *byte == b' ') {
+            Some(pos) => (segment.get(..pos)?, segment.get(pos..)?),
+            None => (segment, &b""[..]),
+        };
         if scheme.is_empty() || !scheme.iter().copied().all(auth_token_byte) {
             return None;
         }
-        let remainder = trim_auth_ows(&segment[scheme_end..]);
+        let remainder = trim_auth_ows(rest);
         let credentials = if remainder.is_empty() {
             AuthCredentials::None
         } else if let Some(parameter) = parse_auth_parameter(remainder) {
@@ -1125,7 +1430,8 @@ fn parse_auth_challenges(value: impl AsRef<[u8]>) -> Option<Vec<AuthChallenge>> 
 
 fn parse_auth_parameter(value: &[u8]) -> Option<AuthParam> {
     let equals = value.iter().position(|byte| *byte == b'=')?;
-    let (name, value) = (&value[..equals], &value[equals + 1..]);
+    let name = value.get(..equals)?;
+    let value = value.get(equals + 1..)?;
     let name = trim_auth_ows(name);
     if name.is_empty() || !name.iter().copied().all(auth_token_byte) {
         return None;
@@ -1150,11 +1456,14 @@ fn valid_token68(value: &[u8]) -> bool {
         .rposition(|byte| *byte != b'=')
         .map_or(0, |index| index + 1);
     split > 0
-        && value[..split]
-            .iter()
-            .copied()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
-        && value[split..].iter().copied().all(|byte| byte == b'=')
+        && value.get(..split).is_some_and(|head| {
+            head.iter()
+                .copied()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
+        })
+        && value
+            .get(split..)
+            .is_some_and(|tail| tail.iter().copied().all(|byte| byte == b'='))
 }
 
 fn auth_segments(value: &[u8]) -> Option<Vec<&[u8]>> {
@@ -1170,14 +1479,14 @@ fn auth_segments(value: &[u8]) -> Option<Vec<&[u8]>> {
         } else if byte == b'"' {
             quoted = !quoted;
         } else if !quoted && byte == b',' {
-            segments.push(trim_auth_ows(&value[start..index]));
+            segments.push(trim_auth_ows(value.get(start..index)?));
             start = index + 1;
         }
     }
     if quoted || escaped {
         return None;
     }
-    segments.push(trim_auth_ows(&value[start..]));
+    segments.push(trim_auth_ows(value.get(start..)?));
     (!segments.iter().any(|segment| segment.is_empty())).then_some(segments)
 }
 
@@ -1211,17 +1520,19 @@ fn auth_parameter_value(value: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn trim_auth_ows(mut value: &[u8]) -> &[u8] {
-    while value
-        .first()
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
-        value = &value[1..];
+    while let Some((first, rest)) = value.split_first() {
+        if matches!(first, b' ' | b'\t') {
+            value = rest;
+        } else {
+            break;
+        }
     }
-    while value
-        .last()
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
-        value = &value[..value.len() - 1];
+    while let Some((last, rest)) = value.split_last() {
+        if matches!(last, b' ' | b'\t') {
+            value = rest;
+        } else {
+            break;
+        }
     }
     value
 }
@@ -1240,9 +1551,9 @@ fn auth_token_byte(byte: u8) -> bool {
 
 #[cfg(test)]
 pub(super) fn test_challenge(r: &OAuthResponse) -> bool {
-    challenge(r, DpopNonceNamespace::Resource)
+    super::nonce_retry::challenge(r, DpopNonceNamespace::Resource)
 }
 #[cfg(test)]
 pub(super) fn test_nonce(r: &OAuthResponse) -> Result<(), OAuthFailure> {
-    nonce(r, OAuthOperation::Resource, OAuthStage::Resource).map(|_| ())
+    super::nonce_retry::nonce(r, OAuthOperation::Resource, OAuthStage::Resource).map(|_| ())
 }

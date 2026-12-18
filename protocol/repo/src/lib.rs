@@ -10,6 +10,7 @@ pub mod commit_sign;
 pub mod commit_verify;
 pub mod covering_proof;
 pub mod dag_cbor_mst;
+pub mod durable;
 pub mod error;
 pub mod mst;
 pub mod mst_diff;
@@ -31,7 +32,9 @@ pub use cid_bridge::{
     binary_cid_to_core, core_cid_to_binary, decode_cid_tag, decode_optional_cid_tag, CidBridgeError,
 };
 pub use commit::{CommitReference, CommitReferenceError};
-pub use commit_data::{CommitData, CommitDecodeError, CommitEncodeError, CommitInitError};
+pub use commit_data::{
+    CommitData, CommitDecodeError, CommitEncodeError, CommitInitError, UnsignedCommitData,
+};
 pub use commit_manager::{
     CommitEvent, CommitHook, CommitManager, CompositeCommitHook, CompositeHookFailure, HookFailure,
     HookOutcome, RecordSchemaFailure, RecordSchemaIdentity, RecordSchemaValidator,
@@ -46,6 +49,7 @@ pub use commit_sign::{
 pub use commit_verify::{verify_commit_signature, CommitVerifyError, SigningKey};
 pub use covering_proof::{get_covering_proof, CoveringProof};
 pub use dag_cbor_mst::DagCborMstDecoder;
+pub use durable::{write_durably, DurableStep, DurableWriteFailure};
 pub use mst_diff::{diff_mst, MstDiffEntry};
 pub use mst_verify::{
     verify_mst_integrity, verify_mst_integrity_bounded, MstVerifyBudget, MstVerifyError,

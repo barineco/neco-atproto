@@ -1,4 +1,6 @@
+use neco_atproto_core::{Did, Handle};
 use neco_atproto_xrpc::XrpcFailure;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityFailureKind {
@@ -41,17 +43,24 @@ impl std::error::Error for IdentityHashFailure {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Witness {
+    Did(Did),
+    Handle(Handle),
+    RejectedInput(String),
+}
+
+#[derive(Clone)]
 pub struct IdentityFailure(Box<IdentityFailureDetail>);
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct IdentityFailureDetail {
     kind: IdentityFailureKind,
     operation: String,
     origin: String,
     locator: String,
     condition: String,
-    witness: Option<String>,
+    witness: Option<Witness>,
     cause: Option<Box<IdentityFailure>>,
     xrpc: Option<Box<XrpcFailure>>,
     raw: Option<Vec<u8>>,
@@ -59,6 +68,8 @@ struct IdentityFailureDetail {
     network_execution: Option<neco_atproto_xrpc::ExecutionFailure>,
     network_outcome: Option<neco_atproto_xrpc::transport::NetworkOutcome>,
     hash: Option<IdentityHashFailure>,
+    source: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>,
+    contributing: Vec<IdentityFailure>,
 }
 
 impl IdentityFailure {
@@ -83,6 +94,8 @@ impl IdentityFailure {
             network_execution: None,
             network_outcome: None,
             hash: None,
+            source: None,
+            contributing: Vec::new(),
         }))
     }
     pub fn with_cause(mut self, cause: Self) -> Self {
@@ -93,8 +106,16 @@ impl IdentityFailure {
         self.0.xrpc = Some(Box::new(cause));
         self
     }
-    pub fn with_witness(mut self, witness: impl Into<String>) -> Self {
-        self.0.witness = Some(witness.into());
+    pub fn with_witness(mut self, witness: Witness) -> Self {
+        self.0.witness = Some(witness);
+        self
+    }
+    pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        self.0.source = Some(Arc::new(source));
+        self
+    }
+    pub fn with_contributing(mut self, contributing: Vec<IdentityFailure>) -> Self {
+        self.0.contributing = contributing;
         self
     }
     pub fn with_raw(mut self, raw: Vec<u8>) -> Self {
@@ -147,8 +168,11 @@ impl IdentityFailure {
     pub fn condition(&self) -> &str {
         &self.0.condition
     }
-    pub fn witness(&self) -> Option<&str> {
-        self.0.witness.as_deref()
+    pub fn witness(&self) -> Option<&Witness> {
+        self.0.witness.as_ref()
+    }
+    pub fn contributing(&self) -> &[IdentityFailure] {
+        &self.0.contributing
     }
     pub fn cause(&self) -> Option<&Self> {
         self.0.cause.as_deref()
@@ -202,8 +226,12 @@ impl std::error::Error for IdentityFailure {
             Some(cause)
         } else if let Some(cause) = self.xrpc_cause() {
             Some(cause)
+        } else if let Some(cause) = self.hash_cause() {
+            Some(cause)
         } else {
-            self.hash_cause()
+            self.0
+                .source
+                .as_deref()
                 .map(|cause| cause as &(dyn std::error::Error + 'static))
         }
     }
@@ -320,9 +348,11 @@ mod tests {
             "handle was not found",
         )
         .with_xrpc(xrpc.clone());
-        let failure = failure.with_cause(cause.clone());
+        let failure = failure.with_cause(cause);
         let source = failure.source().unwrap();
-        assert_eq!(source.downcast_ref::<IdentityFailure>(), Some(&cause));
+        let source_identity = source.downcast_ref::<IdentityFailure>().unwrap();
+        assert_eq!(source_identity.kind(), IdentityFailureKind::HandleNotFound);
+        assert_eq!(source_identity.operation(), "resolve_handle");
         assert_eq!(
             source.source().unwrap().downcast_ref::<XrpcFailure>(),
             Some(&xrpc)

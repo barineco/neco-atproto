@@ -32,9 +32,10 @@ fn source_value(source: &SourceIdentity) -> Value {
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value[key]
+    let field = value.get(key).unwrap_or(&Value::Null);
+    field
         .as_str()
-        .ok_or_else(|| Failure::new(key, Condition::Schema, "string", value[key].clone()))
+        .ok_or_else(|| Failure::new(key, Condition::Schema, "string", field.clone()))
 }
 fn safe_path(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
     if Path::new(relative)
@@ -154,11 +155,12 @@ pub fn generate(
         let path = manifest_root.join(format!("{name}.json"));
         let bytes = input::read(&path)?;
         let manifest: Value = input::parse(&bytes, name)?;
-        let source = &manifest["source"];
+        let source = manifest.get("source").unwrap_or(&Value::Null);
         manifests.push(json!({"path":format!("codegen/inputs/pds-lexicon-manifests/{name}.json"),"sha256":input::digest(&bytes,false),"source":source}));
-        if source["type"] == "ts-inline" {
-            let ids = manifest["lexicon-docs"]
-                .as_array()
+        if source.get("type").and_then(Value::as_str) == Some("ts-inline") {
+            let ids = manifest
+                .get("lexicon-docs")
+                .and_then(Value::as_array)
                 .ok_or_else(|| failed("inline document identities"))?;
             for id in ids {
                 let id = id
@@ -176,8 +178,9 @@ pub fn generate(
             }
             continue;
         }
-        for row in manifest["files"]
-            .as_array()
+        for row in manifest
+            .get("files")
+            .and_then(Value::as_array)
             .ok_or_else(|| failed("manifest files"))?
         {
             let relative = row.as_str().ok_or_else(|| failed("manifest source path"))?;
@@ -211,7 +214,13 @@ pub fn generate(
         .collect();
     let records: BTreeSet<_> = values
         .iter()
-        .filter(|(_, v)| v["defs"]["main"]["type"] == "record")
+        .filter(|(_, v)| {
+            v.get("defs")
+                .and_then(|defs| defs.get("main"))
+                .and_then(|main| main.get("type"))
+                .and_then(Value::as_str)
+                == Some("record")
+        })
         .map(|(id, _)| id.clone())
         .collect();
     let mut pending: Vec<_> = operations.union(&records).cloned().collect();
@@ -230,7 +239,7 @@ pub fn generate(
             let target = if document.is_empty() { &id } else { document };
             if values
                 .get(target)
-                .and_then(|v| v["defs"].get(definition))
+                .and_then(|v| v.get("defs")?.get(definition))
                 .is_none()
             {
                 return Err(Failure::new(
@@ -243,14 +252,33 @@ pub fn generate(
             pending.push(target.to_owned());
         }
     }
-    let mut inputs: Vec<_> = closure.iter().map(|id| documents[id].clone()).collect();
+    let mut inputs: Vec<_> = closure
+        .iter()
+        .map(|id| {
+            documents.get(id).cloned().ok_or_else(|| {
+                Failure::new(
+                    id,
+                    Condition::MissingIdentity,
+                    "PDS source document",
+                    "absent",
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let declaration_path = root.join("codegen/declarations/xrpc.json");
     let declaration_bytes = input::read(&declaration_path)?;
     let declaration_manifest: Value = input::parse(
         &input::read(&root.join("codegen/declarations/manifest.json"))?,
         "declaration manifest",
     )?;
-    if declaration_manifest["files"][0]["sha256"] != input::digest(&declaration_bytes, false) {
+    if declaration_manifest
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|files| files.first())
+        .and_then(|file| file.get("sha256"))
+        .and_then(Value::as_str)
+        != Some(input::digest(&declaration_bytes, false).as_str())
+    {
         return Err(failed("declaration digest"));
     }
     inputs.push(adapter::SourceDocument {
@@ -265,9 +293,19 @@ pub fn generate(
     let policy_path = root.join("codegen/generator/declarations/pds-document-policy.json");
     let policy_bytes = input::read(&policy_path)?;
     let policy_json: Value = input::parse(&policy_bytes, "PDS translation policy")?;
-    let policy_source: adapter::PolicySource =
-        serde_json::from_value(policy_json["entries"][0]["evidence"][0]["source"].clone())
-            .map_err(failed)?;
+    let policy_source: adapter::PolicySource = serde_json::from_value(
+        policy_json
+            .get("entries")
+            .and_then(Value::as_array)
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry.get("evidence"))
+            .and_then(Value::as_array)
+            .and_then(|evidence| evidence.first())
+            .and_then(|item| item.get("source"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .map_err(failed)?;
     let policy = adapter::TranslationPolicy::decode_with_evidence(
         &policy_bytes,
         &[adapter::PolicyEvidenceDocument {
@@ -338,7 +376,10 @@ pub fn generate(
             )
         })
         .collect();
-    let specification = &declaration_manifest["external_conditions"]["source_reference"];
+    let specification = declaration_manifest
+        .get("external_conditions")
+        .and_then(|conditions| conditions.get("source_reference"))
+        .unwrap_or(&Value::Null);
     translation.library.sources.push(SourceIdentity {
         repository: text(specification, "repository")?.into(),
         revision: text(specification, "revision")?.into(),
@@ -468,7 +509,12 @@ pub fn generate(
         "signatures_sha256": input::digest(&signature_bytes, false),
         "adapter_sha256": input::digest(&adapter_bytes, false),
     });
-    manifest["translation_policy"] = json!({"repository":"barineco/neco-atproto","revision":revision,"path":"codegen/generator/declarations/pds-document-policy.json","sha256":input::digest(&policy_bytes,false),"source_policy":{"path":"codegen/inputs/permission/document-policy.json","sha256":input::digest(&input::read(&root.join("codegen/inputs/permission/document-policy.json"))?,false)}});
+    if let Some(object) = manifest.as_object_mut() {
+        object.insert(
+            "translation_policy".into(),
+            json!({"repository":"barineco/neco-atproto","revision":revision,"path":"codegen/generator/declarations/pds-document-policy.json","sha256":input::digest(&policy_bytes,false),"source_policy":{"path":"codegen/inputs/permission/document-policy.json","sha256":input::digest(&input::read(&root.join("codegen/inputs/permission/document-policy.json"))?,false)}}),
+        );
+    }
     fs::create_dir_all(output).map_err(failed)?;
     fs::write(output.join("signatures.json"), signature_bytes).map_err(failed)?;
     fs::write(output.join("adapter.json"), adapter_bytes).map_err(failed)?;

@@ -74,7 +74,8 @@ fn spawn_sdk_pds() -> String {
         .pds_endpoint(format!("http://localhost:{port}"))
         .build_test_fixture();
     thread::spawn(move || {
-        app.serve_listener(listener).expect("serve");
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve");
     });
     endpoint
 }
@@ -132,7 +133,8 @@ fn describe_server_reports_configured_domains_and_contact_email() {
         .contact_email(" ops@example.com ")
         .build_test_fixture();
     thread::spawn(move || {
-        app.serve_listener(listener).expect("serve");
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve");
     });
     wait_ready(&endpoint);
 

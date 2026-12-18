@@ -55,19 +55,33 @@ fn document_owns_complete_json_and_validated_first_projections() {
     let mut bytes = serde_json::to_vec(&value).unwrap();
     let document =
         decode_did_document(&expected, &bytes, "supplied document", SourceKind::Fixture).unwrap();
-    assert_eq!(document.raw(), &value);
+    let exact_value =
+        necoherence::exact_json::parse_json_text(&serde_json::to_string(&value).unwrap()).unwrap();
+    assert_eq!(document.raw(), &exact_value);
     assert_eq!(document.claimed_handle().unwrap().as_str(), "alice.test");
     assert_eq!(
         document.pds_endpoint().unwrap(),
         Some("https://pds.example")
     );
-    assert!(document.signing_key().is_some());
+    assert!(document.signing_key().unwrap().is_some());
     let escaped = format!("{{\"id\":\"{DID}\",\"n\":123456789012345678901234567890.1234567890123456789,\"s\":\"\\u65e5\\u672c\\ud83d\\ude00\"}}");
     let escaped_doc =
         decode_did_document(&expected, escaped.as_bytes(), "escape", SourceKind::Fixture).unwrap();
-    assert_eq!(escaped_doc.raw()["s"], "日本😀");
+    let necoherence::exact_json::JsonValue::Obj(ref escaped_members) = *escaped_doc.raw() else {
+        panic!("expected object");
+    };
     assert_eq!(
-        escaped_doc.raw()["n"].to_string(),
+        escaped_members
+            .iter()
+            .find(|(k, _)| k == "s")
+            .map(|(_, v)| v),
+        Some(&necoherence::exact_json::JsonValue::Str(
+            "日本😀".to_owned()
+        ))
+    );
+    let n_val = &escaped_members.iter().find(|(k, _)| k == "n").unwrap().1;
+    assert_eq!(
+        necoherence::semantic_codegen_runtime::encode_json(n_val).unwrap(),
         "123456789012345678901234567890.1234567890123456789"
     );
     bytes = serde_json::to_vec(&json!({"id":"did:web:other.example"})).unwrap();
@@ -202,7 +216,10 @@ fn supplied_source_observations_share_composition() {
         values.push(value);
     }
     assert_eq!(values[0].did(), values[1].did());
-    assert_eq!(values[0].handle_status(), values[1].handle_status());
+    assert!(matches!(
+        (values[0].handle_status(), values[1].handle_status()),
+        (HandleStatus::Verified(lhs), HandleStatus::Verified(rhs)) if lhs == rhs
+    ));
     assert_eq!(values[0].document().raw(), values[1].document().raw());
 }
 
@@ -341,7 +358,10 @@ fn hosted_transport_and_fixture_use_the_same_identity_pipeline() {
         .resolve_identity(&AtIdentifier::new("alice.test").unwrap())
         .unwrap();
     assert_eq!(observed.did(), expected.did());
-    assert_eq!(observed.handle_status(), expected.handle_status());
+    assert!(matches!(
+        (observed.handle_status(), expected.handle_status()),
+        (HandleStatus::Verified(lhs), HandleStatus::Verified(rhs)) if lhs == rhs
+    ));
     assert_eq!(observed.document().raw(), expected.document().raw());
     assert_eq!(observed.document().source_kind(), SourceKind::Network);
     assert_eq!(expected.document().source_kind(), SourceKind::Fixture);

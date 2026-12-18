@@ -13,8 +13,11 @@ const HTTPS_PREFIX: &str = concat!("https:", "/", "/");
 const READY_DEADLINE: Duration = Duration::from_secs(60);
 const READY_LINE: &str = "PDS listening on";
 
+#[cfg(feature = "test-fixtures")]
 use neco_atproto_core::Did;
+#[cfg(feature = "test-fixtures")]
 use neco_atproto_pds::signing::{FileRepositoryKeyPort, RepositoryKeyPort};
+#[cfg(feature = "test-fixtures")]
 use neco_sha2::Sha256;
 
 #[derive(Debug)]
@@ -27,16 +30,6 @@ struct ExpectedAccountAuthority {
 
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn decode_saved_json(value: &serde_json::Value) -> serde_json::Value {
-    let bytes = value
-        .as_array()
-        .expect("saved JSON bytes")
-        .iter()
-        .map(|byte| byte.as_u64().expect("saved byte") as u8)
-        .collect::<Vec<_>>();
-    serde_json::from_slice(&bytes).expect("saved JSON")
 }
 
 fn preparation_identity_from_disk(data: &std::path::Path) -> String {
@@ -54,6 +47,7 @@ fn preparation_identity_from_disk(data: &std::path::Path) -> String {
         .to_owned()
 }
 
+#[cfg(feature = "test-fixtures")]
 fn expected_authority_after_crash(
     data: &std::path::Path,
     crash_point: &str,
@@ -163,24 +157,33 @@ fn respond(mut stream: TcpStream, status: &str, body: &[u8]) {
 }
 
 fn spawn_plc_services() -> (String, String) {
+    let (submit_url, resolver_url, _) = spawn_plc_services_with_count();
+    (submit_url, resolver_url)
+}
+
+fn spawn_plc_services_with_count() -> (String, String, Arc<std::sync::atomic::AtomicUsize>) {
     let documents = Arc::new(Mutex::new(
         std::collections::BTreeMap::<String, Vec<u8>>::new(),
     ));
+    let submit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let submit = TcpListener::bind("127.0.0.1:0").expect("submit listener");
     let submit_url = format!(
         "{HTTP_PREFIX}{}",
         submit.local_addr().expect("submit address")
     );
     let submitted_documents = documents.clone();
+    let submitted_counter = Arc::clone(&submit_count);
     thread::spawn(move || {
         for stream in submit.incoming() {
             let stream = stream.expect("submit connection");
             let (header, body) = read_request(&stream);
-            let path = header
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .expect("submit path");
+            let request_line = header.lines().next().unwrap_or_default();
+            let path = request_line.split_whitespace().nth(1).expect("submit path");
+            if request_line.starts_with("GET ") && path.ends_with("/log/audit") {
+                respond(stream, "404 Not Found", b"{}");
+                continue;
+            }
+            submitted_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let did = path.trim_start_matches('/').to_owned();
             let operation: serde_json::Value = serde_json::from_slice(&body).expect("operation");
             let repository_key = operation["verificationMethods"]["atproto"]
@@ -232,20 +235,20 @@ fn spawn_plc_services() -> (String, String) {
             }
         }
     });
-    (submit_url, resolver_url)
+    (submit_url, resolver_url, submit_count)
 }
 
-fn try_request(
+fn try_request_with_authorization(
     port: u16,
     method: &str,
     path: &str,
-    bearer: Option<&str>,
+    authorization: Option<&str>,
     body: &str,
 ) -> std::io::Result<(u16, Vec<u8>)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n", body.len()).expect("request");
-    if let Some(token) = bearer {
-        write!(stream, "Authorization: Bearer {token}\r\n").expect("bearer");
+    if let Some(value) = authorization {
+        write!(stream, "Authorization: {value}\r\n").expect("authorization");
     }
     stream.write_all(b"\r\n").expect("request separator");
     stream.write_all(body.as_bytes()).expect("request body");
@@ -266,6 +269,56 @@ fn try_request(
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "response status"))?;
     Ok((status, response[split + 4..].to_vec()))
+}
+
+fn try_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: &str,
+) -> std::io::Result<(u16, Vec<u8>)> {
+    let auth_header = bearer.map(|token| format!("Bearer {token}"));
+    try_request_with_authorization(port, method, path, auth_header.as_deref(), body)
+}
+
+fn request_with_authorization(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: &str,
+) -> (u16, Vec<u8>) {
+    try_request_with_authorization(port, method, path, authorization, body).expect("PDS response")
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        encoded.push(TABLE[(triple >> 18) & 0x3f] as char);
+        encoded.push(TABLE[(triple >> 12) & 0x3f] as char);
+        encoded.push(if chunk.len() > 1 {
+            TABLE[(triple >> 6) & 0x3f] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            TABLE[triple & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+fn basic_auth_header(username: &str, password: &str) -> String {
+    let raw = format!("{username}:{password}");
+    format!("Basic {}", encode_base64(raw.as_bytes()))
 }
 
 fn request(
@@ -305,12 +358,12 @@ impl Drop for PdsProcess {
     }
 }
 
-fn spawn_pds(
+fn spawn_pds_with_env(
     port: u16,
     data: &std::path::Path,
     submit: &str,
     resolver: &str,
-    crash_point: Option<&str>,
+    extra_env: &[(&str, &str)],
 ) -> PdsProcess {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pds"));
     command
@@ -325,8 +378,8 @@ fn spawn_pds(
         .env("PDS_DID_PLC_URL", resolver)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if let Some(crash_point) = crash_point {
-        command.env("PDS_ACCOUNT_CRASH_POINT", crash_point);
+    for (key, value) in extra_env {
+        command.env(key, value);
     }
     let mut child = command.spawn().expect("spawn PDS");
     let stderr = child.stderr.take().expect("PDS stderr pipe");
@@ -346,6 +399,25 @@ fn spawn_pds(
         child,
         ready_lines,
         stderr_log,
+    }
+}
+
+fn spawn_pds(
+    port: u16,
+    data: &std::path::Path,
+    submit: &str,
+    resolver: &str,
+    crash_point: Option<&str>,
+) -> PdsProcess {
+    match crash_point {
+        Some(point) => spawn_pds_with_env(
+            port,
+            data,
+            submit,
+            resolver,
+            &[("PDS_ACCOUNT_CRASH_POINT", point)],
+        ),
+        None => spawn_pds_with_env(port, data, submit, resolver, &[]),
     }
 }
 
@@ -447,17 +519,23 @@ fn read_ws_binary_frame(stream: &mut TcpStream) -> Vec<u8> {
     payload
 }
 
+#[cfg(feature = "test-fixtures")]
 fn persistent_events(
     data: &std::path::Path,
 ) -> Vec<neco_atproto_pds::persistent_state::DurableEvent> {
-    use neco_atproto_pds::storage_ports::EventLogStore;
-    let log = neco_atproto_pds::event_log::FileEventLogStore::open(data.join("events"))
-        .expect("PDS event log");
-    log.all_events()
+    let snapshot = tempfile::tempdir().expect("snapshot dir");
+    std::fs::copy(
+        data.join("pds-meta.redb"),
+        snapshot.path().join("pds-meta.redb"),
+    )
+    .expect("copy redb snapshot");
+    drop(
+        neco_atproto_pds::store_adapter::PdsStoreAdapter::open(snapshot.path()).expect("PDS store"),
+    );
+    neco_atproto_pds::persistent_state::PersistentStateStore::open(snapshot.path())
+        .expect("PDS persistent store")
+        .all_events()
         .expect("read PDS events")
-        .into_iter()
-        .map(|bytes| serde_json::from_slice(&bytes).expect("event JSON"))
-        .collect()
 }
 
 #[test]
@@ -506,6 +584,7 @@ fn docker_binary_uses_separate_http_submit_and_resolver_across_restart() {
 }
 
 #[test]
+#[cfg(feature = "test-fixtures")]
 fn durable_firehose_resumes_exactly_once_across_process_restart() {
     let data = tempfile::tempdir().expect("PDS data");
     let (submit, resolver) = spawn_plc_services();
@@ -734,7 +813,10 @@ fn account_creation_crash_matrix_converges_across_process_restart() {
             .public_key(&Did::new(expected.did.clone()).expect("converged DID"))
             .expect("converged repository key");
         assert_eq!(public.did_key(), expected.repository_did_key);
-        assert_eq!(public.identity(), expected.key_identity);
+        assert_eq!(
+            public.identity().expect("converged key identity"),
+            expected.key_identity
+        );
         let prepared_path = data
             .path()
             .join("repository-keys/prepared")
@@ -769,6 +851,116 @@ fn account_creation_crash_matrix_converges_across_process_restart() {
         );
         verified.kill().expect("stop verified PDS");
         verified.wait().expect("wait verified PDS");
+    }
+}
+
+#[test]
+#[cfg(feature = "test-fixtures")]
+fn crash_points_resume_one_event() {
+    for crash_point in ["before_commit", "after_commit"] {
+        let (submit, resolver, submit_count) = spawn_plc_services_with_count();
+        let data = tempfile::tempdir().expect("PDS data");
+        let port = TcpListener::bind("127.0.0.1:0")
+            .expect("port probe")
+            .local_addr()
+            .expect("port")
+            .port();
+        let mut crashed = spawn_pds(port, data.path(), &submit, &resolver, Some(crash_point));
+        wait_ready(&mut crashed, port);
+        let response = try_request(
+            port,
+            "POST",
+            "/xrpc/com.atproto.server.createAccount",
+            None,
+            r#"{"handle":"alice.test","password":"correct horse battery staple"}"#,
+        );
+        assert!(
+            response.is_err(),
+            "{crash_point} must abort the HTTP response"
+        );
+        let status = crashed.wait().expect("wait crashed PDS");
+        assert!(
+            !status.success(),
+            "{crash_point} must abort the PDS process"
+        );
+
+        let store = neco_atproto_pds::store_adapter::PdsStoreAdapter::open(data.path())
+            .expect("reopen after crash");
+        let accounts_after_crash = store.all_accounts().expect("accounts");
+        drop(store);
+        let events_after_crash =
+            neco_atproto_pds::persistent_state::PersistentStateStore::open(data.path())
+                .expect("persistent")
+                .all_events()
+                .expect("events");
+        if crash_point == "before_commit" {
+            assert!(
+                accounts_after_crash.is_empty(),
+                "before_commit must leave account uncommitted"
+            );
+            assert!(
+                events_after_crash.is_empty(),
+                "before_commit must leave events uncommitted"
+            );
+        } else {
+            assert_eq!(
+                accounts_after_crash.len(),
+                1,
+                "after_commit must commit the account"
+            );
+            assert_eq!(
+                events_after_crash
+                    .iter()
+                    .map(|event| event.kind())
+                    .collect::<Vec<_>>(),
+                vec!["#identity", "#account", "#commit", "#sync"],
+                "after_commit must commit the creation events atomically"
+            );
+        }
+        let mut restarted = spawn_pds(port, data.path(), &submit, &resolver, None);
+        wait_ready(&mut restarted, port);
+        let retry = request(
+            port,
+            "POST",
+            "/xrpc/com.atproto.server.createAccount",
+            None,
+            r#"{"handle":"alice.test","password":"correct horse battery staple"}"#,
+        );
+        if crash_point == "before_commit" {
+            assert_eq!(
+                retry.0,
+                200,
+                "before_commit retry must succeed: {}",
+                String::from_utf8_lossy(&retry.1)
+            );
+        } else {
+            assert_eq!(
+                retry.0,
+                400,
+                "after_commit retry must be refused: {}",
+                String::from_utf8_lossy(&retry.1)
+            );
+        }
+        restarted.kill().expect("stop restarted PDS");
+        restarted.wait().expect("wait restarted PDS");
+
+        let final_store = neco_atproto_pds::store_adapter::PdsStoreAdapter::open(data.path())
+            .expect("reopen final store");
+        assert_eq!(final_store.all_accounts().expect("final accounts").len(), 1);
+        drop(final_store);
+        assert_eq!(
+            neco_atproto_pds::persistent_state::PersistentStateStore::open(data.path())
+                .expect("final persistent")
+                .all_events()
+                .expect("final events")
+                .len(),
+            4
+        );
+        assert_eq!(
+            submit_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "PLC genesis must be submitted once across {crash_point}"
+        );
     }
 }
 
@@ -849,4 +1041,82 @@ fn docker_binary_configures_describe_server_and_reports_english_errors() {
         described["contact"],
         serde_json::json!({"email": "ops@example.com"})
     );
+}
+
+#[test]
+fn docker_binary_applies_admin_and_invite_settings_from_environment() {
+    let data = tempfile::tempdir().expect("PDS data");
+    let (submit, resolver) = spawn_plc_services();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("port probe")
+        .local_addr()
+        .expect("port")
+        .port();
+    let raw_password = "  raw-admin-secret  ";
+    let mut pds = spawn_pds_with_env(
+        port,
+        data.path(),
+        &submit,
+        &resolver,
+        &[
+            ("PDS_ADMIN_PASSWORD", raw_password),
+            ("PDS_INVITE_CODE_REQUIRED", "1"),
+        ],
+    );
+    wait_ready(&mut pds, port);
+
+    let (desc_status, desc_body) = request(
+        port,
+        "GET",
+        "/xrpc/com.atproto.server.describeServer",
+        None,
+        "",
+    );
+    assert_eq!(desc_status, 200, "{}", String::from_utf8_lossy(&desc_body));
+    let described: serde_json::Value =
+        serde_json::from_slice(&desc_body).expect("describeServer JSON");
+    assert_eq!(described["inviteCodeRequired"], true);
+
+    let valid_auth = basic_auth_header("admin", raw_password);
+    let (stats_status, stats_body) = request_with_authorization(
+        port,
+        "GET",
+        "/xrpc/neco.pds.admin.getServerStats",
+        Some(&valid_auth),
+        "",
+    );
+    assert_eq!(
+        stats_status,
+        200,
+        "raw PDS_ADMIN_PASSWORD must authenticate getServerStats: {}",
+        String::from_utf8_lossy(&stats_body)
+    );
+    let stats: serde_json::Value = serde_json::from_slice(&stats_body).expect("stats JSON");
+    assert_eq!(stats["invites"]["required"], true);
+
+    let trimmed_auth = basic_auth_header("admin", raw_password.trim());
+    let (trimmed_status, _) = request_with_authorization(
+        port,
+        "GET",
+        "/xrpc/neco.pds.admin.getServerStats",
+        Some(&trimmed_auth),
+        "",
+    );
+    assert_eq!(
+        trimmed_status, 401,
+        "trimmed password must be rejected when PDS_ADMIN_PASSWORD has surrounding whitespace"
+    );
+
+    let wrong_auth = basic_auth_header("admin", "wrong-password");
+    let (wrong_status, _) = request_with_authorization(
+        port,
+        "GET",
+        "/xrpc/neco.pds.admin.getServerStats",
+        Some(&wrong_auth),
+        "",
+    );
+    assert_eq!(wrong_status, 401);
+
+    pds.kill().expect("stop PDS");
+    pds.wait().expect("wait PDS");
 }

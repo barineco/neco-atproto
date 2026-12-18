@@ -2,7 +2,7 @@
 
 [日本語](README-ja.md) | [Project overview](../../README.md)
 
-Library-only Rust SDK for AT Protocol targeting Rust 1.88+ on `necoherence` 0.4.0.
+Library-only Rust SDK for AT Protocol targeting Rust 1.88+ on `necoherence` 0.5.0.
 
 It provides a thin HTTP client entry point and Lexicon-generated types and codecs alongside a policy-checked client, typed SDK facades, OAuth 2.0 with DPoP, live WebSocket firehose subscriptions, and a multi-step workflow engine.
 
@@ -20,25 +20,36 @@ Use `AtprotoClient` to log in, read profiles and timelines, publish posts, and i
 ```rust
 use neco_atproto::AtprotoClient;
 
-let client = AtprotoClient::new("https://bsky.social")?;
-let (authed, _session) = client.login("alice.bsky.social", "app-password")?;
-let profile = authed.get_profile("alice.bsky.social")?;
-let post = authed.create_post("Hello from neco-atproto", None)?;
+let mut client = AtprotoClient::new("https://bsky.social")?;
+let _session = client.login("alice.bsky.social", "app-password")?;
+let profile = client.get_profile("alice.bsky.social")?;
+let post = client.create_post("Hello from neco-atproto", None)?;
 ```
 
 Use `call` for any XRPC operation and `run_recipe` for multi-step workflows.
 
-Sessions are immutable values: `login` and `with_session` return a new authenticated client without mutating the original.
+Each `AtprotoClient` holds its active session state and updates it on `&mut self` where mutation is required:
+
+- `restore_session`: returns a new client from a saved session
+- `with_bearer`: returns a new client with a bearer token
+- `without_session`: returns a new anonymous client
+- `login`: signs in via `&mut self` and stores the session
+- `refresh_session_exchange`: refreshes the session via `&mut self`
+- `delete_session_exchange`: deletes the session via `&mut self`
+- `run_recipe`: runs a multi-step recipe and updates the session via `&mut self`
 
 ## Public modules
 
 | Module | Role |
 |---|---|
-| `atproto_client` | Thin HTTP client entry point (immutable session, generic calls, recipes, re-exported at root) |
+| `atproto_client` | Thin HTTP client entry point (session state, generic calls, recipes, re-exported at root) |
 | `client` | Unified client executing XRPC calls with route and authority checks |
 | `sdk` | Lexicon operation facades plus Bluesky video upload (re-exported at root) |
 | `execution_policy` | Route roles, policy authority modes, proxy validation, and protected-header rules |
 | `credentials` | Serializable `StoredSession` for Bearer and OAuth DPoP credentials |
+| `refresh_exchange` | Single-use session refresh and delete exchange state machine |
+| `http_url` | Validated endpoint URL type and parse failure |
+| `json_failure` | Structured syntax and UTF-8 error type |
 | `oauth` | AT Protocol OAuth 2.0 client implementing PKCE, PAR, and DPoP |
 | `subscription` | Live WebSocket firehose client with cursor verification |
 | `goals` | Statically typed `GoalEngine` for declarative multi-step goals and recipes |
@@ -47,6 +58,7 @@ Sessions are immutable values: `login` and `with_session` return a new authentic
 | `wire`, `stream` | Pure XRPC wire codecs and firehose frame decoding |
 | `car`, `drisl` | Pure bounded CAR v1 and deterministic CBOR decoding |
 | `permission` | Permission-set admission, interpretation, and authorization |
+| `service_auth` | Inter-service JWT parsing, claims validation, DID key resolution, and signature verification |
 
 See [docs/languages.md](../../docs/languages.md) for cross-language correspondence and [docs/terminology.md](../../docs/terminology.md) for concept definitions.
 

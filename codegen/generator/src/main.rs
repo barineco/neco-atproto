@@ -144,8 +144,9 @@ fn run() -> Result<Value> {
                         "--demand",
                         Condition::Schema,
                         "UTF-8 demand JSON",
-                        err.to_string(),
+                        "invalid UTF-8",
                     )
+                    .with_source(err)
                 })?;
                 Some(
                     necoherence_generator::materialization::MaterializationDemand::decode_json(

@@ -28,9 +28,10 @@ pub(crate) fn failed(error: impl std::fmt::Debug) -> Failure {
     )
 }
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value[key]
+    let field = value.get(key).unwrap_or(&Value::Null);
+    field
         .as_str()
-        .ok_or_else(|| Failure::new(key, Condition::Schema, "string", value[key].clone()))
+        .ok_or_else(|| Failure::new(key, Condition::Schema, "string", field.clone()))
 }
 pub fn canonical_bytes(value: &Value) -> Vec<u8> {
     value.to_string().into_bytes()
@@ -180,7 +181,8 @@ impl ProductSignature {
         }
         for (name, bytes) in files {
             fs::write(output.join(name), bytes).map_err(|e| {
-                Failure::new(name, Condition::Write, "writable output", e.to_string())
+                Failure::new(name, Condition::Write, "writable output", "write error")
+                    .with_source(e)
             })?;
         }
         Ok(())
@@ -193,7 +195,10 @@ pub fn build_product(
     declaration_path: &Path,
     preset: &AdmittedPreset,
 ) -> Result<ProductSignature> {
-    let identity_rules = &verified.product_manifest["identity_rules"];
+    let identity_rules = verified
+        .product_manifest
+        .get("identity_rules")
+        .unwrap_or(&Value::Null);
     let library_identity = text(identity_rules, "product_library_identity")?;
     let library_revision = text(identity_rules, "product_revision")?;
     if !closure.unresolved.is_empty() {
@@ -228,12 +233,13 @@ pub fn build_product(
     }
     let manifest_bytes = input::read(&declaration_path.with_file_name("manifest.json"))?;
     let manifest: Value = input::parse(&manifest_bytes, "product declaration manifest")?;
-    if manifest["schema"] != "lexicon-product-declarations@1" {
+    let schema = manifest.get("schema").unwrap_or(&Value::Null);
+    if schema != "lexicon-product-declarations@1" {
         return Err(Failure::new(
             "declaration manifest",
             Condition::Schema,
             "lexicon-product-declarations@1",
-            manifest["schema"].clone(),
+            schema.clone(),
         ));
     }
     let bytes = input::read(declaration_path)?;
@@ -243,36 +249,39 @@ pub fn build_product(
         .file_name()
         .and_then(|f| f.to_str())
         .ok_or_else(|| failed("UTF-8 declaration filename"))?;
-    let rows = manifest["files"]
-        .as_array()
+    let rows = manifest
+        .get("files")
+        .and_then(Value::as_array)
         .ok_or_else(|| failed("declaration rows"))?;
     let matches: Vec<_> = rows
         .iter()
-        .filter(|r| r["path"].as_str() == Some(filename))
+        .filter(|r| r.get("path").and_then(Value::as_str) == Some(filename))
         .collect();
-    if matches.len() != 1 {
+    let [metadata] = matches.as_slice() else {
         return Err(Failure::new(
             filename,
             Condition::MissingIdentity,
             "one declaration row",
             json!(matches.len()),
         ));
-    }
-    let metadata = matches[0];
-    if metadata["document_id"] != identity || metadata["source_kind"] != "product-declaration" {
+    };
+    if metadata.get("document_id").and_then(Value::as_str) != Some(identity)
+        || metadata.get("source_kind").and_then(Value::as_str) != Some("product-declaration")
+    {
         return Err(Failure::new(
             identity,
             Condition::DocumentIdentity,
             "matching product identity and kind",
-            metadata.clone(),
+            (*metadata).clone(),
         ));
     }
     let digest = input::digest(&bytes, false);
-    if metadata["sha256"] != digest {
+    let expected_sha = metadata.get("sha256").unwrap_or(&Value::Null);
+    if expected_sha != &digest {
         return Err(Failure::new(
             identity,
             Condition::Sha256Mismatch,
-            metadata["sha256"].clone(),
+            expected_sha.clone(),
             digest,
         ));
     }
@@ -287,16 +296,19 @@ pub fn build_product(
         bytes,
     });
     source_manifest.push(json!({"document_id":identity,"source_kind":"product-declaration","source":sources_json(&declaration_source),"metadata":metadata}));
+    let external_conditions = manifest.get("external_conditions").unwrap_or(&Value::Null);
     let external_path = input::safe_path(
         declaration_path
             .parent()
             .ok_or_else(|| failed("declaration directory"))?,
-        text(&manifest["external_conditions"], "path")?,
+        text(external_conditions, "path")?,
         "external conditions",
     )?;
     let external_bytes = input::read(&external_path)?;
     let external = adapter::decode_external_declarations(&external_bytes).map_err(failed)?;
-    let catalog_source = &manifest["external_conditions"]["source_reference"];
+    let catalog_source = external_conditions
+        .get("source_reference")
+        .unwrap_or(&Value::Null);
     if !external
         .sources
         .iter()
@@ -311,17 +323,21 @@ pub fn build_product(
     }
     for source in &external.sources {
         let bound = [
-            &verified.report["source"]["files"],
-            &verified.report["protocol_source"]["files"],
+            verified.report.get("source").and_then(|s| s.get("files")),
+            verified
+                .report
+                .get("protocol_source")
+                .and_then(|s| s.get("files")),
         ]
         .into_iter()
+        .flatten()
         .filter_map(Value::as_array)
         .flatten()
         .any(|r| {
-            r["repository"] == source.repository
-                && r["revision"] == source.revision
-                && r["path"] == source.path
-                && r["sha256"] == source.content_digest
+            r.get("repository").and_then(Value::as_str) == Some(source.repository.as_str())
+                && r.get("revision").and_then(Value::as_str) == Some(source.revision.as_str())
+                && r.get("path").and_then(Value::as_str) == Some(source.path.as_str())
+                && r.get("sha256").and_then(Value::as_str) == Some(source.content_digest.as_str())
         });
         if !bound {
             return Err(Failure::new(

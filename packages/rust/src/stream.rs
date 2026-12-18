@@ -1,14 +1,15 @@
 use crate::adapter::Context;
 use crate::adapter::{self, Origin};
 use crate::drisl::{
-    decode_exact, decode_prefix, failure, hex, CborProfile, DecodeFailure, DrislValue,
+    atproto_bytes_policy, decode_exact, decode_prefix, failure, hex, CborProfile, DecodeFailure,
+    DrislValue,
 };
 use crate::lexicon::WireValue;
 use crate::wire::{value_codec, CodecFailure};
 use necoherence::exact_json::JsonValue;
 use necoherence::semantic_codegen_runtime::{self as rt, RuntimeFailure};
-use necoherence::semantic_types::PathStep;
-use serde_json::{json, Value};
+use necoherence::semantic_types::{BytesPolicy, PathStep};
+use serde_json::json;
 use std::fmt;
 
 const OPERATION: &str = "com.atproto.sync.subscribeRepos";
@@ -34,12 +35,14 @@ impl RawStreamFrame<'_> {
     }
 }
 
+/// ```compile_fail,E0026
+/// fn check(m: neco_atproto::stream::StreamMessage<'_>) { if let neco_atproto::stream::StreamMessage::Message { sequence, .. } = m { let _ = sequence; } }
+/// ```
 #[derive(Debug)]
 pub enum StreamMessage<'a> {
     Message {
         variant: &'a str,
         value: SubscribeReposMessage,
-        sequence: Option<JsonValue>,
         origins: Vec<Origin>,
         original_type: Option<String>,
     },
@@ -53,6 +56,18 @@ pub enum StreamMessage<'a> {
     },
 }
 
+pub fn message_seq(message: &SubscribeReposMessage) -> Option<i64> {
+    let seq = match message {
+        SubscribeReposMessage::com_atproto_sync_subscribeRepos_commit(commit) => &commit.seq,
+        SubscribeReposMessage::com_atproto_sync_subscribeRepos_sync(sync) => &sync.seq,
+        SubscribeReposMessage::com_atproto_sync_subscribeRepos_identity(identity) => &identity.seq,
+        SubscribeReposMessage::com_atproto_sync_subscribeRepos_account(account) => &account.seq,
+        SubscribeReposMessage::com_atproto_sync_subscribeRepos_info(_)
+        | SubscribeReposMessage::otherwise(_) => return None,
+    };
+    seq.to_string().parse::<i64>().ok()
+}
+
 fn restore_original_type(wire: &mut JsonValue, original_type: Option<&str>) {
     if let JsonValue::Obj(members) = wire {
         members.retain(|(key, _)| key != "$type");
@@ -62,31 +77,66 @@ fn restore_original_type(wire: &mut JsonValue, original_type: Option<&str>) {
     }
 }
 
-fn strip_bytes_padding(value: &mut JsonValue) {
+fn normalize_bytes_wire(
+    value: &mut JsonValue,
+) -> Result<(), crate::adapter::AdapterRuntimeFailure> {
+    let policy = atproto_bytes_policy();
+    let mut path = Vec::new();
+    normalize_bytes_wire_with_policy(&policy, value, &mut path)
+}
+
+fn normalize_bytes_wire_with_policy(
+    policy: &BytesPolicy,
+    value: &mut JsonValue,
+    path: &mut Vec<String>,
+) -> Result<(), crate::adapter::AdapterRuntimeFailure> {
     match value {
         JsonValue::Obj(members) => {
             if let [(key, JsonValue::Str(encoded))] = members.as_mut_slice() {
                 if key == "$bytes" {
-                    let trimmed_len = encoded.trim_end_matches('=').len();
-                    encoded.truncate(trimmed_len);
-                    return;
+                    let decoded = rt::base64_decode(policy, encoded).map_err(|source| {
+                        let mut operand_path = path.clone();
+                        operand_path.push(key.clone());
+                        crate::adapter::AdapterRuntimeFailure::Bytes {
+                            operand_path,
+                            source,
+                        }
+                    })?;
+                    *encoded = rt::base64_encode(policy, &decoded);
+                    return Ok(());
                 }
             }
-            for (_, member) in members {
-                strip_bytes_padding(member);
+            for (key, member) in members {
+                path.push(key.clone());
+                normalize_bytes_wire_with_policy(policy, member, path)?;
+                path.pop();
             }
+            Ok(())
         }
         JsonValue::Arr(items) => {
-            for item in items {
-                strip_bytes_padding(item);
+            for (index, item) in items.iter_mut().enumerate() {
+                path.push(index.to_string());
+                normalize_bytes_wire_with_policy(policy, item, path)?;
+                path.pop();
             }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
 impl StreamMessage<'_> {
-    pub fn to_normalized_json(&self, cx: &Context) -> Result<String, RuntimeFailure> {
+    pub fn seq(&self) -> Option<i64> {
+        match self {
+            Self::Message { value, .. } => message_seq(value),
+            Self::Error { .. } | Self::Ignored { .. } => None,
+        }
+    }
+
+    pub fn to_normalized_json(
+        &self,
+        cx: &Context,
+    ) -> Result<String, crate::adapter::AdapterRuntimeFailure> {
         match self {
             Self::Message {
                 variant,
@@ -95,15 +145,17 @@ impl StreamMessage<'_> {
                 ..
             } => {
                 let wire_cx = cx.wire_context()?;
-                let mut wire = value.write_wire(&wire_cx)?;
+                let mut wire = value
+                    .write_wire(&wire_cx)
+                    .map_err(crate::adapter::AdapterRuntimeFailure::Runtime)?;
                 restore_original_type(&mut wire, original_type.as_deref());
-                strip_bytes_padding(&mut wire);
+                normalize_bytes_wire(&mut wire)?;
                 let normalized = JsonValue::Obj(vec![
                     ("kind".to_owned(), JsonValue::Str("message".to_owned())),
                     ("variant".to_owned(), JsonValue::Str((*variant).to_owned())),
                     ("value".to_owned(), wire),
                 ]);
-                rt::encode_json(&normalized)
+                rt::encode_json(&normalized).map_err(crate::adapter::AdapterRuntimeFailure::Number)
             }
             Self::Error { error, message } => {
                 Ok(json!({"kind":"error", "error":error, "message":message}).to_string())
@@ -126,32 +178,53 @@ pub enum MessageFailure {
         path: String,
         type_id: String,
         source_evidence: Vec<Origin>,
-        cause: RuntimeFailure,
+        cause: crate::adapter::AdapterRuntimeFailure,
     },
 }
 
 impl MessageFailure {
-    pub fn to_normalized_json(&self) -> Value {
+    pub fn to_normalized_json(&self) -> JsonValue {
         match self {
             Self::Structural(failure) => failure.to_normalized_json(),
-            Self::Codec(cause) => {
-                json!({"kind":"failure", "operation":OPERATION, "phase":"message", "condition":"codec_lookup", "observed":cause.to_string()})
-            }
-            Self::Adapter(cause) => {
-                json!({"kind":"failure", "operation":OPERATION, "phase":"message", "condition":"adapter_initialization", "observed":cause.to_string()})
-            }
-            Self::SchemaFailure { path, .. } => json!({
-                "kind": "failure", "operation": OPERATION, "phase": "message",
-                "condition": "schema_violation", "offset": null, "path": path,
-            }),
+            Self::Codec(cause) => JsonValue::Obj(vec![
+                ("kind".to_owned(), JsonValue::Str("failure".to_owned())),
+                ("operation".to_owned(), JsonValue::Str(OPERATION.to_owned())),
+                ("phase".to_owned(), JsonValue::Str("message".to_owned())),
+                (
+                    "condition".to_owned(),
+                    JsonValue::Str("codec_lookup".to_owned()),
+                ),
+                ("observed".to_owned(), JsonValue::Str(cause.to_string())),
+            ]),
+            Self::Adapter(cause) => JsonValue::Obj(vec![
+                ("kind".to_owned(), JsonValue::Str("failure".to_owned())),
+                ("operation".to_owned(), JsonValue::Str(OPERATION.to_owned())),
+                ("phase".to_owned(), JsonValue::Str("message".to_owned())),
+                (
+                    "condition".to_owned(),
+                    JsonValue::Str("adapter_initialization".to_owned()),
+                ),
+                ("observed".to_owned(), JsonValue::Str(cause.to_string())),
+            ]),
+            Self::SchemaFailure { path, .. } => JsonValue::Obj(vec![
+                ("kind".to_owned(), JsonValue::Str("failure".to_owned())),
+                ("operation".to_owned(), JsonValue::Str(OPERATION.to_owned())),
+                ("phase".to_owned(), JsonValue::Str("message".to_owned())),
+                (
+                    "condition".to_owned(),
+                    JsonValue::Str("schema_violation".to_owned()),
+                ),
+                ("offset".to_owned(), JsonValue::Null),
+                ("path".to_owned(), JsonValue::Str(path.clone())),
+            ]),
         }
     }
 
-    fn schema(type_id: &str, cause: RuntimeFailure) -> Self {
+    fn schema(type_id: &str, cause: crate::adapter::AdapterRuntimeFailure) -> Self {
         let mut path = String::new();
-        if let RuntimeFailure::Validation(
+        if let crate::adapter::AdapterRuntimeFailure::Runtime(RuntimeFailure::Validation(
             necoherence::semantic_validation::ValidationFailure::Value(failure),
-        ) = &cause
+        )) = &cause
         {
             for step in &failure.value_path {
                 match step {
@@ -173,18 +246,18 @@ impl MessageFailure {
                 }
             }
         }
+        let source_evidence = match adapter::origins_for(type_id) {
+            Ok(origins) => origins,
+            Err(load_err) => {
+                return Self::Adapter(crate::AdapterInitializationFailure::from_load(load_err))
+            }
+        };
         Self::SchemaFailure {
             path,
             type_id: type_id.to_owned(),
-            source_evidence: adapter::origins_for(type_id),
+            source_evidence,
             cause,
         }
-    }
-}
-
-impl From<DecodeFailure> for MessageFailure {
-    fn from(failure: DecodeFailure) -> Self {
-        Self::Structural(failure)
     }
 }
 
@@ -250,7 +323,14 @@ pub fn decode_frame(bytes: &[u8]) -> Result<RawStreamFrame<'_>, DecodeFailure> {
     if op == 1 && t.is_none() {
         return Err(failure(OPERATION, "frame_header", "missing_type", None));
     }
-    let payload = &bytes[payload_start..];
+    let payload = bytes.get(payload_start..).ok_or_else(|| {
+        failure(
+            OPERATION,
+            "frame_header",
+            "invalid_frame_header",
+            Some(payload_start),
+        )
+    })?;
     decode_exact(
         payload,
         OPERATION,
@@ -283,11 +363,15 @@ pub fn decode_message<'a>(
         })
     })?;
     let type_id = &subscription.message.type_id;
-    let descriptor = adapter::type_descriptor(type_id).ok_or_else(|| {
-        MessageFailure::Codec(CodecFailure::UnknownType {
-            type_id: type_id.clone(),
-        })
-    })?;
+    let descriptor = adapter::type_descriptor(type_id)
+        .map_err(|cause| {
+            MessageFailure::Adapter(crate::AdapterInitializationFailure::from_load(cause))
+        })?
+        .ok_or_else(|| {
+            MessageFailure::Codec(CodecFailure::UnknownType {
+                type_id: type_id.clone(),
+            })
+        })?;
     let known_type = frame.t.is_some_and(|variant| {
         descriptor
             .wire_tags
@@ -299,81 +383,107 @@ pub fn decode_message<'a>(
             t: frame.t,
         });
     }
-    let payload = decode_exact(frame.payload, OPERATION, "message", 0, CborProfile::Drisl)?;
+    let payload = decode_exact(frame.payload, OPERATION, "message", 0, CborProfile::Drisl)
+        .map_err(MessageFailure::Structural)?;
     if frame.op == -1 {
-        payload.validate_at_model(OPERATION)?;
+        payload
+            .validate_at_model(OPERATION)
+            .map_err(MessageFailure::Structural)?;
         if !matches!(payload, DrislValue::Map(_)) {
-            return Err(failure(OPERATION, "message", "invalid_payload", None).into());
+            return Err(MessageFailure::Structural(failure(
+                OPERATION,
+                "message",
+                "invalid_payload",
+                None,
+            )));
         }
         let error = match payload.get("error") {
             Some(DrislValue::String(error)) => *error,
-            _ => return Err(failure(OPERATION, "message", "invalid_error", None).into()),
+            _ => {
+                return Err(MessageFailure::Structural(failure(
+                    OPERATION,
+                    "message",
+                    "invalid_error",
+                    None,
+                )))
+            }
         };
         let message = match payload.get("message") {
             None => None,
             Some(DrislValue::String(message)) => Some(*message),
-            _ => return Err(failure(OPERATION, "message", "invalid_error", None).into()),
+            _ => {
+                return Err(MessageFailure::Structural(failure(
+                    OPERATION,
+                    "message",
+                    "invalid_error",
+                    None,
+                )))
+            }
         };
         Ok(StreamMessage::Error { error, message })
     } else {
-        let mut value = payload.to_at_json(OPERATION)?;
+        let mut value = payload
+            .to_at_exact_json(OPERATION)
+            .map_err(MessageFailure::Structural)?;
         if !matches!(payload, DrislValue::Map(_)) {
-            return Err(failure(OPERATION, "message", "invalid_payload", None).into());
+            return Err(MessageFailure::Structural(failure(
+                OPERATION,
+                "message",
+                "invalid_payload",
+                None,
+            )));
         }
         match frame.t {
             Some(variant) => {
-                let members = value.as_object_mut().ok_or_else(|| {
-                    MessageFailure::Structural(failure(
+                let JsonValue::Obj(ref mut members) = value else {
+                    return Err(MessageFailure::Structural(failure(
                         OPERATION,
                         "message",
                         "invalid_payload",
                         None,
-                    ))
-                })?;
-                let original_type = members
-                    .insert(
-                        "$type".to_owned(),
-                        Value::String(format!("{OPERATION}{variant}")),
-                    )
-                    .and_then(|tag| match tag {
-                        Value::String(text) => Some(text),
-                        _ => None,
-                    });
-                let sequence = if variant == "#info" {
-                    None
-                } else {
-                    members
-                        .get("seq")
-                        .map(|seq| {
-                            necoherence::exact_json::parse_json_text(&seq.to_string()).map_err(
-                                |_| {
-                                    MessageFailure::Structural(failure(
-                                        OPERATION,
-                                        "message",
-                                        "integer_projection",
-                                        None,
-                                    ))
-                                },
-                            )
-                        })
-                        .transpose()?
+                    )));
                 };
-                let text = value.to_string();
+                let mut original_type: Option<String> = None;
+                let mut non_string_type = false;
+                members.retain(|(key, entry)| {
+                    if key == "$type" {
+                        match entry {
+                            JsonValue::Str(tag) => original_type = Some(tag.clone()),
+                            _ => non_string_type = true,
+                        }
+                        non_string_type
+                    } else {
+                        true
+                    }
+                });
+                if !non_string_type {
+                    members.push((
+                        "$type".to_owned(),
+                        JsonValue::Str(format!("{OPERATION}{variant}")),
+                    ));
+                }
                 let decoded = value_codec(type_id)
                     .map_err(MessageFailure::Codec)?
-                    .decode(cx, &text)
+                    .decode_value(cx, value)
                     .map_err(|cause| MessageFailure::schema(type_id, cause))?;
                 let typed = adapter::extract(decoded)
                     .map_err(|cause| MessageFailure::schema(type_id, cause))?;
+                let origins = adapter::origins_for(type_id).map_err(|cause| {
+                    MessageFailure::Adapter(crate::AdapterInitializationFailure::from_load(cause))
+                })?;
                 Ok(StreamMessage::Message {
                     variant,
                     value: typed,
-                    sequence,
-                    origins: adapter::origins_for(type_id),
+                    origins,
                     original_type,
                 })
             }
-            None => Err(failure(OPERATION, "frame_header", "missing_type", None).into()),
+            None => Err(MessageFailure::Structural(failure(
+                OPERATION,
+                "frame_header",
+                "missing_type",
+                None,
+            ))),
         }
     }
 }
@@ -512,19 +622,31 @@ mod tests {
         ];
         let library = crate::initialize_adapter().unwrap();
         let subscription = library.subscription(OPERATION).unwrap();
-        let descriptor = adapter::type_descriptor(&subscription.message.type_id).unwrap();
+        let descriptor = adapter::type_descriptor(&subscription.message.type_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(descriptor.wire_tags.len(), messages.len());
         let cx = crate::initialize_lexicon().unwrap();
         for (variant, value) in messages {
             let bytes = frame_bytes(1, Some(variant), &cbor(&value));
             let actual = decode_message(&decode_frame(&bytes).unwrap()).unwrap();
+            assert_eq!(
+                actual.seq(),
+                match variant {
+                    "#commit" => Some(1),
+                    "#sync" => Some(2),
+                    "#identity" => Some(3),
+                    "#account" => Some(4),
+                    "#info" => None,
+                    _ => unreachable!(),
+                }
+            );
             match &actual {
                 StreamMessage::Message {
                     variant: actual_variant,
                     value: typed,
                     origins,
                     original_type,
-                    ..
                 } => {
                     assert_eq!(*actual_variant, variant);
                     assert!(!origins.is_empty());
@@ -574,7 +696,8 @@ mod tests {
                 other => panic!("expected message, got {other:?}"),
             }
             assert_eq!(
-                serde_json::from_str::<Value>(&actual.to_normalized_json(cx).unwrap()).unwrap(),
+                serde_json::from_str::<serde_json::Value>(&actual.to_normalized_json(cx).unwrap())
+                    .unwrap(),
                 json!({
                     "kind": "message",
                     "variant": variant,
@@ -594,9 +717,82 @@ mod tests {
         ]));
         let bounds_frame = frame_bytes(1, Some("#info"), &bounds_payload);
         let bounds_message = decode_message(&decode_frame(&bounds_frame).unwrap()).unwrap();
+        if let StreamMessage::Message {
+            value: SubscribeReposMessage::com_atproto_sync_subscribeRepos_info(ref info),
+            ..
+        } = bounds_message
+        {
+            assert!(info.extras.contains(&(
+                "max".to_owned(),
+                rt::Nullable::Value(JsonValue::Int(rt::Integer::from_i64(i64::MAX))),
+            )));
+            assert!(info.extras.contains(&(
+                "min".to_owned(),
+                rt::Nullable::Value(JsonValue::Int(rt::Integer::from_i64(i64::MIN))),
+            )));
+        } else {
+            panic!("expected info variant");
+        }
         let bounds_json = bounds_message.to_normalized_json(cx).unwrap();
-        assert!(bounds_json.contains("9223372036854775807"));
-        assert!(bounds_json.contains("-9223372036854775808"));
+        let parsed_bounds = necoherence::exact_json::parse_json_text(&bounds_json).unwrap();
+        let JsonValue::Obj(ref outer) = parsed_bounds else {
+            panic!("normalized output must be an object");
+        };
+        let Some((_, JsonValue::Obj(ref inner))) = outer.iter().find(|(k, _)| k == "value") else {
+            panic!("normalized output must contain value object");
+        };
+        assert_eq!(
+            inner.iter().find(|(k, _)| k == "max").map(|(_, v)| v),
+            Some(&JsonValue::Int(rt::Integer::from_i64(i64::MAX)))
+        );
+        assert_eq!(
+            inner.iter().find(|(k, _)| k == "min").map(|(_, v)| v),
+            Some(&JsonValue::Int(rt::Integer::from_i64(i64::MIN)))
+        );
+    }
+
+    #[test]
+    fn stream_rejects_non_string_dollar_type_before_rewrite() {
+        for bad_type in [
+            DrislValue::Integer(42),
+            DrislValue::Null,
+            DrislValue::Boolean(true),
+            DrislValue::List(vec![]),
+            DrislValue::Map(vec![]),
+        ] {
+            let payload = cbor(&DrislValue::Map(vec![
+                ("$type", bad_type),
+                ("name", DrislValue::String("OutdatedCursor")),
+            ]));
+            let bytes = frame_bytes(1, Some("#info"), &payload);
+            let error = decode_message(&decode_frame(&bytes).unwrap()).unwrap_err();
+            match error {
+                MessageFailure::SchemaFailure {
+                    ref path,
+                    ref type_id,
+                    ..
+                } => {
+                    assert_eq!(path, "/$type");
+                    assert_eq!(
+                        *type_id,
+                        crate::initialize_adapter()
+                            .unwrap()
+                            .subscription(OPERATION)
+                            .unwrap()
+                            .message
+                            .type_id
+                    );
+                }
+                other => panic!("expected schema failure at /$type, got {other:?}"),
+            }
+            assert_eq!(
+                error.to_normalized_json(),
+                rt::decode_json(
+                    r#"{"kind":"failure","operation":"com.atproto.sync.subscribeRepos","phase":"message","condition":"schema_violation","offset":null,"path":"/$type"}"#
+                )
+                .unwrap()
+            );
+        }
     }
 
     fn decode_message<'a>(frame: &RawStreamFrame<'a>) -> Result<StreamMessage<'a>, MessageFailure> {
@@ -633,7 +829,7 @@ mod tests {
         let frame = decode_frame(&bytes).unwrap();
         assert_eq!(frame.payload, payload);
         assert_eq!(
-            serde_json::from_str::<Value>(&frame.to_normalized_json()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&frame.to_normalized_json()).unwrap(),
             json!({"kind":"frame","op":1,"t":"#info","payload":hex(payload)})
         );
         let cx = crate::initialize_lexicon().unwrap();
@@ -652,7 +848,8 @@ mod tests {
             other => panic!("expected info message, got {other:?}"),
         }
         assert_eq!(
-            serde_json::from_str::<Value>(&actual.to_normalized_json(cx).unwrap()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&actual.to_normalized_json(cx).unwrap())
+                .unwrap(),
             json!({
                 "kind": "message",
                 "variant": "#info",
@@ -675,7 +872,10 @@ mod tests {
             } if tag == "custom.original#tag"
         ));
         assert_eq!(
-            serde_json::from_str::<Value>(&tagged_message.to_normalized_json(cx).unwrap()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(
+                &tagged_message.to_normalized_json(cx).unwrap()
+            )
+            .unwrap(),
             json!({
                 "kind": "message",
                 "variant": "#info",
@@ -831,17 +1031,17 @@ mod tests {
             (&[0xa0][..], ValueCondition::MissingRequired),
             (
                 &[0xa1, 0x64, b'n', b'a', b'm', b'e', 1][..],
-                ValueCondition::WrongValueKind("string".to_owned()),
+                ValueCondition::WrongValueKind(necoherence::semantic_types::ExpectedKind::String),
             ),
         ] {
             let bytes = frame_bytes(1, Some("#info"), payload);
             let error = decode_message(&decode_frame(&bytes).unwrap()).unwrap_err();
             assert_eq!(
                 error.to_normalized_json(),
-                json!({
-                    "kind":"failure", "operation":OPERATION, "phase":"message",
-                    "condition":"schema_violation", "offset":null, "path":"/name",
-                })
+                rt::decode_json(
+                    r#"{"kind":"failure","operation":"com.atproto.sync.subscribeRepos","phase":"message","condition":"schema_violation","offset":null,"path":"/name"}"#
+                )
+                .unwrap()
             );
             match error {
                 MessageFailure::SchemaFailure {
@@ -849,14 +1049,14 @@ mod tests {
                     type_id,
                     source_evidence,
                     cause:
-                        RuntimeFailure::Validation(
+                        crate::adapter::AdapterRuntimeFailure::Runtime(RuntimeFailure::Validation(
                             necoherence::semantic_validation::ValidationFailure::Value(failure),
-                        ),
+                        )),
                 } => {
                     assert_eq!(path, "/name");
                     assert_eq!(failure.condition, expected);
                     assert_eq!(
-                        type_id,
+                        *type_id,
                         crate::initialize_adapter()
                             .unwrap()
                             .subscription(OPERATION)
@@ -875,6 +1075,147 @@ mod tests {
                 }
                 error => panic!("expected schema failure, got {error:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn stream_normalizes_valid_bytes_and_rejects_invalid_bytes() {
+        use necoherence::semantic_codegen_runtime::{BytesCodecCondition, BytesCodecFailure};
+        use std::error::Error;
+
+        let cx = crate::initialize_lexicon().unwrap();
+        let mut padded = JsonValue::Obj(vec![(
+            "blocks".to_owned(),
+            JsonValue::Obj(vec![(
+                "$bytes".to_owned(),
+                JsonValue::Str("AQ==".to_owned()),
+            )]),
+        )]);
+        normalize_bytes_wire(&mut padded).unwrap();
+        assert_eq!(
+            padded,
+            JsonValue::Obj(vec![(
+                "blocks".to_owned(),
+                JsonValue::Obj(vec![("$bytes".to_owned(), JsonValue::Str("AQ".to_owned()))]),
+            )])
+        );
+
+        for (invalid, expected) in [
+            (
+                "-_8=",
+                BytesCodecCondition::InvalidCharacter {
+                    offset: 0,
+                    byte: b'-',
+                },
+            ),
+            (
+                "AQ=",
+                BytesCodecCondition::PaddingCount {
+                    expected: 2,
+                    found: 1,
+                },
+            ),
+            (
+                "AQ===",
+                BytesCodecCondition::PaddingCount {
+                    expected: 2,
+                    found: 3,
+                },
+            ),
+            ("AQ=ID", BytesCodecCondition::PaddingPosition { offset: 2 }),
+            ("A", BytesCodecCondition::InvalidLength),
+            ("AR", BytesCodecCondition::NonZeroPaddingBits { offset: 1 }),
+            (
+                "AR==",
+                BytesCodecCondition::NonZeroPaddingBits { offset: 1 },
+            ),
+        ] {
+            let bytes_obj = JsonValue::Obj(vec![(
+                "$bytes".to_owned(),
+                JsonValue::Str(invalid.to_owned()),
+            )]);
+            let mut wire = JsonValue::Obj(vec![("x".to_owned(), bytes_obj.clone())]);
+            let err = normalize_bytes_wire(&mut wire).unwrap_err();
+            assert_eq!(err.to_string(), "invalid $bytes");
+            match &err {
+                crate::adapter::AdapterRuntimeFailure::Bytes {
+                    operand_path,
+                    source,
+                } => {
+                    assert_eq!(operand_path, &vec!["x".to_owned(), "$bytes".to_owned()]);
+                    assert_eq!(source.condition, expected, "invalid={invalid}");
+                }
+                other => panic!("expected Bytes failure, got {other:?}"),
+            }
+            assert_eq!(
+                err.source()
+                    .and_then(|source| source.downcast_ref::<BytesCodecFailure>())
+                    .map(|cause| &cause.condition),
+                Some(&expected),
+                "invalid={invalid}"
+            );
+
+            let msg = StreamMessage::Message {
+                variant: "#info",
+                value: SubscribeReposMessage::com_atproto_sync_subscribeRepos_info(
+                    crate::lexicon::com_atproto_sync_subscribeRepos__defs_main_message_schema__variant_com_atproto_sync_subscribeRepos_info {
+                        _type: "com.atproto.sync.subscribeRepos#info".to_owned(),
+                        message: None,
+                        name: "v".to_owned(),
+                        extras: vec![("x".to_owned(), rt::Nullable::Value(bytes_obj.clone()))],
+                    },
+                ),
+                origins: Vec::new(),
+                original_type: None,
+            };
+            let msg_err = msg.to_normalized_json(cx).unwrap_err();
+            assert_eq!(msg_err.to_string(), "invalid $bytes");
+            match &msg_err {
+                crate::adapter::AdapterRuntimeFailure::Bytes { operand_path, .. } => {
+                    assert_eq!(operand_path, &vec!["x".to_owned(), "$bytes".to_owned()]);
+                }
+                other => panic!("expected Bytes failure, got {other:?}"),
+            }
+            assert_eq!(
+                msg_err
+                    .source()
+                    .and_then(|source| source.downcast_ref::<BytesCodecFailure>())
+                    .map(|cause| &cause.condition),
+                Some(&expected),
+                "invalid={invalid}"
+            );
+
+            let nested_msg = StreamMessage::Message {
+                variant: "#info",
+                value: SubscribeReposMessage::com_atproto_sync_subscribeRepos_info(
+                    crate::lexicon::com_atproto_sync_subscribeRepos__defs_main_message_schema__variant_com_atproto_sync_subscribeRepos_info {
+                        _type: "com.atproto.sync.subscribeRepos#info".to_owned(),
+                        message: None,
+                        name: "v".to_owned(),
+                        extras: vec![("items".to_owned(), rt::Nullable::Value(JsonValue::Arr(vec![bytes_obj])))],
+                    },
+                ),
+                origins: Vec::new(),
+                original_type: None,
+            };
+            let nested_err = nested_msg.to_normalized_json(cx).unwrap_err();
+            match &nested_err {
+                crate::adapter::AdapterRuntimeFailure::Bytes { operand_path, .. } => {
+                    assert_eq!(
+                        operand_path,
+                        &vec!["items".to_owned(), "0".to_owned(), "$bytes".to_owned()]
+                    );
+                }
+                other => panic!("expected Bytes failure, got {other:?}"),
+            }
+            assert_eq!(
+                nested_err
+                    .source()
+                    .and_then(|source| source.downcast_ref::<BytesCodecFailure>())
+                    .map(|cause| &cause.condition),
+                Some(&expected),
+                "invalid={invalid}"
+            );
         }
     }
 }

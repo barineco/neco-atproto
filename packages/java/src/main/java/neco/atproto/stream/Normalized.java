@@ -1,11 +1,40 @@
 package neco.atproto.stream;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import neco.atproto.adapter.Adapter;
+import necoherence.semantic.SemanticTypes;
+import necoherence.semantic.SemanticValues;
+import necoherence.semantic.SemanticValues.ArrayValue;
+import necoherence.semantic.SemanticValues.Member;
+import necoherence.semantic.SemanticValues.ObjectValue;
+import necoherence.semantic.SemanticValues.StringValue;
+import necoherence.semantic.SemanticValues.ValueRejection;
+import necoherence.semantic.SemanticValues.WireValue;
 
 public final class Normalized {
     private Normalized() {}
+
+    static final SemanticTypes.BytesPolicy ATPROTO_BYTES_POLICY = new SemanticTypes.BytesPolicy(
+            new SemanticTypes.ProfileRef(
+                    "atproto-data-model",
+                    "1",
+                    "fd9932c6520dec75975131d25ad0d5624c4f8979e035ee15eee9381008c95af2"),
+            true,
+            SemanticTypes.BytesAlphabet.STANDARD,
+            true,
+            Optional.of("binary"));
+
+    static String encodeBytes(ByteString value) {
+        return SemanticValues.base64Encode(
+                ATPROTO_BYTES_POLICY,
+                Arrays.copyOfRange(value.source(), value.offset(), value.offset() + value.size()));
+    }
 
     public static String toJson(DecodeResult<?> result) {
         StringBuilder out = new StringBuilder();
@@ -30,7 +59,9 @@ public final class Normalized {
             return out.append('}').toString();
         }
         if (result instanceof Stream.SchemaViolation rejected) {
-            StringBuilder out = new StringBuilder("{\"kind\":\"failure\",\"operation\":\"com.atproto.sync.subscribeRepos\",\"phase\":\"message\",\"condition\":\"schema_violation\",\"offset\":null,\"path\":");
+            StringBuilder out = new StringBuilder("{\"kind\":\"failure\",\"operation\":");
+            text(out, rejected.operation());
+            out.append(",\"phase\":\"message\",\"condition\":\"schema_violation\",\"offset\":null,\"path\":");
             text(out, rejected.pointer());
             return out.append('}').toString();
         }
@@ -64,8 +95,15 @@ public final class Normalized {
             out.append(",\"payload\":"); text(out, frame.payload().hex());
             out.append('}');
         } else if (value instanceof Stream.Event event) {
+            WireValue wireValue;
+            try {
+                wireValue = event.typedValue().wire(Adapter.LEXICON_RUNTIME);
+            } catch (ValueRejection rejected) {
+                throw new IllegalStateException("validated stream event failed wire conversion", rejected);
+            }
+            WireValue restored = normalizeBytesWire(restoreOriginalType(wireValue, event.originalType()));
             out.append("{\"kind\":\"message\",\"variant\":"); text(out, event.variant());
-            out.append(",\"value\":"); appendValue(out, event.value());
+            out.append(",\"value\":").append(SemanticValues.encodeWire(restored));
             out.append('}');
         } else if (value instanceof Stream.Error error) {
             out.append("{\"kind\":\"error\",\"error\":"); text(out, error.error());
@@ -77,6 +115,48 @@ public final class Normalized {
         } else if (value instanceof Drisl.Value drisl) appendValue(out, drisl);
         else throw new IllegalArgumentException("Unsupported normalized value type");
         return out.toString();
+    }
+
+    private static WireValue restoreOriginalType(WireValue value, String originalType) {
+        if (!(value instanceof ObjectValue object)) {
+            return value;
+        }
+        List<Member> members = new ArrayList<>(object.members().size());
+        if (originalType != null) {
+            members.add(new Member("$type", new StringValue(originalType)));
+        }
+        for (Member member : object.members()) {
+            if (!member.key().equals("$type")) {
+                members.add(member);
+            }
+        }
+        return new ObjectValue(members);
+    }
+
+    static WireValue normalizeBytesWire(WireValue value) {
+        if (value instanceof ObjectValue object) {
+            if (object.members().size() == 1
+                    && object.members().getFirst().key().equals("$bytes")
+                    && object.members().getFirst().value() instanceof StringValue encoded) {
+                byte[] decoded = SemanticValues.base64Decode(ATPROTO_BYTES_POLICY, encoded.value());
+                return new ObjectValue(List.of(new Member(
+                        "$bytes",
+                        new StringValue(SemanticValues.base64Encode(ATPROTO_BYTES_POLICY, decoded)))));
+            }
+            List<Member> members = new ArrayList<>(object.members().size());
+            for (Member member : object.members()) {
+                members.add(new Member(member.key(), normalizeBytesWire(member.value())));
+            }
+            return new ObjectValue(members);
+        }
+        if (value instanceof ArrayValue array) {
+            List<WireValue> items = new ArrayList<>(array.items().size());
+            for (WireValue item : array.items()) {
+                items.add(normalizeBytesWire(item));
+            }
+            return new ArrayValue(items);
+        }
+        return value;
     }
 
     public static String dataModelJson(Drisl.Value value) {
@@ -103,7 +183,7 @@ public final class Normalized {
                 case Drisl.FloatValue floating -> out.append(floating.value());
                 case Drisl.StringValue string -> text(out, string.value());
                 case Drisl.BytesValue bytes -> {
-                    out.append("{\"$bytes\":"); text(out, bytes.value().base64()); out.append('}');
+                    out.append("{\"$bytes\":"); text(out, encodeBytes(bytes.value())); out.append('}');
                 }
                 case Drisl.LinkValue link -> {
                     out.append("{\"$link\":"); text(out, link.value().cidText()); out.append('}');

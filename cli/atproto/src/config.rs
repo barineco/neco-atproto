@@ -71,14 +71,14 @@ pub fn execute(invocation: ConfigInvocation) -> Result<String, CliFailure> {
             Ok(text)
         }
         ConfigInvocation::Get { key } => {
-            let item = setting(&key)?;
+            let item = setting(&key).map_err(CliFailure::Config)?;
             let settings = load(&path()?)?;
             let (value, source) = display_value(&settings, item);
             Ok(format!("{key}={value} source={source}\n"))
         }
         ConfigInvocation::Set { key, value } => {
-            let item = setting(&key)?;
-            let stored = normalize_value(item, &value)?;
+            let item = setting(&key).map_err(CliFailure::Config)?;
+            let stored = normalize_value(item, &value).map_err(CliFailure::Config)?;
             let path = path()?;
             let mut settings = load(&path)?;
             let rendered = render_stored(&stored);
@@ -87,7 +87,7 @@ pub fn execute(invocation: ConfigInvocation) -> Result<String, CliFailure> {
             Ok(format!("{key}={rendered} source=file\n"))
         }
         ConfigInvocation::Unset { key } => {
-            let item = setting(&key)?;
+            let item = setting(&key).map_err(CliFailure::Config)?;
             let path = path()?;
             let mut settings = load(&path)?;
             if settings.remove(&key).is_some() {
@@ -99,7 +99,7 @@ pub fn execute(invocation: ConfigInvocation) -> Result<String, CliFailure> {
 }
 
 pub fn get(key: &str) -> Result<String, CliFailure> {
-    let item = setting(key)?;
+    let item = setting(key).map_err(CliFailure::Config)?;
     let settings = load(&path()?)?;
     Ok(display_value(&settings, item).0)
 }
@@ -158,11 +158,11 @@ fn normalize_file_entry(path: &Path, item: &Setting, value: &Value) -> Result<Va
             let text = value
                 .as_str()
                 .ok_or_else(|| invalid_file(path, format!("{} must be a string", item.key)))?;
-            Ok(normalize_value(item, text)?)
+            normalize_value(item, text).map_err(CliFailure::Config)
         }
         SettingKind::Bool => match value {
             Value::Bool(flag) => Ok(Value::Bool(*flag)),
-            Value::String(text) => Ok(normalize_value(item, text)?),
+            Value::String(text) => normalize_value(item, text).map_err(CliFailure::Config),
             _ => Err(invalid_file(
                 path,
                 format!("{} must be a boolean", item.key),
@@ -217,11 +217,10 @@ fn save(path: &Path, settings: Map<String, Value>) -> Result<(), CliFailure> {
 }
 
 fn invalid_file(path: &Path, detail: String) -> CliFailure {
-    ConfigFailure::InvalidFile {
+    CliFailure::Config(ConfigFailure::InvalidFile {
         path: path.to_owned(),
         detail,
-    }
-    .into()
+    })
 }
 
 fn io_failure(operation: &'static str, target: &Path, error: io::Error) -> CliFailure {

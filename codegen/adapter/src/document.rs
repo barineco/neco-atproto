@@ -8,7 +8,7 @@ use necoherence::{
     semantic_types::{Origin, SourceIdentity},
     type_signatures::ValueSemanticProfile,
 };
-use num_bigint::{BigInt, Sign};
+use num_bigint::BigInt;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -206,11 +206,15 @@ pub(crate) fn opt_bool(value: &ExactJson, key: &str, path: &str) -> Result<Optio
         })
         .transpose()
 }
-pub(crate) fn opt_int(value: &ExactJson, key: &str, path: &str) -> Result<Option<BigInt>> {
+pub(crate) fn opt_int(
+    value: &ExactJson,
+    key: &str,
+    path: &str,
+) -> Result<Option<necoherence::Integer>> {
     value
         .get(key)
         .map(|v| {
-            v.integer().cloned().ok_or_else(|| {
+            v.integer().map(json::to_neco_integer).ok_or_else(|| {
                 fail(
                     &child_pointer(path, key),
                     Condition::AttributeType,
@@ -224,24 +228,17 @@ pub(crate) fn opt_nat(
     value: &ExactJson,
     key: &str,
     path: &str,
-) -> Result<Option<num_bigint::BigUint>> {
+) -> Result<Option<necoherence::Natural>> {
     opt_int(value, key, path)?
         .map(|n| {
-            if n.sign() == Sign::Minus {
-                Err(fail(
+            necoherence::Natural::try_from_integer(&n).map_err(|err| {
+                fail(
                     &child_pointer(path, key),
                     Condition::InvalidConstraintRange,
                     "expected nonnegative integer",
-                ))
-            } else {
-                n.to_biguint().ok_or_else(|| {
-                    fail(
-                        &child_pointer(path, key),
-                        Condition::InvalidConstraintRange,
-                        "expected nonnegative integer",
-                    )
-                })
-            }
+                )
+                .with_source(err)
+            })
         })
         .transpose()
 }
@@ -269,7 +266,11 @@ pub(crate) fn opt_strings(value: &ExactJson, key: &str, path: &str) -> Result<Op
         })
         .transpose()
 }
-pub(crate) fn opt_ints(value: &ExactJson, key: &str, path: &str) -> Result<Option<Vec<BigInt>>> {
+pub(crate) fn opt_ints(
+    value: &ExactJson,
+    key: &str,
+    path: &str,
+) -> Result<Option<Vec<necoherence::Integer>>> {
     value
         .get(key)
         .map(|v| {
@@ -281,7 +282,7 @@ pub(crate) fn opt_ints(value: &ExactJson, key: &str, path: &str) -> Result<Optio
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
-                    v.integer().cloned().ok_or_else(|| {
+                    v.integer().map(json::to_neco_integer).ok_or_else(|| {
                         fail(
                             &child_pointer(&pointer, &i.to_string()),
                             Condition::AttributeType,
@@ -586,7 +587,7 @@ impl Validator<'_> {
                 opt_strings(value, "knownValues", path)?;
                 for key in ["const", "default"] {
                     if let Some(string) = opt_text(value, key, path)? {
-                        let size = num_bigint::BigUint::from(string.len());
+                        let size = necoherence::Natural::from(string.len());
                         if opt_nat(value, "minLength", path)?.is_some_and(|m| size < m)
                             || opt_nat(value, "maxLength", path)?.is_some_and(|m| size > m)
                             || enumeration.as_ref().is_some_and(|e| !e.contains(&string))
@@ -616,7 +617,7 @@ impl Validator<'_> {
                             }
                         }
                         if let Some(rules) = &self.profile.grapheme_rules {
-                            let count = num_bigint::BigUint::from(
+                            let count = necoherence::Natural::from(
                                 necoherence::semantic_validation::grapheme_count(rules, &string),
                             );
                             if opt_nat(value, "minGraphemes", path)?.is_some_and(|m| count < m)
@@ -1134,4 +1135,31 @@ pub(crate) fn parse_documents_with_policy(
     documents.sort_by(|a, b| a.id.cmp(&b.id));
     policy.check_used(&documents)?;
     Ok(documents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{content_digest, parse_document, SourceDocument};
+    use crate::failure::Condition;
+    use std::error::Error;
+
+    #[test]
+    fn identity_nsid_failure_names_condition() {
+        let profile = necoherence::semantic_exchange::decode_value_profile(include_str!(
+            "../../inputs/profile/atproto-data-model/profile.json"
+        ))
+        .unwrap();
+        let bytes = br#"{"lexicon":1,"id":"not_an_nsid","defs":{}}"#.to_vec();
+        let document = SourceDocument {
+            repository: "example/lexicons".to_owned(),
+            revision: "rev1".to_owned(),
+            path: "invalid.json".to_owned(),
+            content_digest: content_digest(&bytes),
+            expected_identity: "not_an_nsid".to_owned(),
+            bytes,
+        };
+        let error = parse_document(&document, &profile).unwrap_err();
+        assert!(error.source().is_none());
+        assert_eq!(error.condition, Condition::InvalidIdentity);
+    }
 }

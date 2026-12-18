@@ -1,4 +1,25 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectCommand {
+    Serve,
+    CreateAccount,
+    Repl,
+    Completions,
+    Version,
+    Help,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplCommand {
+    Serve,
+    CreateAccount,
+    Version,
+    Help,
+    Status,
+    Stop,
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Serve,
     CreateAccount,
@@ -104,6 +125,45 @@ pub fn find(name: &str) -> Option<CommandDeclaration> {
             || (item.command == Command::Help && matches!(name, "--help" | "-h"))
             || (item.command == Command::Version && matches!(name, "--version" | "-V"))
             || (item.command == Command::Exit && name == "quit")
+    })
+}
+pub fn find_direct(name: &str) -> Option<DirectCommand> {
+    find(name).and_then(|item| match item.command {
+        Command::Serve if item.direct => Some(DirectCommand::Serve),
+        Command::CreateAccount if item.direct => Some(DirectCommand::CreateAccount),
+        Command::Repl if item.direct => Some(DirectCommand::Repl),
+        Command::Completions if item.direct => Some(DirectCommand::Completions),
+        Command::Version if item.direct => Some(DirectCommand::Version),
+        Command::Help if item.direct => Some(DirectCommand::Help),
+        Command::Serve
+        | Command::CreateAccount
+        | Command::Repl
+        | Command::Completions
+        | Command::Version
+        | Command::Help
+        | Command::Status
+        | Command::Stop
+        | Command::Exit => None,
+    })
+}
+pub fn find_repl(name: &str) -> Option<ReplCommand> {
+    find(name).and_then(|item| match item.command {
+        Command::Serve if item.repl => Some(ReplCommand::Serve),
+        Command::CreateAccount if item.repl => Some(ReplCommand::CreateAccount),
+        Command::Version if item.repl => Some(ReplCommand::Version),
+        Command::Help if item.repl => Some(ReplCommand::Help),
+        Command::Status if item.repl => Some(ReplCommand::Status),
+        Command::Stop if item.repl => Some(ReplCommand::Stop),
+        Command::Exit if item.repl => Some(ReplCommand::Exit),
+        Command::Serve
+        | Command::CreateAccount
+        | Command::Version
+        | Command::Help
+        | Command::Status
+        | Command::Stop
+        | Command::Exit
+        | Command::Repl
+        | Command::Completions => None,
     })
 }
 pub fn option_names() -> impl Iterator<Item = &'static str> {

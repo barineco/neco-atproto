@@ -1,3 +1,4 @@
+import gleam/option.{type Option}
 import neco_atproto/adapter
 import neco_atproto/car
 import neco_atproto/drisl
@@ -73,6 +74,9 @@ pub type WireOperation =
 
 pub type WireFailure =
   wire.WireFailure
+
+pub type ResponseKind =
+  wire.ResponseKind
 
 pub type WireBody =
   wire.Body
@@ -199,6 +203,10 @@ pub fn normalize_frame(value: RawStreamFrame) -> json.JsonValue {
   stream.normalize_frame(value)
 }
 
+pub fn stream_message_seq(value: StreamMessage) -> Option(Int) {
+  stream.seq(value)
+}
+
 pub fn normalize_message(
   context: WireContext,
   value: StreamMessage,
@@ -261,6 +269,23 @@ pub fn decode_output(
   body: BitArray,
 ) -> Result(WireBody, WireFailure) {
   wire.decode_output(operation, content_type, body)
+}
+
+pub fn decode_output_typed(
+  operation: WireOperation,
+  content_type: String,
+  body: BitArray,
+  from_value: wire.TypedDecoder(a),
+) -> Result(a, WireFailure) {
+  wire.decode_output_typed(operation, content_type, body, from_value)
+}
+
+pub fn wire_response_kind(failure: WireFailure) -> Option(ResponseKind) {
+  wire.response_kind(failure)
+}
+
+pub fn wire_response_kind_to_string(kind: ResponseKind) -> String {
+  wire.response_kind_to_string(kind)
 }
 
 pub fn decode_xrpc_error(

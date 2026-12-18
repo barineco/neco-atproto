@@ -2,14 +2,24 @@ package neco.atproto.stream;
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import neco.atproto.adapter.Adapter;
 import neco.atproto.lexicon.Lexicon;
 import neco.atproto.wire.ValuePath;
 import necoherence.semantic.SemanticValues;
+import necoherence.semantic.SemanticValues.ArrayValue;
+import necoherence.semantic.SemanticValues.BooleanValue;
+import necoherence.semantic.SemanticValues.DecimalValue;
+import necoherence.semantic.SemanticValues.IntegerValue;
+import necoherence.semantic.SemanticValues.Member;
+import necoherence.semantic.SemanticValues.NullValue;
+import necoherence.semantic.SemanticValues.ObjectValue;
+import necoherence.semantic.SemanticValues.StringValue;
 import necoherence.semantic.SemanticValues.ValueRejection;
+import necoherence.semantic.SemanticValues.WireValue;
 
 public final class Stream {
     private Stream() {}
@@ -18,8 +28,8 @@ public final class Stream {
     public sealed interface Message permits Event, Error, Ignored {}
     public record Event(
             String variant,
-            Drisl.ObjectValue value,
             String typeId,
+            String originalType,
             Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchema typedValue) implements Message {}
     public record Error(String error, String message) implements Message {}
     public record Ignored(BigInteger op, String t) implements Message {}
@@ -27,13 +37,27 @@ public final class Stream {
     public record MessageSuccess(Message value) implements MessageResult {}
     public record StructuralFailure(DecodeFailure<?> failure) implements MessageResult {}
     public record CodecUnavailable(String typeId, Adapter.CodecLookup lookup) implements MessageResult {}
-    public record SchemaViolation(List<String> path, String condition, ValueRejection generatedFailure) implements MessageResult {
+    public record SchemaViolation(String operation, String typeId, List<String> path, String condition, ValueRejection generatedFailure) implements MessageResult {
         public SchemaViolation { path = List.copyOf(path); }
+        public SchemaViolation(List<String> path, String condition, ValueRejection generatedFailure) {
+            this(Binary.STREAM_OPERATION, "", path, condition, generatedFailure);
+        }
         public String pointer() {
             StringBuilder result = new StringBuilder();
             for (String step : path) result.append('/').append(step.replace("~", "~0").replace("/", "~1"));
             return result.toString();
         }
+    }
+
+    public static BigInteger messageSeq(Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchema message) {
+        return switch (message) {
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch0 account -> account.value().seq();
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch1 commit -> commit.value().seq();
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch2 identity -> identity.value().seq();
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch3 info -> null;
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch4 sync -> sync.value().seq();
+            case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch5 other -> null;
+        };
     }
 
     public static DecodeResult<RawStreamFrame> decodeFrame(byte[] bytes) {
@@ -63,7 +87,6 @@ public final class Stream {
 
     public static MessageResult decodeMessage(RawStreamFrame frame) {
         boolean error = frame.op().equals(ERROR_OP);
-        Adapter.ValueCodec messageCodec = null;
         String typeId = null;
         if (!error) {
             if (!frame.op().equals(BigInteger.ONE) || frame.t() == null)
@@ -72,7 +95,6 @@ public final class Stream {
             typeId = declaration.message().typeId();
             Adapter.CodecLookup lookup = Adapter.codec(typeId);
             if (!(lookup instanceof Adapter.ValueCodec codec)) return new CodecUnavailable(typeId, lookup);
-            messageCodec = codec;
             if (!codec.descriptor().wire_tags().contains(Binary.STREAM_OPERATION + frame.t()))
                 return new MessageSuccess(new Ignored(frame.op(), frame.t()));
         }
@@ -91,15 +113,45 @@ public final class Stream {
         if (!(decoded.value() instanceof Drisl.ObjectValue payload))
             return new StructuralFailure(failure("message", "invalid_payload", null));
         if (!error) {
-            LinkedHashMap<String, Drisl.Value> tagged = new LinkedHashMap<>(payload.value());
-            tagged.put("$type", new Drisl.StringValue(Binary.STREAM_OPERATION + frame.t()));
+            String originalType = null;
+            boolean nonStringType = false;
+            Drisl.Value rawType = payload.value().get("$type");
+            if (rawType instanceof Drisl.StringValue typeStr) {
+                originalType = typeStr.value();
+            } else if (rawType != null) {
+                nonStringType = true;
+            }
+            List<Member> members = new ArrayList<>(payload.value().size() + 1);
+            if (!nonStringType) {
+                members.add(new Member("$type", new StringValue(Binary.STREAM_OPERATION + frame.t())));
+            }
+            for (Map.Entry<String, Drisl.Value> entry : payload.value().entrySet()) {
+                if (!nonStringType && entry.getKey().equals("$type")) {
+                    continue;
+                }
+                members.add(new Member(entry.getKey(), toWireValue(entry.getValue())));
+            }
+            ObjectValue taggedWire = new ObjectValue(members);
             try {
-                Object decodedMessage = messageCodec.decode(Normalized.dataModelJson(new Drisl.ObjectValue(tagged)));
-                if (!(decodedMessage instanceof Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchema typed))
-                    return new StructuralFailure(failure("message", "invalid_payload", null));
-                return new MessageSuccess(new Event(frame.t(), payload, typeId, typed));
+                Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchema decodedMessage =
+                        Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchema.fromWire(
+                                Adapter.LEXICON_RUNTIME, taggedWire);
+                Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchema verified = switch (decodedMessage) {
+                    case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch0 account -> account;
+                    case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch1 commit -> commit;
+                    case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch2 identity -> identity;
+                    case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch3 info -> info;
+                    case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch4 sync -> sync;
+                    case Lexicon.TypeComAtprotoSyncSubscribeReposDefsMainMessageSchemaBranch5 other -> other;
+                };
+                return new MessageSuccess(new Event(frame.t(), typeId, originalType, verified));
             } catch (ValueRejection rejected) {
-                return new SchemaViolation(ValuePath.components(rejected.path()), SemanticValues.valueConditionTag(rejected.condition()), rejected);
+                return new SchemaViolation(
+                        Binary.STREAM_OPERATION,
+                        typeId,
+                        ValuePath.components(rejected.path()),
+                        SemanticValues.valueConditionTag(rejected.condition()),
+                        rejected);
             }
         }
         Drisl.Value errorValue = payload.value().get("error");
@@ -131,6 +183,32 @@ public final class Stream {
             if (pending.isEmpty()) return null;
             value = pending.peek().next();
         }
+    }
+
+    private static WireValue toWireValue(Drisl.Value value) {
+        return switch (value) {
+            case Drisl.NullValue ignored -> new NullValue();
+            case Drisl.BooleanValue bool -> new BooleanValue(bool.value());
+            case Drisl.IntegerValue integer -> new IntegerValue(integer.value());
+            case Drisl.FloatValue floating -> new DecimalValue(Double.toString(floating.value()));
+            case Drisl.StringValue string -> new StringValue(string.value());
+            case Drisl.BytesValue bytes -> new ObjectValue(List.of(
+                    new Member("$bytes", new StringValue(Normalized.encodeBytes(bytes.value())))));
+            case Drisl.LinkValue link -> new ObjectValue(List.of(
+                    new Member("$link", new StringValue(link.value().cidText()))));
+            case Drisl.ArrayValue array -> {
+                List<WireValue> items = new ArrayList<>(array.value().size());
+                for (Drisl.Value item : array.value()) items.add(toWireValue(item));
+                yield new ArrayValue(items);
+            }
+            case Drisl.ObjectValue object -> {
+                List<Member> members = new ArrayList<>(object.value().size());
+                for (Map.Entry<String, Drisl.Value> entry : object.value().entrySet()) {
+                    members.add(new Member(entry.getKey(), toWireValue(entry.getValue())));
+                }
+                yield new ObjectValue(members);
+            }
+        };
     }
 
     private static <T> DecodeFailure<T> failure(String phase, String condition, Integer offset) {

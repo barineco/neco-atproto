@@ -18,6 +18,35 @@ pub enum SyncError {
         name: String,
         message: Option<String>,
     },
+    DecodeAccess {
+        condition: &'static str,
+        cause: neco_cbor::AccessError,
+    },
+    HeaderAccess {
+        condition: &'static str,
+        cause: neco_cbor::AccessError,
+    },
+    DecodeDid {
+        condition: &'static str,
+        cause: neco_atproto_core::DidError,
+    },
+    DecodeTid {
+        condition: &'static str,
+        cause: neco_atproto_core::TidError,
+    },
+    DecodeDatetime {
+        condition: &'static str,
+        cause: neco_atproto_core::DatetimeError,
+    },
+    DecodeHandle {
+        condition: &'static str,
+        cause: neco_atproto_core::HandleError,
+    },
+    DecodeCid {
+        condition: &'static str,
+        cause: neco_atproto_core::CidError,
+    },
+    EncodeCid(neco_cid::CidError),
 }
 
 impl std::fmt::Display for SyncError {
@@ -41,6 +70,15 @@ impl std::fmt::Display for SyncError {
                 }
                 Ok(())
             }
+            Self::DecodeAccess { condition, cause } | Self::HeaderAccess { condition, cause } => {
+                write!(f, "{condition}: {cause:?}")
+            }
+            Self::DecodeDid { condition, cause } => write!(f, "{condition}: {cause}"),
+            Self::DecodeTid { condition, cause } => write!(f, "{condition}: {cause}"),
+            Self::DecodeDatetime { condition, cause } => write!(f, "{condition}: {cause}"),
+            Self::DecodeHandle { condition, cause } => write!(f, "{condition}: {cause}"),
+            Self::DecodeCid { condition, cause } => write!(f, "{condition}: {cause}"),
+            Self::EncodeCid(cause) => write!(f, "invalid cid multibase string: {cause}"),
         }
     }
 }
@@ -50,6 +88,12 @@ impl std::error::Error for SyncError {
         match self {
             Self::CborDecode(cause) => Some(cause),
             Self::CborEncode(cause) => Some(cause),
+            Self::DecodeDid { cause, .. } => Some(cause),
+            Self::DecodeTid { cause, .. } => Some(cause),
+            Self::DecodeDatetime { cause, .. } => Some(cause),
+            Self::DecodeHandle { cause, .. } => Some(cause),
+            Self::DecodeCid { cause, .. } => Some(cause),
+            Self::EncodeCid(cause) => Some(cause),
             _ => None,
         }
     }
@@ -101,6 +145,7 @@ mod socket_failure {
         Io(io::Error),
         WebSocket(tungstenite::Error),
         Tls(rustls::Error),
+        ServerName(rustls::pki_types::InvalidDnsNameError),
     }
     pub struct WebSocketFailure {
         pub phase: WebSocketPhase,
@@ -194,6 +239,20 @@ mod socket_failure {
             failure.cause = Some(Box::new(OriginalCause::Tls(cause)));
             failure
         }
+        pub(crate) fn server_name(
+            endpoint: &str,
+            cause: rustls::pki_types::InvalidDnsNameError,
+            deadline: Option<Instant>,
+        ) -> Self {
+            let mut failure = Self::new(
+                endpoint,
+                WebSocketPhase::Tls,
+                WebSocketCondition::Endpoint,
+                deadline,
+            );
+            failure.cause = Some(Box::new(OriginalCause::ServerName(cause)));
+            failure
+        }
         pub fn endpoint(&self) -> &str {
             &self.endpoint
         }
@@ -208,6 +267,7 @@ mod socket_failure {
                 OriginalCause::Io(value) => value as &(dyn Error + Send + Sync),
                 OriginalCause::WebSocket(value) => value,
                 OriginalCause::Tls(value) => value,
+                OriginalCause::ServerName(value) => value,
             })
         }
         pub fn io_cause(&self) -> Option<&io::Error> {

@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neco-atproto"
-version = "0.3.1"
+version = "0.4.0"
 description = "AT Protocol Lexicon types, codecs, DRISL/CAR, permission sets, and goal catalog for Python"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
-dependencies = ["necoherence==0.4.0", "necoherence-http-adapter==0.4.0"]
+dependencies = ["necoherence==0.5.0", "necoherence-http-adapter==0.5.0"]
 
 [project.urls]
 Homepage = "https://github.com/barineco/neco-atproto"

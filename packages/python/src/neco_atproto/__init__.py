@@ -1,5 +1,40 @@
 from .network_binding import *
-from .client import AtprotoClient, ClientError, Session
+from .client import (
+    CLIENT_SESSION_FAILURE_KINDS,
+    AtprotoClient,
+    ClientError,
+    ClientSessionFailureKind,
+    RestoreSessionInput,
+    Session,
+)
+from .refresh_exchange import (
+    Accepted,
+    CancelledAfterSend,
+    DeadlineAfterSend,
+    ExchangeOperation,
+    InvalidResponseSchema,
+    MalformedResponseBody,
+    NotSent,
+    NotSentCause,
+    NotSentFailure,
+    OAuthErrorName,
+    RefreshCredential,
+    RefreshExchange,
+    RefreshSessionPayload,
+    Rejected,
+    Rejection,
+    ResponseBodyLimitExceeded,
+    ServerErrorStatus,
+    TimeoutAfterSend,
+    TransportFailed,
+    UnexpectedStatus,
+    Unknown,
+    UnknownCause,
+    UnknownFailure,
+    classify_network_outcome,
+    exchange_delete_session,
+    exchange_refresh_session,
+)
 from .drisl import CidLink, DecodeFailure, DrislValue, SourceEvidence, decode_drisl, normalize_drisl, normalize_failure
 from .car import CarBlock, CarEnvelope, CarLimits, decode_car, normalize_car
 from .stream import (
@@ -42,6 +77,8 @@ from .wire import (
     ErrorSchemaViolation,
     NonJsonFailure,
     OperationValue,
+    ResponseKind,
+    ResponseShape,
     UNIT,
     Unit,
     UnknownErrorResult,

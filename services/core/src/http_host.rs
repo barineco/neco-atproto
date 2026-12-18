@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::context::ServerFailure;
 use neco_server_core::{
     HeaderMap, Method, Request as CoreRequest, Response as CoreResponse, StatusCode,
 };
@@ -74,20 +75,23 @@ impl Request {
         self
     }
 
-    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Result<Self, ServerFailure> {
         let body = body.into();
         if self.inner.request.path == REPOSITORY_IMPORT_PATH {
-            let mut stream = RepositoryImportBody::create().expect("repository import stream file");
+            let mut stream = RepositoryImportBody::create()?;
             stream
                 .file
                 .write_all(&body)
                 .and_then(|_| stream.finish(body.len()))
-                .expect("repository import stream write");
+                .map_err(|source| {
+                    ServerFailure::new("with_body", "repository import body write")
+                        .with_source(source)
+                })?;
             self.inner.extensions.insert(stream);
         } else {
             self.inner.request.body = body;
         }
-        self
+        Ok(self)
     }
 
     pub fn headers(&self) -> &HeaderMap {
@@ -138,10 +142,14 @@ impl RepositoryImportBody {
         self.len == 0
     }
 
-    fn create() -> io::Result<Self> {
+    pub fn create() -> Result<Self, ServerFailure> {
+        Self::create_in(&std::env::temp_dir())
+    }
+
+    pub fn create_in(dir: &std::path::Path) -> Result<Self, ServerFailure> {
         for _ in 0..32 {
             let sequence = IMPORT_BODY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = dir.join(format!(
                 "neco-server-import-{}-{sequence}.car",
                 std::process::id()
             ));
@@ -155,17 +163,29 @@ impl RepositoryImportBody {
             match options.open(&path) {
                 Ok(file) => {
                     let body = Self { file, path, len: 0 };
-                    body.validate_file()?;
+                    body.validate_file().map_err(|source| {
+                        ServerFailure::new("create_in", "repository import body file")
+                            .with_source(source)
+                    })?;
                     return Ok(body);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(
+                        ServerFailure::new("create_in", "repository import body file")
+                            .with_source(error),
+                    )
+                }
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "repository import stream file collision",
-        ))
+        Err(
+            ServerFailure::new("create_in", "repository import body file").with_source(
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "repository import stream file collision",
+                ),
+            ),
+        )
     }
 
     fn validate_file(&self) -> io::Result<()> {
@@ -415,19 +435,67 @@ pub async fn to_bytes(body: Vec<u8>, limit: usize) -> Result<Vec<u8>, BodyLimitE
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionStage {
+    ReadRequest,
+    WriteResponse,
+    UpgradeSession,
+}
+
+impl std::fmt::Display for ConnectionStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadRequest => f.write_str("read request"),
+            Self::WriteResponse => f.write_str("write response"),
+            Self::UpgradeSession => f.write_str("upgrade session"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ConnectionFailure {
+    pub stage: ConnectionStage,
+    pub source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+impl std::fmt::Display for ConnectionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "connection failure during {}: {}",
+            self.stage, self.source
+        )
+    }
+}
+
+impl std::error::Error for ConnectionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+pub type ConnectionFailureSink = Arc<dyn Fn(ConnectionFailure) + Send + Sync>;
+
+pub fn stderr_connection_failure_sink() -> ConnectionFailureSink {
+    Arc::new(|failure| {
+        let _ = writeln!(std::io::stderr().lock(), "connection error: {failure}");
+    })
+}
+
 pub use neco_server_runtime::bind_listener;
 
-pub fn serve<S>(listener: TcpListener, app: App<S>) -> io::Result<()>
+pub fn serve<S>(listener: TcpListener, app: App<S>, sink: ConnectionFailureSink) -> io::Result<()>
 where
     S: Clone + Send + Sync + 'static,
 {
-    serve_until_stopped(listener, app, Arc::new(AtomicBool::new(false)))
+    serve_until_stopped(listener, app, Arc::new(AtomicBool::new(false)), sink)
 }
 
 pub fn serve_until_stopped<S>(
     listener: TcpListener,
     app: App<S>,
     stop_requested: Arc<AtomicBool>,
+    sink: ConnectionFailureSink,
 ) -> io::Result<()>
 where
     S: Clone + Send + Sync + 'static,
@@ -438,8 +506,11 @@ where
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
                 let app = app.clone();
+                let sink = Arc::clone(&sink);
                 std::thread::spawn(move || {
-                    let _ = handle_connection(stream, app);
+                    if let Err(failure) = handle_connection(stream, app, &sink) {
+                        sink(failure);
+                    }
                 });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -451,16 +522,23 @@ where
     Ok(())
 }
 
-fn handle_connection<S>(mut stream: TcpStream, app: App<S>) -> io::Result<()>
+fn handle_connection<S>(
+    mut stream: TcpStream,
+    app: App<S>,
+    sink: &ConnectionFailureSink,
+) -> Result<(), ConnectionFailure>
 where
     S: Clone + Send + Sync + 'static,
 {
-    let request = read_request(&mut stream)?;
+    let request = read_request(&mut stream).map_err(|source| ConnectionFailure {
+        stage: ConnectionStage::ReadRequest,
+        source: Box::new(source),
+    })?;
     let host_response = {
         let app = app.clone();
         block_on(async move { app.handle(request).await })
     };
-    write_response(stream, host_response)
+    write_response(stream, host_response, sink)
 }
 
 fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
@@ -474,7 +552,10 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
                 "connection closed before headers",
             ));
         }
-        buffer.extend_from_slice(&chunk[..read]);
+        let read_slice = chunk.get(..read).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "read length out of bounds")
+        })?;
+        buffer.extend_from_slice(read_slice);
         if buffer.len() > MAX_REQUEST_HEADER_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -486,9 +567,11 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
         }
     };
 
-    let head = &buffer[..header_end];
+    let head = buffer.get(..header_end).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "header boundary out of bounds")
+    })?;
     let head_str = std::str::from_utf8(head)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid request headers"))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let mut lines = head_str.split("\r\n");
     let request_line = lines
         .next()
@@ -515,13 +598,14 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
         }
     }
 
-    let content_length =
-        match request.headers().get(http::header::CONTENT_LENGTH) {
-            Some(value) => Some(value.parse::<usize>().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
-            })?),
-            None => None,
-        };
+    let content_length = match request.headers().get(http::header::CONTENT_LENGTH) {
+        Some(value) => Some(
+            value
+                .parse::<usize>()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        ),
+        None => None,
+    };
     if repository_import && content_length.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -541,7 +625,9 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
         ));
     }
     let body_start = header_end + 4;
-    let initial_body = &buffer[body_start..];
+    let initial_body = buffer
+        .get(body_start..)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "body offset out of bounds"))?;
     if initial_body.len() > content_length {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -549,19 +635,25 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
         ));
     }
     if repository_import {
-        let mut body = RepositoryImportBody::create()?;
+        let mut body = RepositoryImportBody::create().map_err(io::Error::other)?;
         body.file.write_all(initial_body)?;
         let mut received = initial_body.len();
         while received < content_length {
             let allowed = (content_length - received).min(chunk.len());
-            let read = stream.read(&mut chunk[..allowed])?;
+            let read_buf = chunk.get_mut(..allowed).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "read slice out of bounds")
+            })?;
+            let read = stream.read(read_buf)?;
             if read == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed before request body",
                 ));
             }
-            body.file.write_all(&chunk[..read])?;
+            let write_slice = chunk.get(..read).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "write slice out of bounds")
+            })?;
+            body.file.write_all(write_slice)?;
             received += read;
         }
         body.finish(received)?;
@@ -583,29 +675,47 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
                 "request body exceeds Content-Length",
             ));
         }
-        body.extend_from_slice(&chunk[..read]);
+        let read_slice = chunk.get(..read).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "read slice out of bounds")
+        })?;
+        body.extend_from_slice(read_slice);
     }
-    request = request.with_body(body);
+    request = request.with_body(body).map_err(io::Error::other)?;
     Ok(request)
 }
 
-fn write_response(mut stream: TcpStream, response: HostResponse) -> io::Result<()> {
+fn write_response(
+    mut stream: TcpStream,
+    response: HostResponse,
+    sink: &ConnectionFailureSink,
+) -> Result<(), ConnectionFailure> {
     match response {
         HostResponse::Http(response) => {
-            write_http_response(&mut stream, &response)?;
-            Ok(())
+            write_http_response(&mut stream, &response).map_err(|source| ConnectionFailure {
+                stage: ConnectionStage::WriteResponse,
+                source: Box::new(source),
+            })
         }
         HostResponse::Upgrade(upgrade) => {
             let response = CoreResponse::new(StatusCode::from_u16(101))
                 .with_header(http::header::UPGRADE, "websocket")
                 .with_header(http::header::CONNECTION, "Upgrade")
                 .with_header(http::header::SEC_WEBSOCKET_ACCEPT, upgrade.accept_key);
-            write_http_response(&mut stream, &response)?;
+            write_http_response(&mut stream, &response).map_err(|source| ConnectionFailure {
+                stage: ConnectionStage::WriteResponse,
+                source: Box::new(source),
+            })?;
             let websocket = WebSocket {
                 stream: Arc::new(Mutex::new(stream)),
             };
+            let sink = Arc::clone(sink);
             std::thread::spawn(move || {
-                block_on((upgrade.callback)(websocket));
+                if let Err(source) = block_on((upgrade.callback)(websocket)) {
+                    sink(ConnectionFailure {
+                        stage: ConnectionStage::UpgradeSession,
+                        source,
+                    });
+                }
             });
             Ok(())
         }
@@ -699,11 +809,13 @@ where
     }
 }
 
-fn derive_accept_key(key: &str) -> String {
+fn derive_accept_key(key: &str) -> Result<String, ServerFailure> {
     let mut sha1 = neco_sha1::Sha1::new();
     let _ = sha1.update(key.as_bytes());
     let _ = sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    neco_base64::encode(&sha1.finalize()).expect("20-byte SHA-1 digest encodes as base64")
+    neco_base64::encode(&sha1.finalize()).map_err(|source| {
+        ServerFailure::new("derive_accept_key", "websocket accept key base64").with_source(source)
+    })
 }
 
 fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -786,7 +898,9 @@ fn decode_ws_frame(stream: &mut impl Read) -> io::Result<WsFrame> {
     let mut payload = vec![0u8; payload_len];
     stream.read_exact(&mut payload)?;
     for (i, byte) in payload.iter_mut().enumerate() {
-        *byte ^= mask[i % 4];
+        if let Some(&mask_byte) = mask.get(i % 4) {
+            *byte ^= mask_byte;
+        }
     }
 
     Ok(WsFrame {
@@ -868,21 +982,17 @@ impl WebSocketMessage {
     fn from_frame(frame: WsFrame) -> io::Result<Self> {
         match frame.opcode {
             0x1 => {
-                let s = String::from_utf8(frame.payload).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "text frame payload is not valid UTF-8",
-                    )
-                })?;
+                let s = String::from_utf8(frame.payload)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                 Ok(Self::Text(s))
             }
             0x2 => Ok(Self::Binary(frame.payload)),
             0x8 => {
-                if frame.payload.len() < 2 {
+                let [b0, b1, rest @ ..] = frame.payload.as_slice() else {
                     return Ok(Self::Close(None));
-                }
-                let code = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
-                let reason = String::from_utf8_lossy(&frame.payload[2..]).into_owned();
+                };
+                let code = u16::from_be_bytes([*b0, *b1]);
+                let reason = String::from_utf8_lossy(rest).into_owned();
                 Ok(Self::Close(Some((code, reason))))
             }
             0x9 => Ok(Self::Ping(frame.payload)),
@@ -904,19 +1014,25 @@ impl WebSocket {
         let opcode = message.opcode();
         let payload = message.into_payload();
         let frame = encode_ws_frame(opcode, &payload);
-        let mut stream = self
-            .stream
-            .lock()
-            .map_err(|_| io::Error::other("mutex poisoned"))?;
+        let mut stream = match self.stream.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(io::Error::other("mutex poisoned"));
+            }
+        };
         stream.write_all(&frame)?;
         stream.flush()
     }
 
     pub async fn recv(&mut self) -> Result<WebSocketMessage, io::Error> {
-        let mut stream = self
-            .stream
-            .lock()
-            .map_err(|_| io::Error::other("mutex poisoned"))?;
+        let mut stream = match self.stream.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(io::Error::other("mutex poisoned"));
+            }
+        };
         recv_ws_message(&mut *stream)
     }
 }
@@ -944,19 +1060,25 @@ impl WebSocketUpgrade {
             return None;
         }
         let key = request.headers().get(http::header::SEC_WEBSOCKET_KEY)?;
-        Some(Self {
-            accept_key: derive_accept_key(key),
-        })
+        let accept_key = derive_accept_key(key).ok()?;
+        Some(Self { accept_key })
     }
 
-    pub fn on_upgrade<F, Fut>(self, callback: F) -> HostResponse
+    pub fn on_upgrade<F, Fut, E>(self, callback: F) -> HostResponse
     where
         F: FnOnce(WebSocket) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
     {
         HostResponse::Upgrade(UpgradeResponse {
             accept_key: self.accept_key,
-            callback: Box::new(move |socket| Box::pin(callback(socket))),
+            callback: Box::new(move |socket| {
+                Box::pin(async move {
+                    callback(socket).await.map_err(|error| {
+                        Box::new(error) as Box<dyn std::error::Error + Send + Sync + 'static>
+                    })
+                })
+            }),
         })
     }
 }
@@ -968,9 +1090,12 @@ pub enum HostResponse {
 
 pub type Response = HostResponse;
 
+type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+type UpgradeCallback = Box<dyn FnOnce(WebSocket) -> BoxFuture<Result<(), BoxError>> + Send>;
+
 pub struct UpgradeResponse {
     accept_key: String,
-    callback: Box<dyn FnOnce(WebSocket) -> BoxFuture<()> + Send>,
+    callback: UpgradeCallback,
 }
 
 impl HostResponse {
@@ -1100,8 +1225,9 @@ mod tests {
 
     #[test]
     fn repository_import_body_is_kept_out_of_the_buffered_request_body() {
-        let mut request =
-            Request::new(Method::Post, REPOSITORY_IMPORT_PATH).with_body(b"car".to_vec());
+        let mut request = Request::new(Method::Post, REPOSITORY_IMPORT_PATH)
+            .with_body(b"car".to_vec())
+            .expect("with_body");
         assert!(request.inner.request.body.is_empty());
         let mut stream = request.take_repository_import().expect("stream");
         assert_eq!(stream.len(), 3);
@@ -1132,7 +1258,7 @@ mod tests {
     #[test]
     fn derive_accept_key_rfc6455_example() {
         assert_eq!(
-            derive_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            derive_accept_key("dGhlIHNhbXBsZSBub25jZQ==").expect("accept key"),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
     }
@@ -1255,5 +1381,99 @@ mod tests {
             WebSocketMessage::Binary(data) => assert_eq!(data, b"hello world"),
             other => panic!("expected Binary, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn http_host_file_failure_keeps_io_source() {
+        use std::error::Error;
+        let missing_dir = std::env::temp_dir().join(format!(
+            "neco-http-host-missing-{}-{}",
+            std::process::id(),
+            IMPORT_BODY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let failure = RepositoryImportBody::create_in(&missing_dir)
+            .err()
+            .expect("missing directory must fail");
+        assert_eq!(failure.condition(), "repository import body file");
+        assert!(failure
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .is_some());
+    }
+
+    #[test]
+    fn http_host_connection_failure_reaches_sink() {
+        use std::error::Error;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: ConnectionFailureSink = Arc::new(move |failure| {
+            let _ = tx.send(failure);
+        });
+        let app = App::new(());
+        let handle =
+            std::thread::spawn(move || serve_until_stopped(listener, app, server_stop, sink));
+        let client = TcpStream::connect(addr).expect("connect");
+        client.shutdown(std::net::Shutdown::Both).expect("shutdown");
+        drop(client);
+        let failure = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("connection failure");
+        stop.store(true, Ordering::Release);
+        handle.join().expect("join").expect("serve");
+        assert_eq!(failure.stage, ConnectionStage::ReadRequest);
+        assert!(failure
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .is_some());
+    }
+
+    #[test]
+    fn http_host_upgrade_session_failure_reaches_sink() {
+        use std::error::Error;
+        #[derive(Debug)]
+        struct UpgradeTestError;
+        impl std::fmt::Display for UpgradeTestError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("upgrade session failed")
+            }
+        }
+        impl std::error::Error for UpgradeTestError {}
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: ConnectionFailureSink = Arc::new(move |failure| {
+            let _ = tx.send(failure);
+        });
+        let app = App::new(()).route(
+            "/ws",
+            any(|req: Request, _state: ()| async move {
+                let ws = WebSocketUpgrade::from_request(&req).expect("ws upgrade");
+                ws.on_upgrade(|_socket| async move { Err(UpgradeTestError) })
+            }),
+        );
+        let handle =
+            std::thread::spawn(move || serve_until_stopped(listener, app, server_stop, sink));
+        let mut client = TcpStream::connect(addr).expect("connect");
+        write!(
+            client,
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .expect("write upgrade");
+        let failure = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("upgrade failure");
+        stop.store(true, Ordering::Release);
+        handle.join().expect("join").expect("serve");
+        assert_eq!(failure.stage, ConnectionStage::UpgradeSession);
+        assert!(failure
+            .source()
+            .and_then(|source| source.downcast_ref::<UpgradeTestError>())
+            .is_some());
     }
 }

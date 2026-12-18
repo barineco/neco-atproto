@@ -1,5 +1,6 @@
+import { semanticValues as V } from 'necoherence';
 import { describe, expect, test } from 'vitest';
-import { adapter, decodeError, decodeResponse, encodeRequest, normalizeError, normalizeRequest, operationValue, type WireRequest } from '../dist/lib.js';
+import { adapter, decodeError, decodeOutput, encodeRequest, normalizeError, normalizeRequest, operationValue, type WireRequest } from '../dist/lib.js';
 
 const utf8 = new TextEncoder();
 const session = 'com.atproto.server.createSession';
@@ -102,17 +103,37 @@ describe('XRPC error restoration', () => {
 describe('response decoding and operation values', () => {
   test('decodes typed successful output and preserves knownValues extensions', () => {
     const body = utf8.encode(JSON.stringify({ accessJwt: 'access', refreshJwt: 'refresh', handle: 'example.test', did: 'did:plc:abcdefghijklmnopqrstuvwx', status: 'FutureStatus' }));
-    const actual = decodeResponse(session, 200, 'application/json', body);
+    const actual = decodeOutput(session, 'application/json', body);
     expect(actual.kind).toBe('output');
-    if (actual.kind !== 'output' || actual.value === null || actual.value instanceof Uint8Array) throw new Error('Expected typed output');
-    expect(actual.value).toMatchObject({ tag: 'Object', members: expect.arrayContaining([{ key: 'status', value: { tag: 'String', value: 'FutureStatus' } }]) });
-    expect(decodeResponse(session, 200, 'application/json', utf8.encode('{}'))).toMatchObject({ kind: 'failure', phase: 'output', cause: { condition: { tag: 'MissingRequired' } } });
+    if (actual.kind !== 'output' || actual.exact === null || actual.exact instanceof Uint8Array) throw new Error('Expected typed output');
+    expect(actual.exact).toMatchObject({ tag: 'Object', members: expect.arrayContaining([{ key: 'status', value: { tag: 'String', value: 'FutureStatus' } }]) });
+    expect(actual.value).toMatchObject({ status: 'FutureStatus' });
+
+    const typed = decodeOutput('app.bsky.actor.getProfile', 'application/json', utf8.encode('{"did":"did:plc:abcdefghijklmnopqrstuvwx","handle":"example.test"}'), 'app.bsky.actor.getProfile@/defs/main/output/schema');
+    expect(typed.kind).toBe('output');
+    if (typed.kind !== 'output') throw new Error('Expected typed profile');
+    expect(typed.value.did).toBe('did:plc:abcdefghijklmnopqrstuvwx');
+
+    const missingField = decodeOutput(session, 'application/json', utf8.encode('{}'));
+    expect(missingField).toMatchObject({ kind: 'schema', operation: session });
+    if (missingField.kind !== 'schema') throw new Error('Expected schema failure');
+    expect(missingField.source).toBeInstanceOf(V.SemanticValueError);
   });
-  test('keeps binary outputs opaque and routes unsuccessful responses through errors', () => {
+  test('keeps binary outputs opaque and validates Unit, syntax, UTF-8, and content-type', () => {
     const bytes = Uint8Array.of(255, 0, 128);
-    expect(decodeResponse('com.atproto.sync.getRepo', 200, 'application/vnd.ipld.car', bytes)).toEqual({ kind: 'output', value: bytes });
-    expect(decodeResponse(session, 403, 'application/json', utf8.encode('{"error":"AccountTakedown"}'))).toMatchObject({ kind: 'declared_error', error: 'AccountTakedown' });
-    expect(decodeResponse(session, 204, 'text/html', bytes)).toMatchObject({ kind: 'failure', phase: 'output', condition: 'content_type_mismatch' });
+    expect(decodeOutput('com.atproto.sync.getRepo', 'application/vnd.ipld.car', bytes)).toEqual({ kind: 'output', value: bytes, exact: bytes });
+    expect(decodeOutput('com.atproto.sync.getRepo', 'text/plain', bytes)).toMatchObject({ kind: 'content_type', operation: 'com.atproto.sync.getRepo' });
+    expect(decodeOutput('com.atproto.server.deleteSession', null, new Uint8Array())).toEqual({ kind: 'output', value: null, exact: null });
+    expect(decodeOutput('com.atproto.server.deleteSession', 'application/json', utf8.encode('{}'))).toMatchObject({ kind: 'schema', operation: 'com.atproto.server.deleteSession' });
+    expect(decodeOutput(session, 'text/html', bytes)).toMatchObject({ kind: 'content_type', operation: session });
+    expect(decodeOutput(session, 'Application/JSON; Charset=UTF-8', utf8.encode(JSON.stringify({ accessJwt: 'a', refreshJwt: 'r', handle: 'a.test', did: 'did:plc:abcdefghijklmnopqrstuvwx' }))).kind).toBe('output');
+    expect(decodeOutput(session, 'application/json; foo=bar; charset=utf-8', utf8.encode(JSON.stringify({ accessJwt: 'a', refreshJwt: 'r', handle: 'a.test', did: 'did:plc:abcdefghijklmnopqrstuvwx' }))).kind).toBe('output');
+    expect(decodeOutput(session, 'application/json; charset=latin1', utf8.encode('{}'))).toMatchObject({ kind: 'content_type', operation: session });
+    expect(decodeOutput(session, 'application/json', Uint8Array.of(0xff))).toMatchObject({ kind: 'utf8', operation: session });
+    expect(decodeOutput(session, 'application/json', new Uint8Array())).toMatchObject({ kind: 'syntax', operation: session });
+    expect(decodeOutput(session, 'application/json', utf8.encode('{"did":'))).toMatchObject({ kind: 'syntax', operation: session });
+    expect(decodeOutput(session, 'application/json', utf8.encode('{"did":"a","did":"b"}'))).toMatchObject({ kind: 'syntax', operation: session });
+    expect(decodeError(session, 403, 'application/json', utf8.encode('{"error":"AccountTakedown"}'))).toMatchObject({ kind: 'declared_error', error: 'AccountTakedown' });
   });
   test('exposes effect classification, source identities and stage provenance', () => {
     expect(operationValue(session)).toMatchObject({ operation_identity: session, source_revision: '7a857989751ae31518509d69ab7194a922064f3d', effect_class: 'P-JSON', auth: 'none', input_schema_identity: [session + '#main/input/schema'], output_schema_identity: session + '#main/output/schema', failure_phases: ['input', 'output', 'errors'], input_provenance: [{ identity: session, path: 'lexicons/com/atproto/server/createSession.json', schema_pointer: '/defs/main/input/schema' }] });
@@ -143,6 +164,6 @@ test('checks request Content-Type against encoding and preserves concrete MIME',
 
 test('output operation identity selects its own generated schema', () => {
   const raw = utf8.encode('{"preferences":[],"did":"did:plc:abcdefghijklmnopqrstuvwx"}');
-  expect(decodeResponse('app.bsky.actor.getPreferences', 200, 'application/json', raw).kind).toBe('output');
-  expect(decodeResponse('com.atproto.server.getSession', 200, 'application/json', raw)).toMatchObject({ kind: 'failure', phase: 'output', path: '/handle' });
+  expect(decodeOutput('app.bsky.actor.getPreferences', 'application/json', raw).kind).toBe('output');
+  expect(decodeOutput('com.atproto.server.getSession', 'application/json', raw)).toMatchObject({ kind: 'schema', operation: 'com.atproto.server.getSession', path: '/handle' });
 });

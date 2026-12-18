@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import Any, Literal, TypeAlias, TypeGuard, cast
 from urllib.parse import urlencode
 
 from necoherence.signature_values import (
-    ValueFailure, decode_wire_json,
+    JsonFailure, ValueFailure, decode_wire_json, exact_from_json,
 )
 
 from . import adapter
+
+ResponseKind: TypeAlias = Literal["content_type", "utf8", "syntax", "schema"]
 
 
 class Unit:
@@ -27,11 +29,20 @@ class WireFailure:
     type_id: str | None = None
     cause: ValueFailure | adapter.NonCodec | adapter.UnknownType | Exception | None = None
     raw_body: bytes | None = None
+    response_kind: ResponseKind | None = None
 
     @property
     def origins(self) -> tuple[adapter.Origin, ...]:
         type_id = self.cause.definition_ref["name"] if isinstance(self.cause, ValueFailure) and self.cause.definition_ref is not None else self.type_id
         return adapter.origins_for(type_id) if type_id is not None else ()
+
+
+def _is_subscription(decl: adapter.Operation | adapter.Subscription) -> TypeGuard[adapter.Subscription]:
+    return "message" in decl
+
+
+def _is_operation(decl: adapter.Operation | adapter.Subscription) -> TypeGuard[adapter.Operation]:
+    return "output" in decl
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,24 +72,41 @@ class OperationValue:
     def input_type_ids(self) -> tuple[str, ...]:
         declaration = self.declaration
         references = (declaration["params"],) if self.params_present else ()
-        body = declaration.get("input")
-        return references + ((body["type_id"],) if _body_present(body) else ())
+        if _is_operation(declaration):
+            body = declaration["input"]
+            return references + ((body["type_id"],) if _body_present(body) else ())
+        return references
 
     @property
     def output_schema_identity(self) -> str | None:
-        body = self.declaration.get("message", self.declaration.get("output"))
+        declaration = self.declaration
+        if _is_subscription(declaration):
+            body = declaration["message"]
+        elif _is_operation(declaration):
+            body = declaration["output"]
+        else:
+            return None
         return _schema_identity(body["type_id"]) if _body_present(body) else None
 
     @property
     def failure_phases(self) -> tuple[str, ...]:
         declaration = self.declaration
-        return tuple(stage for stage, present in (
-            ("parameters", self.params_present),
-            ("input", _body_present(declaration.get("input"))),
-            ("output", _body_present(declaration.get("output"))),
-            ("message", "message" in declaration),
-            ("errors", bool(declaration["declared_errors"])),
-        ) if present)
+        if _is_subscription(declaration):
+            items: tuple[tuple[str, bool], ...] = (
+                ("parameters", self.params_present),
+                ("message", True),
+                ("errors", bool(declaration["declared_errors"])),
+            )
+        elif _is_operation(declaration):
+            items = (
+                ("parameters", self.params_present),
+                ("input", _body_present(declaration["input"])),
+                ("output", _body_present(declaration["output"])),
+                ("errors", bool(declaration["declared_errors"])),
+            )
+        else:
+            items = ()
+        return tuple(stage for stage, present in items if present)
 
     @property
     def auth(self) -> str:
@@ -102,6 +130,15 @@ class DecodedOutput:
     schema_identity: str | None
     value: object
     type_id: str | None
+    json_value: object = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseShape:
+    kind: ResponseKind
+    operation: str
+    path: str = ""
+    source: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +194,10 @@ def _pointer(parts: tuple[object, ...]) -> str:
 
 
 def _body_present(body: adapter.Body | None) -> bool:
-    return body is not None and adapter.type_descriptor(body["type_id"]).kind != "Unit"
+    if body is None:
+        return False
+    descriptor = adapter.type_descriptor(body["type_id"])
+    return descriptor is not None and descriptor.kind != "Unit"
 
 
 def _schema_identity(type_id: str) -> str:
@@ -173,28 +213,33 @@ def _condition_name(condition: object) -> str:
 
 def _failure(operation: OperationValue, phase: str, cause: ValueFailure,
              type_id: str, raw_body: bytes | None = None) -> WireFailure:
+    response_kind: ResponseKind | None = "schema" if phase == "output" else None
     return WireFailure(operation.operation_identity, phase, _condition_name(cause.condition),
-                       _pointer(cause.value_path), type_id, cause, raw_body)
+                       _pointer(cause.value_path), type_id, cause, raw_body, response_kind)
 
 
 def _codec(operation: OperationValue, phase: str, type_id: str) -> adapter.ValueCodec | WireFailure:
     selected = adapter.codec(type_id)
     if isinstance(selected, adapter.ValueCodec):
         return selected
-    return WireFailure(operation.operation_identity, phase, type(selected).__name__, type_id=type_id, cause=selected)
+    response_kind: ResponseKind | None = "schema" if phase == "output" else None
+    return WireFailure(operation.operation_identity, phase, type(selected).__name__, type_id=type_id, cause=selected, response_kind=response_kind)
 
 
 def operation_value(identity: str) -> OperationValue | WireFailure:
-    declaration = adapter.operation(identity) or adapter.subscription(identity)
+    declaration: adapter.Operation | adapter.Subscription | None = adapter.operation(identity) or adapter.subscription(identity)
     if declaration is None:
         return WireFailure(identity, "operation", "unknown_operation")
     selected = adapter.codec(declaration["params"])
     if not isinstance(selected, adapter.ValueCodec):
         return WireFailure(identity, "parameters", type(selected).__name__, type_id=declaration["params"], cause=selected)
     value = OperationValue(declaration, selected.descriptor.kind != "Unit")
-    for phase in ("input", "output", "message"):
-        body = declaration.get(phase)
-        if body is not None:
+    if _is_subscription(declaration):
+        selected_msg = _codec(value, "message", declaration["message"]["type_id"])
+        if isinstance(selected_msg, WireFailure):
+            return selected_msg
+    elif _is_operation(declaration):
+        for phase, body in (("input", declaration["input"]), ("output", declaration["output"])):
             selected_body = _codec(value, phase, body["type_id"])
             if isinstance(selected_body, WireFailure):
                 return selected_body
@@ -239,12 +284,16 @@ def encode_request(operation: OperationValue, params: object = UNIT, body: objec
     query = encode_query(operation, params)
     if isinstance(query, WireFailure):
         return query
-    declaration = operation.declaration.get("input")
-    if declaration is None:
+    if not _is_operation(operation.declaration):
         if not isinstance(body, Unit):
             return WireFailure(operation.operation_identity, "input", "ExpectedUnit")
-        encoding, mime, encoded, kind = None, None, b"", "empty"
+        encoding: str | None = None
+        mime: str | None = None
+        encoded = b""
+        kind = "empty"
     else:
+        op_decl = operation.declaration
+        declaration = op_decl["input"]
         type_id, encoding = declaration["type_id"], declaration["encoding"]
         selected = _codec(operation, "input", type_id)
         if isinstance(selected, WireFailure):
@@ -254,8 +303,12 @@ def encode_request(operation: OperationValue, params: object = UNIT, body: objec
                 selected.encoder(None if isinstance(body, Unit) else body)
             except ValueFailure as cause:
                 return _failure(operation, "input", cause, type_id)
-            mime, encoded, kind = None, b"", "empty"
+            mime = None
+            encoded = b""
+            kind = "empty"
         else:
+            if encoding is None:
+                return WireFailure(operation.operation_identity, "input", "ExpectedUnit", type_id=type_id)
             mime = content_type if content_type is not None else encoding if "*" not in encoding else None
             if mime is None or "*" in encoding and "*" in mime.split(";", 1)[0]:
                 return WireFailure(operation.operation_identity, "input", "content-type-required", type_id=type_id)
@@ -264,6 +317,8 @@ def encode_request(operation: OperationValue, params: object = UNIT, body: objec
             try:
                 if selected.descriptor.kind == "RawBody":
                     selected.encoder(body)
+                    if not isinstance(body, bytes):
+                        return WireFailure(operation.operation_identity, "input", "typed_value", type_id=type_id)
                     encoded, kind = body, "bytes"
                 else:
                     encoded = selected.encode(body).encode("utf-8")
@@ -286,38 +341,67 @@ def _mime_matches(encoding: str, content_type: str) -> bool:
     )
 
 
+def _content_type_matches(encoding: str, content_type: str | None) -> bool:
+    if content_type is None:
+        return False
+    parts = content_type.split(";")
+    if not _mime_matches(encoding, parts[0]):
+        return False
+    for raw_param in parts[1:]:
+        param = raw_param.strip()
+        if not param or "=" not in param:
+            continue
+        name, raw_value = param.split("=", 1)
+        if name.strip().lower() != "charset":
+            continue
+        value = raw_value.strip()
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        if value.lower() != "utf-8":
+            return False
+    return True
+
+
 def decode_output(operation: OperationValue, content_type: str | None, body: bytes) -> DecodedOutput | WireFailure:
-    declaration = operation.declaration.get("output")
-    if declaration is None:
-        if body:
-            return WireFailure(operation.operation_identity, "output", "unexpected_body", raw_body=body)
-        return DecodedOutput(operation.operation_identity, None, UNIT, None)
+    if not _is_operation(operation.declaration):
+        return WireFailure(operation.operation_identity, "output", "unexpected_body", raw_body=body, response_kind="schema")
+    op_decl = operation.declaration
+    declaration = op_decl["output"]
     type_id, encoding = declaration["type_id"], declaration["encoding"]
     selected = _codec(operation, "output", type_id)
     if isinstance(selected, WireFailure):
         return selected
-    if selected.descriptor.kind == "Unit":
+    if selected.descriptor.kind == "Unit" or encoding is None:
         if body:
-            return WireFailure(operation.operation_identity, "output", "unexpected_body", type_id=type_id, raw_body=body)
-        return DecodedOutput(operation.operation_identity, None, UNIT, None)
+            return WireFailure(operation.operation_identity, "output", "unexpected_body", type_id=type_id, raw_body=body, response_kind="schema")
+        return DecodedOutput(operation.operation_identity, None, UNIT, None, None)
     if selected.descriptor.kind == "RawBody":
-        if content_type is None or not _mime_matches(encoding, content_type):
-            return WireFailure(operation.operation_identity, "output", "content-type-mismatch", type_id=type_id, raw_body=body)
+        if not _content_type_matches(encoding, content_type):
+            return WireFailure(operation.operation_identity, "output", "content-type-mismatch", type_id=type_id, raw_body=body, response_kind="content_type")
         try:
             selected.encoder(body)
-            value = body
+            value: object = body
+            json_value: object = body
         except ValueFailure as cause:
             return _failure(operation, "output", cause, type_id, body)
     else:
-        if content_type is None or not _mime_matches(encoding, content_type):
-            return WireFailure(operation.operation_identity, "output", "content_type", type_id=type_id, raw_body=body)
+        if not _content_type_matches(encoding, content_type):
+            return WireFailure(operation.operation_identity, "output", "content_type", type_id=type_id, raw_body=body, response_kind="content_type")
         try:
-            value = selected.decode(body.decode("utf-8"))
+            text = body.decode("utf-8")
+        except UnicodeDecodeError as cause:
+            return WireFailure(operation.operation_identity, "output", "utf8", type_id=type_id, cause=cause, raw_body=body, response_kind="utf8")
+        try:
+            wire_json = decode_wire_json(text)
+        except JsonFailure as cause:
+            return WireFailure(operation.operation_identity, "output", "non_json", type_id=type_id, cause=cause, raw_body=body, response_kind="syntax")
+        exact_value = exact_from_json(wire_json)
+        try:
+            value = cast(Any, adapter.LEXICON_RUNTIME).decode_exact(type_id, exact_value)
         except ValueFailure as cause:
             return _failure(operation, "output", cause, type_id, body)
-        except (ValueError, UnicodeError) as cause:
-            return WireFailure(operation.operation_identity, "output", "non_json", type_id=type_id, cause=cause, raw_body=body)
-    return DecodedOutput(operation.operation_identity, _schema_identity(type_id), value, type_id)
+        json_value = wire_json
+    return DecodedOutput(operation.operation_identity, _schema_identity(type_id), value, type_id, json_value)
 
 
 def decode_error(operation: OperationValue, status: int, content_type: str, body: bytes) -> ErrorResult:
@@ -376,16 +460,20 @@ def normalize_request(value: WireRequest | WireFailure) -> dict[str, object]:
 
 
 def normalize_error(value: ErrorResult) -> dict[str, object]:
-    result = {"operation_identity": value.operation_identity}
+    result: dict[str, object] = {"operation_identity": value.operation_identity}
     if isinstance(value, (DeclaredErrorResult, UnknownErrorResult)):
-        result.update(kind="declared_error" if isinstance(value, DeclaredErrorResult) else "unknown_error",
-                      error=value.error, message=value.message)
+        result["kind"] = "declared_error" if isinstance(value, DeclaredErrorResult) else "unknown_error"
+        result["error"] = value.error
+        result["message"] = value.message
     elif isinstance(value, ErrorSchemaViolation):
-        result.update(kind="schema_violation", field=value.field, condition=value.condition)
+        result["kind"] = "schema_violation"
+        result["field"] = value.field
+        result["condition"] = value.condition
     else:
         result["kind"] = "non_json_failure"
     if not isinstance(value, DeclaredErrorResult):
-        result.update(status=value.status, raw_body=value.raw_body.hex())
+        result["status"] = value.status
+        result["raw_body"] = value.raw_body.hex()
     return result
 
 
@@ -393,7 +481,7 @@ def normalize_output(value: DecodedOutput | WireFailure) -> dict[str, object]:
     if isinstance(value, WireFailure):
         return normalize_wire_failure(value)
     if value.type_id is None:
-        body = {"kind": "empty", "hex": ""}
+        body: dict[str, object] = {"kind": "empty", "hex": ""}
     elif isinstance(value.value, bytes):
         body = {"kind": "bytes", "hex": value.value.hex()}
     else:
@@ -405,8 +493,13 @@ def normalize_output(value: DecodedOutput | WireFailure) -> dict[str, object]:
 
 
 def normalize_wire_failure(value: WireFailure) -> dict[str, object]:
-    result = {"kind": "failure", "operation_identity": value.operation_identity,
-              "phase": value.phase, "condition": value.condition, "path": value.path}
+    result: dict[str, object] = {
+        "kind": "failure",
+        "operation_identity": value.operation_identity,
+        "phase": value.phase,
+        "condition": value.condition,
+        "path": value.path,
+    }
     if value.raw_body is not None:
         result["raw_body"] = value.raw_body.hex()
     return result

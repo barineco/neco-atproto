@@ -8,6 +8,7 @@ use neco_atproto::oauth::{
     oauth_abandon, oauth_begin, oauth_complete, OAuthClient, OAuthExecutionControl,
     OAuthHttpClient, OAuthLoginSubject, OAuthPendingHandle,
 };
+use neco_atproto::HttpUrl;
 use neco_atproto_core::Handle;
 use std::{
     io::{self, Write},
@@ -15,10 +16,17 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-use url::Url;
 
 pub fn execute(handle: &str, no_browser: bool) -> Result<String, CliFailure> {
-    Handle::new(handle).map_err(|_| crate::command::usage("login", "handle must contain at least two dot-separated labels, use only letters, digits, and hyphens, and have no leading or trailing hyphens"))?;
+    Handle::new(handle).map_err(|error| {
+        CliFailure::Usage(
+            crate::command::usage(
+                "login",
+                "handle must contain at least two dot-separated labels, use only letters, digits, and hyphens, and have no leading or trailing hyphens",
+            )
+            .with_source(error),
+        )
+    })?;
     let network = environment::configured()?.1;
     let identity = identity::resolve(handle)?;
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|failure| CliFailure::Io {
@@ -31,20 +39,21 @@ pub fn execute(handle: &str, no_browser: bool) -> Result<String, CliFailure> {
         target: PathBuf::from("127.0.0.1:0"),
         kind: failure.kind(),
     })?;
-    let callback = Url::parse(&format!("http://127.0.0.1:{}/callback", address.port())).map_err(
-        |failure| crate::failure::UsageFailure {
-            command: "login".into(),
-            detail: failure.to_string(),
-        },
-    )?;
+    let callback = HttpUrl::parse(&format!("http://127.0.0.1:{}/callback", address.port()))
+        .map_err(|failure| {
+            let detail = failure.to_string();
+            CliFailure::Usage(
+                crate::failure::UsageFailure::new("login", detail).with_source(failure),
+            )
+        })?;
     let client = OAuthClient::loopback(callback, ["atproto".into(), "transition:generic".into()])
-        .map_err(SessionFailure::Credential)?;
+        .map_err(|failure| CliFailure::Session(SessionFailure::Credential(failure)))?;
     let mut http = OAuthHttpClient::new(
         network,
         neco_atproto::xrpc_http_configuration(),
         Duration::from_secs(30),
     )
-    .map_err(SessionFailure::Credential)?;
+    .map_err(|failure| CliFailure::Session(SessionFailure::Credential(failure)))?;
     let mut store = FileSessionStore::from_environment()?;
     let authorization = oauth_begin(
         &mut http,
@@ -56,7 +65,7 @@ pub fn execute(handle: &str, no_browser: bool) -> Result<String, CliFailure> {
         client,
         OAuthExecutionControl::default(),
     )
-    .map_err(SessionFailure::Credential)?;
+    .map_err(|failure| CliFailure::Session(SessionFailure::Credential(failure)))?;
     let mut stdout = io::stdout().lock();
     writeln!(
         stdout,
@@ -97,9 +106,7 @@ pub fn execute(handle: &str, no_browser: bool) -> Result<String, CliFailure> {
     ) {
         Ok(session) => session,
         Err(failure) => {
-            oauth_abandon(&mut store, &authorization.pending)
-                .map_err(SessionFailure::Credential)?;
-            return Err(SessionFailure::Credential(failure).into());
+            return Err(CliFailure::Session(SessionFailure::Credential(failure)));
         }
     };
     Ok(format!(
@@ -117,7 +124,8 @@ fn wait_for_callback(
     match oauth_callback::wait(listener, timeout) {
         Ok(query) => Ok(query),
         Err(failure) => {
-            oauth_abandon(store, pending).map_err(SessionFailure::Credential)?;
+            oauth_abandon(store, pending)
+                .map_err(|error| CliFailure::Session(SessionFailure::Credential(error)))?;
             Err(failure)
         }
     }
@@ -229,7 +237,7 @@ mod tests {
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = OAuthClient::loopback(
-            Url::parse(&format!(
+            HttpUrl::parse(&format!(
                 "http://127.0.0.1:{}/callback",
                 listener.local_addr().unwrap().port()
             ))

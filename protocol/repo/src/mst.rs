@@ -18,7 +18,7 @@ pub enum MstError {
     InvalidStructure,
     UnsortedKeys,
     InvalidPrefixLength,
-    InvalidUtf8,
+    InvalidUtf8(std::str::Utf8Error),
     KeyNotFound(String),
     InvalidCid(CidBridgeError),
     KeyHash(Sha256Error),
@@ -43,7 +43,7 @@ impl fmt::Display for MstError {
             Self::InvalidStructure => f.write_str("invalid MST node structure"),
             Self::UnsortedKeys => f.write_str("MST entries are not sorted"),
             Self::InvalidPrefixLength => f.write_str("invalid shared prefix length"),
-            Self::InvalidUtf8 => f.write_str("MST key is not valid UTF-8"),
+            Self::InvalidUtf8(e) => write!(f, "MST key is not valid UTF-8: {e}"),
             Self::KeyNotFound(key) => write!(f, "MST key not found: {key}"),
             Self::InvalidCid(e) => write!(f, "invalid CID in MST: {e}"),
             Self::KeyHash(e) => write!(f, "MST key hash failed: {e}"),
@@ -68,6 +68,7 @@ impl std::error::Error for MstError {
             Self::EncodeFailed(cause) => Some(cause),
             Self::InvalidCid(cause) => Some(cause),
             Self::KeyHash(cause) => Some(cause),
+            Self::InvalidUtf8(cause) => Some(cause),
             _ => None,
         }
     }

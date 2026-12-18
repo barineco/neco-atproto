@@ -6,7 +6,7 @@ use necoherence::exact_json::JsonValue;
 use std::collections::BTreeSet;
 
 fn roundtrip(type_id: &str, text: &str) -> JsonValue {
-    let adapter::CodecLookup::Codec(codec) = adapter::codec(type_id) else {
+    let adapter::CodecLookup::Codec(codec) = adapter::codec(type_id).unwrap() else {
         panic!("codec must exist")
     };
     let context = initialize_lexicon().unwrap();
@@ -42,9 +42,9 @@ fn sixty_three_source_backed_descriptors_and_native_facades_compile() {
             &operation.input.type_id,
             &operation.output.type_id,
         ] {
-            assert!(adapter::type_descriptor(identity).is_some());
+            assert!(adapter::type_descriptor(identity).unwrap().is_some());
             assert!(matches!(
-                adapter::codec(identity),
+                adapter::codec(identity).unwrap(),
                 adapter::CodecLookup::Codec(_)
             ));
         }
@@ -56,9 +56,25 @@ fn sixty_three_source_backed_descriptors_and_native_facades_compile() {
         let value = library
             .values
             .iter()
-            .find(|value| value["identity"] == identity)
+            .find(|value| match value {
+                JsonValue::Obj(members) => members
+                    .iter()
+                    .any(|(k, v)| k == "identity" && v == &JsonValue::Str(identity.to_owned())),
+                _ => false,
+            })
             .unwrap();
-        let origins = adapter::origins_for(value["type_id"].as_str().unwrap());
+        let JsonValue::Obj(members) = value else {
+            panic!("value must be object");
+        };
+        let JsonValue::Str(type_id) = members
+            .iter()
+            .find(|(k, _)| k == "type_id")
+            .map(|(_, v)| v)
+            .unwrap()
+        else {
+            panic!("type_id must be string");
+        };
+        let origins = adapter::origins_for(type_id).unwrap();
         assert!(origins.iter().any(
             |origin| origin.source.repository == "bluesky-social/atproto"
                 && origin.source.revision == "877e6293b93b2c32342b2023ab4f0c0e1cce643a"
@@ -76,25 +92,34 @@ fn sixty_three_source_backed_descriptors_and_native_facades_compile() {
 fn json_preservation_union_unknown_absence_null_and_exact_integer() {
     let text = "{\"preferences\":[{\"$type\":\"com.example.preferences\",\"nullable\":null,\"integer\":9007199254740993}],\"future\":null}";
     assert_eq!(
-        serde_json::to_value(roundtrip(
-            "app.bsky.actor.putPreferences@/defs/main/input/schema",
-            text
-        ))
+        serde_json::from_str::<serde_json::Value>(
+            &necoherence::semantic_codegen_runtime::encode_json(&roundtrip(
+                "app.bsky.actor.putPreferences@/defs/main/input/schema",
+                text
+            ))
+            .unwrap()
+        )
         .unwrap(),
         serde_json::from_str::<serde_json::Value>(text).unwrap()
     );
     let text = "{\"uri\":\"at://did:plc:issuer/app.bsky.feed.post/abc\",\"value\":{\"$type\":\"com.example.record\",\"nested\":null},\"future\":null}";
     assert_eq!(
-        serde_json::to_value(roundtrip(
-            "com.atproto.repo.getRecord@/defs/main/output/schema",
-            text
-        ))
+        serde_json::from_str::<serde_json::Value>(
+            &necoherence::semantic_codegen_runtime::encode_json(&roundtrip(
+                "com.atproto.repo.getRecord@/defs/main/output/schema",
+                text
+            ))
+            .unwrap()
+        )
         .unwrap(),
         serde_json::from_str::<serde_json::Value>(text).unwrap()
     );
     let typed = neco_atproto::lexicon::app_bsky_actor_getProfile__defs_main_parameters {
         actor: "alice.test".into(),
-        extras: vec![("future".into(), JsonValue::Null)],
+        extras: vec![(
+            "future".into(),
+            necoherence::semantic_codegen_runtime::Nullable::Value(JsonValue::Null),
+        )],
     };
     let value = Client::new()
         .unwrap()
@@ -114,7 +139,7 @@ fn json_preservation_union_unknown_absence_null_and_exact_integer() {
 fn json_preservation_generated_defaults_and_closed_union_validation() {
     let context = initialize_lexicon().unwrap();
     let adapter::CodecLookup::Codec(codec) =
-        adapter::codec("app.bsky.feed.getAuthorFeed@/defs/main/parameters")
+        adapter::codec("app.bsky.feed.getAuthorFeed@/defs/main/parameters").unwrap()
     else {
         panic!()
     };
@@ -127,7 +152,7 @@ fn json_preservation_generated_defaults_and_closed_union_validation() {
     assert_eq!(value["limit"], 50);
     assert_eq!(value["filter"], "posts_with_replies");
     let adapter::CodecLookup::Codec(codec) =
-        adapter::codec("com.atproto.repo.applyWrites@/defs/main/input/schema")
+        adapter::codec("com.atproto.repo.applyWrites@/defs/main/input/schema").unwrap()
     else {
         panic!()
     };
@@ -177,7 +202,24 @@ fn catalog_resolution_rejects_missing_negative_cyclic_and_malformed_refs() {
 
     let valid = r#"{"schema":"atproto-goal-catalog@3","shared":[{"k":1},{"nested":{"$catalog_ref":0}}],"recipes":[{"item":{"$catalog_ref":1}}]}"#;
     let resolved = resolve_catalog_json(valid).unwrap();
-    assert_eq!(resolved["recipes"][0]["item"]["nested"]["k"], 1);
+    let JsonValue::Obj(ref root_members) = resolved else {
+        panic!("root must be object");
+    };
+    let JsonValue::Arr(ref recipes) = root_members.iter().find(|(k, _)| k == "recipes").unwrap().1
+    else {
+        panic!("recipes must be array");
+    };
+    let JsonValue::Obj(ref r0) = recipes[0] else {
+        panic!();
+    };
+    let JsonValue::Obj(ref item) = r0.iter().find(|(k, _)| k == "item").unwrap().1 else {
+        panic!();
+    };
+    let JsonValue::Obj(ref nested) = item.iter().find(|(k, _)| k == "nested").unwrap().1 else {
+        panic!();
+    };
+    let k = &nested.iter().find(|(k, _)| k == "k").unwrap().1;
+    assert_eq!(k, &JsonValue::Int(1u64.into()));
 
     for invalid in [
         r#"{"schema":"atproto-goal-catalog@3","shared":[],"recipes":[{"$catalog_ref":0}]}"#,

@@ -3,6 +3,7 @@ use super::{
     values::endpoint,
     *,
 };
+use crate::http_url::HttpUrl;
 use necoherence::network_effect::HostConfiguration;
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
@@ -48,12 +49,16 @@ impl OAuthHttpClient {
         let http_runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| {
-                OAuthFailure::new(
+            .map_err(|cause| {
+                let mut f = OAuthFailure::new(
                     OAuthOperation::Decode,
                     OAuthStage::Input,
                     OAuthFailureKind::Configuration,
-                )
+                );
+                f.cause.io_kind = Some(cause.kind());
+                f.cause.field = Some("http_runtime");
+                f.cause.source = Some(Arc::new(cause));
+                f
             })?;
         Ok(Self {
             runtime: Runtime::default(),
@@ -80,8 +85,12 @@ impl OAuthHttpClient {
             return Ok(client.clone());
         }
         let guard = self.http_runtime.enter();
-        let mut resolver = hickory_resolver::TokioResolver::builder_tokio()
-            .map_err(|_| OAuthFailure::new(operation, stage, OAuthFailureKind::Dns))?;
+        let mut resolver = hickory_resolver::TokioResolver::builder_tokio().map_err(|cause| {
+            let mut f = OAuthFailure::new(operation, stage, OAuthFailureKind::Dns);
+            f.cause.field = Some("dns_resolver");
+            f.cause.source = Some(Arc::new(cause));
+            f
+        })?;
         resolver.options_mut().timeout = self.connect_timeout;
         resolver.options_mut().attempts = 1;
         resolver.options_mut().num_concurrent_reqs = 1;
@@ -90,20 +99,27 @@ impl OAuthHttpClient {
         let resolver: Arc<dyn Resolve> = Arc::new(StaticResolver(self.routes.clone(), resolver));
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .no_proxy()
             .connect_timeout(self.connect_timeout)
             .dns_resolver(Arc::new(ResolverContact(resolver)));
         #[cfg(test)]
         let builder = if let Some(root) = &self.test_root {
-            builder.add_root_certificate(reqwest::Certificate::from_der(root).map_err(|_| {
-                OAuthFailure::new(operation, stage, OAuthFailureKind::Configuration)
+            builder.add_root_certificate(reqwest::Certificate::from_der(root).map_err(|cause| {
+                let mut f = OAuthFailure::new(operation, stage, OAuthFailureKind::Configuration);
+                f.cause.field = Some("test_root");
+                f.cause.source = Some(Arc::new(cause));
+                f
             })?)
         } else {
             builder
         };
-        let client = builder
-            .build()
-            .map_err(|_| OAuthFailure::new(operation, stage, OAuthFailureKind::Configuration))?;
+        let client = builder.build().map_err(|cause| {
+            let mut f = OAuthFailure::new(operation, stage, OAuthFailureKind::Configuration);
+            f.cause.field = Some("http_client");
+            f.cause.source = Some(Arc::new(cause));
+            f
+        })?;
         drop(guard);
         self.client = Some(client.clone());
         Ok(client)
@@ -114,34 +130,66 @@ impl OAuthHttpClient {
         stage: OAuthStage,
         request: Request,
     ) -> Result<OAuthResponse, OAuthFailure> {
-        let id = self
-            .runtime
-            .identity()
-            .map_err(|f| f.at(scope.operation, stage))?;
+        self.execute_exchange(scope, stage, request)
+            .map_err(OAuthExecuteError::into_oauth_failure)
+    }
+
+    pub(super) fn execute_exchange(
+        &mut self,
+        scope: &Scope,
+        stage: OAuthStage,
+        request: Request,
+    ) -> Result<OAuthResponse, OAuthExecuteError> {
+        let id = self.runtime.identity().map_err(|f| {
+            OAuthExecuteError::before(
+                f.at(scope.operation, stage),
+                crate::refresh_exchange::NotSentCause::InvalidRequest,
+            )
+        })?;
         let server = request.target.origin().ascii_serialization();
         let before = OAuthDispatchState::BeforeDispatch { id: id.clone() };
-        let result = (|| {
-            endpoint(self.network, request.target.as_str())?;
-            let remaining = self.runtime.remaining(scope)?;
+        let result = (|| -> Result<OAuthResponse, OAuthExecuteError> {
+            endpoint(self.network, request.target.as_str()).map_err(|f| {
+                OAuthExecuteError::before(f, crate::refresh_exchange::NotSentCause::InvalidEndpoint)
+            })?;
+            let remaining = self.runtime.remaining(scope).map_err(|f| {
+                OAuthExecuteError::before(
+                    f,
+                    crate::refresh_exchange::NotSentCause::DeadlineBeforeSend,
+                )
+            })?;
             let request_limit =
                 self.configuration
                     .request_body_limit
                     .to_u64()
                     .ok_or_else(|| {
-                        OAuthFailure::new(scope.operation, stage, OAuthFailureKind::Configuration)
+                        OAuthExecuteError::before(
+                            OAuthFailure::new(
+                                scope.operation,
+                                stage,
+                                OAuthFailureKind::Configuration,
+                            ),
+                            crate::refresh_exchange::NotSentCause::InvalidHostConfiguration,
+                        )
                     })?;
             let response_limit =
                 self.configuration
                     .response_body_limit
                     .to_u64()
                     .ok_or_else(|| {
-                        OAuthFailure::new(scope.operation, stage, OAuthFailureKind::Configuration)
+                        OAuthExecuteError::before(
+                            OAuthFailure::new(
+                                scope.operation,
+                                stage,
+                                OAuthFailureKind::Configuration,
+                            ),
+                            crate::refresh_exchange::NotSentCause::InvalidHostConfiguration,
+                        )
                     })?;
             if request.body.len() as u64 > request_limit {
-                return Err(OAuthFailure::predicate(
-                    scope.operation,
-                    stage,
-                    OAuthPredicate::BodyLimit,
+                return Err(OAuthExecuteError::before(
+                    OAuthFailure::predicate(scope.operation, stage, OAuthPredicate::BodyLimit),
+                    crate::refresh_exchange::NotSentCause::InvalidRequest,
                 ));
             }
             let mut target = request.target.clone();
@@ -158,13 +206,17 @@ impl OAuthHttpClient {
                 }
                 .is_some_and(|ip| !self.network.permits_address(ip))
             {
-                return Err(OAuthFailure::new(
-                    scope.operation,
-                    stage,
-                    OAuthFailureKind::Address,
+                return Err(OAuthExecuteError::before(
+                    OAuthFailure::new(scope.operation, stage, OAuthFailureKind::Address),
+                    crate::refresh_exchange::NotSentCause::InvalidEndpoint,
                 ));
             }
-            let client = self.client(scope.operation, stage)?;
+            let client = self.client(scope.operation, stage).map_err(|f| {
+                OAuthExecuteError::before(
+                    f,
+                    crate::refresh_exchange::NotSentCause::InvalidHostConfiguration,
+                )
+            })?;
             let mut builder = client
                 .request(request.method, target)
                 .body(request.body)
@@ -172,15 +224,36 @@ impl OAuthHttpClient {
             for (n, v) in request.headers {
                 builder = builder.header(n, v);
             }
-            let ready = builder.build().map_err(|_| {
-                OAuthFailure::predicate(scope.operation, stage, OAuthPredicate::Input)
+            let ready = builder.build().map_err(|cause| {
+                let mut f = OAuthFailure::predicate(scope.operation, stage, OAuthPredicate::Input);
+                f.cause.field = Some("request_builder");
+                f.cause.source = Some(Arc::new(cause));
+                OAuthExecuteError::before(f, crate::refresh_exchange::NotSentCause::InvalidRequest)
             })?;
-            let remaining = self.runtime.remaining(scope)?;
+            let remaining = self.runtime.remaining(scope).map_err(|f| {
+                OAuthExecuteError::before(
+                    f,
+                    crate::refresh_exchange::NotSentCause::DeadlineBeforeSend,
+                )
+            })?;
             let mut dispatch = before.clone();
             let result = self.http_runtime.block_on(async {
                 let work = async {
                     dispatch = OAuthDispatchState::Dispatched { id: id.clone() };
-                    let mut response = client.execute(ready).await.map_err(map_transport)?;
+                    let mut response = client.execute(ready).await.map_err(|error| {
+                        let is_connect = error.is_connect();
+                        let failure = map_transport(error);
+                        if is_connect {
+                            OAuthExecuteError::Connect(failure)
+                        } else {
+                            let cause = if failure.kind == OAuthFailureKind::Deadline {
+                                crate::refresh_exchange::UnknownCause::TimeoutAfterSend
+                            } else {
+                                crate::refresh_exchange::UnknownCause::TransportFailed
+                            };
+                            OAuthExecuteError::AfterDispatch { failure, cause }
+                        }
+                    })?;
                     let status = response.status().as_u16();
                     dispatch = OAuthDispatchState::ResponseObserved {
                         id: id.clone(),
@@ -197,20 +270,35 @@ impl OAuthHttpClient {
                         .iter()
                         .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
                     {
-                        return Err(OAuthFailure::predicate(
-                            scope.operation,
-                            stage,
-                            OAuthPredicate::Encoding,
-                        ));
-                    }
-                    let mut body = Vec::new();
-                    while let Some(chunk) = response.chunk().await.map_err(map_transport)? {
-                        if body.len() as u64 + chunk.len() as u64 > response_limit {
-                            return Err(OAuthFailure::predicate(
+                        return Err(OAuthExecuteError::AfterDispatch {
+                            failure: OAuthFailure::predicate(
                                 scope.operation,
                                 stage,
-                                OAuthPredicate::BodyLimit,
-                            ));
+                                OAuthPredicate::Encoding,
+                            ),
+                            cause: crate::refresh_exchange::UnknownCause::UnsupportedEncoding,
+                        });
+                    }
+                    let mut body = Vec::new();
+                    while let Some(chunk) = response.chunk().await.map_err(|error| {
+                        let failure = map_transport(error);
+                        let cause = if failure.kind == OAuthFailureKind::Deadline {
+                            crate::refresh_exchange::UnknownCause::TimeoutAfterSend
+                        } else {
+                            crate::refresh_exchange::UnknownCause::TransportFailed
+                        };
+                        OAuthExecuteError::AfterDispatch { failure, cause }
+                    })? {
+                        if body.len() as u64 + chunk.len() as u64 > response_limit {
+                            return Err(OAuthExecuteError::AfterDispatch {
+                                failure: OAuthFailure::predicate(
+                                    scope.operation,
+                                    stage,
+                                    OAuthPredicate::BodyLimit,
+                                ),
+                                cause:
+                                    crate::refresh_exchange::UnknownCause::ResponseBodyLimitExceeded,
+                            });
                         }
                         body.extend_from_slice(&chunk);
                     }
@@ -227,24 +315,97 @@ impl OAuthHttpClient {
                 };
                 tokio::select! {
                     biased;
-                    _ = cancelled(scope.control.cancellation.clone()) => Err(OAuthFailure::new(scope.operation, stage, OAuthFailureKind::Cancelled)),
-                    result = tokio::time::timeout(remaining, work) => result.map_err(|_| OAuthFailure::new(scope.operation, stage, OAuthFailureKind::Deadline))?,
+                    _ = cancelled(scope.control.cancellation.clone()) => {
+                        let failure = OAuthFailure::new(scope.operation, stage, OAuthFailureKind::Cancelled);
+                        if matches!(dispatch, OAuthDispatchState::NotStarted | OAuthDispatchState::BeforeDispatch { .. }) {
+                            Err(OAuthExecuteError::before(failure, crate::refresh_exchange::NotSentCause::CancelledBeforeSend))
+                        } else {
+                            Err(OAuthExecuteError::AfterDispatch {
+                                failure,
+                                cause: crate::refresh_exchange::UnknownCause::CancelledAfterSend,
+                            })
+                        }
+                    }
+                    result = tokio::time::timeout(remaining, work) => match result {
+                        Ok(inner) => inner,
+                        Err(cause) => {
+                            let mut failure = OAuthFailure::new(scope.operation, stage, OAuthFailureKind::Deadline);
+                            failure.cause.field = Some("timeout");
+                            failure.cause.source = Some(Arc::new(cause));
+                            if matches!(dispatch, OAuthDispatchState::NotStarted | OAuthDispatchState::BeforeDispatch { .. }) {
+                                Err(OAuthExecuteError::before(failure, crate::refresh_exchange::NotSentCause::DeadlineBeforeSend))
+                            } else {
+                                Err(OAuthExecuteError::AfterDispatch {
+                                    failure,
+                                    cause: crate::refresh_exchange::UnknownCause::DeadlineAfterSend,
+                                })
+                            }
+                        }
+                    }
                 }
             });
-            result.map_err(|mut f| {
-                f.dispatch = dispatch;
-                f
-            })
+            result.map_err(|err| err.with_dispatch(dispatch))
         })();
-        result.map_err(|mut f| {
-            f.operation = scope.operation;
-            f.stage = stage;
-            f.server = Some(server);
-            if f.dispatch == OAuthDispatchState::NotStarted {
-                f.dispatch = before;
+        result.map_err(|err| err.with_context(scope.operation, stage, server, before))
+    }
+}
+
+pub(super) enum OAuthExecuteError {
+    BeforeDispatch {
+        failure: OAuthFailure,
+        cause: crate::refresh_exchange::NotSentCause,
+    },
+    Connect(OAuthFailure),
+    AfterDispatch {
+        failure: OAuthFailure,
+        cause: crate::refresh_exchange::UnknownCause,
+    },
+}
+
+impl OAuthExecuteError {
+    fn before(failure: OAuthFailure, cause: crate::refresh_exchange::NotSentCause) -> Self {
+        Self::BeforeDispatch { failure, cause }
+    }
+
+    fn with_dispatch(mut self, dispatch: OAuthDispatchState) -> Self {
+        match &mut self {
+            Self::BeforeDispatch { failure, .. }
+            | Self::Connect(failure)
+            | Self::AfterDispatch { failure, .. } => {
+                failure.dispatch = dispatch;
             }
-            f
-        })
+        }
+        self
+    }
+
+    fn with_context(
+        mut self,
+        operation: OAuthOperation,
+        stage: OAuthStage,
+        server: String,
+        before: OAuthDispatchState,
+    ) -> Self {
+        match &mut self {
+            Self::BeforeDispatch { failure, .. }
+            | Self::Connect(failure)
+            | Self::AfterDispatch { failure, .. } => {
+                failure.operation = operation;
+                failure.stage = stage;
+                failure.server = Some(server);
+                if failure.dispatch == OAuthDispatchState::NotStarted {
+                    failure.dispatch = before;
+                }
+            }
+        }
+        self
+    }
+
+    pub(super) fn into_oauth_failure(self) -> OAuthFailure {
+        match self {
+            Self::BeforeDispatch { failure, .. }
+            | Self::Connect(failure)
+            | Self::AfterDispatch { failure, .. } => failure,
+        }
     }
 }
 impl fmt::Debug for OAuthHttpClient {
@@ -265,17 +426,21 @@ impl OAuthResourceRequest {
     pub fn new(
         network: OAuthNetwork,
         method: &str,
-        target: Url,
+        target: HttpUrl,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<Self, OAuthFailure> {
+        let target = target.into_url();
         endpoint(network, target.as_str())?;
-        let method = Method::from_bytes(method.as_bytes()).map_err(|_| {
-            OAuthFailure::predicate(
+        let method = Method::from_bytes(method.as_bytes()).map_err(|cause| {
+            let mut f = OAuthFailure::predicate(
                 OAuthOperation::Resource,
                 OAuthStage::Input,
                 OAuthPredicate::Input,
-            )
+            );
+            f.cause.field = Some("method");
+            f.cause.source = Some(Arc::new(cause));
+            f
         })?;
         if headers
             .iter()
@@ -319,11 +484,13 @@ impl OAuthResponse {
         let types = self.values("content-type");
         if self.status < 400
             || types.len() != 1
-            || !std::str::from_utf8(types[0]).is_ok_and(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+            || !types.first().is_some_and(|first| {
+                std::str::from_utf8(first).is_ok_and(|value| {
+                    value
+                        .split(';')
+                        .next()
+                        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+                })
             })
         {
             return None;
@@ -350,16 +517,22 @@ impl OAuthResponse {
         }
         let types = self.values("content-type");
         if types.len() != 1
-            || !std::str::from_utf8(types[0]).is_ok_and(|s| {
-                s.split(';')
-                    .next()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+            || !types.first().is_some_and(|first| {
+                std::str::from_utf8(first).is_ok_and(|s| {
+                    s.split(';')
+                        .next()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+                })
             })
         {
             return Err(fail(OAuthPredicate::MediaType));
         }
-        serde_json::from_slice(&self.body).map_err(|_| {
-            OAuthFailure::new(operation, stage, OAuthFailureKind::Decode).observed(self)
+        serde_json::from_slice(&self.body).map_err(|cause| {
+            let mut f =
+                OAuthFailure::new(operation, stage, OAuthFailureKind::Decode).observed(self);
+            f.cause.field = Some("json");
+            f.cause.source = Some(Arc::new(cause));
+            f
         })
     }
 }
@@ -428,10 +601,13 @@ impl Resolve for NetworkResolver {
         let network = self.1;
         let name = name.as_str().to_string();
         Box::pin(async move {
-            let ips = resolver
-                .lookup_ip(name)
-                .await
-                .map_err(|_| Box::new(SafeDns) as Box<dyn Error + Send + Sync>)?;
+            let ips = match resolver.lookup_ip(name).await {
+                Ok(ips) => ips,
+                Err(err) => {
+                    let _err = err;
+                    return Err(Box::new(SafeDns) as Box<dyn Error + Send + Sync>);
+                }
+            };
             let ips = ips.iter().collect::<Vec<_>>();
             if ips.is_empty() || ips.iter().any(|ip| !network.permits_address(*ip)) {
                 return Err(Box::new(SafeAddress) as Box<dyn Error + Send + Sync>);

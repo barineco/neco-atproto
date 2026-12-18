@@ -11,9 +11,10 @@ use neco_atproto_identity::did_key::{encode_did_key, parse_did_key, KeyAlgorithm
 use neco_atproto_identity::document::decode_did_document;
 use neco_atproto_identity::resolver::IdentityResolver;
 use neco_atproto_identity::types::SourceKind;
+use neco_atproto_identity::EcdsaSignature;
 use neco_atproto_repo::commit_sign::{CommitSignError, CommitSigner, VerifiedUnsignedCommit};
 use neco_atproto_repo::commit_verify::{verify_commit_signature, SigningKey};
-use neco_atproto_repo::CommitData;
+use neco_atproto_repo::{CommitData, UnsignedCommitData};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as IdentityJsonValue;
 
@@ -22,23 +23,182 @@ use crate::content_hash::{cid_multibase, sha256_hex, ContentHashFailure};
 
 static KEY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RepositorySigningFailure {
     BearerDidMismatch,
-    RepositoryDidMismatch,
-    AccountNotHosted,
-    AccountAuthorizationDenied,
+    RepositoryDidMismatch {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
+    AccountNotHosted {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
+    AccountAuthorizationDenied {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     LifecycleInactive,
-    DidDocumentMismatch,
+    DidDocumentMismatch {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     KeyMismatch,
-    StaleCapability,
-    KeyUnavailable,
-    ExternalPortFailure(String),
-    InvalidKey,
-    InvalidSignature,
+    StaleCapability {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
+    KeyUnavailable {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
+    ExternalPortFailure {
+        detail: String,
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
+    InvalidKey {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
+    InvalidSignature {
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     Identity(neco_atproto_identity::failure::IdentityFailure),
-    FileSecurity(String),
+    FileSecurity {
+        detail: String,
+        source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+    },
     Hash(ContentHashFailure),
+    Clock(std::time::SystemTimeError),
+}
+
+impl RepositorySigningFailure {
+    fn boxed<E: std::error::Error + Send + Sync + 'static>(
+        source: E,
+    ) -> Option<Box<dyn std::error::Error + Send + Sync + 'static>> {
+        Some(Box::new(source))
+    }
+
+    pub fn repository_did_mismatch() -> Self {
+        Self::RepositoryDidMismatch { source: None }
+    }
+
+    pub fn repository_did_mismatch_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::RepositoryDidMismatch {
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn account_not_hosted() -> Self {
+        Self::AccountNotHosted { source: None }
+    }
+
+    pub fn account_not_hosted_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::AccountNotHosted {
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn account_authorization_denied() -> Self {
+        Self::AccountAuthorizationDenied { source: None }
+    }
+
+    pub fn account_authorization_denied_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::AccountAuthorizationDenied {
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn did_document_mismatch() -> Self {
+        Self::DidDocumentMismatch { source: None }
+    }
+
+    pub fn did_document_mismatch_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::DidDocumentMismatch {
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn stale_capability() -> Self {
+        Self::StaleCapability { source: None }
+    }
+
+    pub fn stale_capability_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::StaleCapability {
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn key_unavailable() -> Self {
+        Self::KeyUnavailable { source: None }
+    }
+
+    pub fn key_unavailable_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::KeyUnavailable {
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn external_port_failure(detail: impl Into<String>) -> Self {
+        Self::ExternalPortFailure {
+            detail: detail.into(),
+            source: None,
+        }
+    }
+
+    pub fn external_port_failure_with_source(
+        detail: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::ExternalPortFailure {
+            detail: detail.into(),
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn invalid_key() -> Self {
+        Self::InvalidKey { source: None }
+    }
+
+    pub fn invalid_key_with_source(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::InvalidKey {
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn invalid_signature() -> Self {
+        Self::InvalidSignature { source: None }
+    }
+
+    pub fn invalid_signature_with_source(
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::InvalidSignature {
+            source: Self::boxed(source),
+        }
+    }
+
+    pub fn file_security(detail: impl Into<String>) -> Self {
+        Self::FileSecurity {
+            detail: detail.into(),
+            source: None,
+        }
+    }
+
+    pub fn file_security_with_source(
+        detail: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::FileSecurity {
+            detail: detail.into(),
+            source: Self::boxed(source),
+        }
+    }
 }
 
 impl core::fmt::Display for RepositorySigningFailure {
@@ -50,16 +210,23 @@ impl core::fmt::Display for RepositorySigningFailure {
 impl std::error::Error for RepositorySigningFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::RepositoryDidMismatch { source }
+            | Self::AccountNotHosted { source }
+            | Self::AccountAuthorizationDenied { source }
+            | Self::DidDocumentMismatch { source }
+            | Self::StaleCapability { source }
+            | Self::KeyUnavailable { source }
+            | Self::ExternalPortFailure { source, .. }
+            | Self::InvalidKey { source }
+            | Self::InvalidSignature { source }
+            | Self::FileSecurity { source, .. } => source
+                .as_deref()
+                .map(|err| err as &(dyn std::error::Error + 'static)),
             Self::Identity(cause) => Some(cause),
             Self::Hash(cause) => Some(cause),
+            Self::Clock(cause) => Some(cause),
             _ => None,
         }
-    }
-}
-
-impl From<ContentHashFailure> for RepositorySigningFailure {
-    fn from(cause: ContentHashFailure) -> Self {
-        Self::Hash(cause)
     }
 }
 
@@ -145,33 +312,46 @@ impl PersistentRepositoryAuthorityPort {
     fn account_bytes(&self, did: &Did) -> Result<Vec<u8>, RepositorySigningFailure> {
         self.store
             .get_account_by_did(did.as_str())
-            .map_err(|error| RepositorySigningFailure::ExternalPortFailure(error.to_string()))?
-            .ok_or(RepositorySigningFailure::AccountNotHosted)
+            .map_err(|error| {
+                RepositorySigningFailure::external_port_failure_with_source("load account", error)
+            })?
+            .ok_or_else(RepositorySigningFailure::account_not_hosted)
     }
 
     pub(crate) fn decode_account(
         bytes: &[u8],
     ) -> Result<AccountAuthorityInput, RepositorySigningFailure> {
-        let value: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|error| RepositorySigningFailure::ExternalPortFailure(error.to_string()))?;
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+            RepositorySigningFailure::external_port_failure_with_source("decode account", error)
+        })?;
         let observed_did = json_required_string(&value, "did")?;
+        let did = Did::new(observed_did)
+            .map_err(RepositorySigningFailure::repository_did_mismatch_with_source)?;
+        let hosted = json_required_bool(&value, "hosted")?;
+        let declaration: crate::account_lifecycle::AccountDeclaration = serde_json::from_value(
+            value
+                .get("stateDeclaration")
+                .cloned()
+                .ok_or_else(RepositorySigningFailure::account_not_hosted)?,
+        )
+        .map_err(RepositorySigningFailure::account_not_hosted_with_source)?;
+        if declaration.did != did {
+            return Err(RepositorySigningFailure::repository_did_mismatch());
+        }
+        let availability = crate::account_lifecycle::derive_availability(&declaration)
+            .map_err(RepositorySigningFailure::account_not_hosted_with_source)?;
+        let lifecycle = if availability.is_available() {
+            RepositoryLifecycleState::EmbeddedPdsActive
+        } else {
+            RepositoryLifecycleState::EmbeddedPdsInactive
+        };
+        let lifecycle_revision = declaration.lifecycle_revision;
         Ok(AccountAuthorityInput {
-            did: Did::new(observed_did)
-                .map_err(|_| RepositorySigningFailure::RepositoryDidMismatch)?,
-            hosted: json_required_bool(&value, "hosted")?,
-            availability: serde_json::from_value(
-                value
-                    .get("availability")
-                    .cloned()
-                    .ok_or(RepositorySigningFailure::AccountNotHosted)?,
-            )
-            .map_err(|_| RepositorySigningFailure::AccountNotHosted)?,
-            lifecycle: match json_required_string(&value, "lifecycle")?.as_str() {
-                "EmbeddedPdsInactive" => RepositoryLifecycleState::EmbeddedPdsInactive,
-                "EmbeddedPdsActive" => RepositoryLifecycleState::EmbeddedPdsActive,
-                _ => return Err(RepositorySigningFailure::LifecycleInactive),
-            },
-            lifecycle_revision: json_required_u64(&value, "lifecycleRevision")?,
+            did,
+            hosted,
+            availability,
+            lifecycle,
+            lifecycle_revision,
         })
     }
 
@@ -190,20 +370,29 @@ impl RepositoryAuthorityPort for PersistentRepositoryAuthorityPort {
     }
 
     fn did_authority(&self, did: &Did) -> Result<DidAuthorityInput, RepositorySigningFailure> {
-        let document = self
-            .resolver
-            .lock()
-            .map_err(|_| {
-                RepositorySigningFailure::ExternalPortFailure(
-                    "identity resolver mutex poisoned".to_owned(),
-                )
-            })?
+        let mut resolver = match self.resolver.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(RepositorySigningFailure::external_port_failure(
+                    "identity resolver mutex poisoned",
+                ));
+            }
+        };
+        let document = resolver
             .resolve_did(did)
             .map_err(RepositorySigningFailure::Identity)?;
+        drop(resolver);
         if document.id().as_str() != did.as_str() {
-            return Err(RepositorySigningFailure::DidDocumentMismatch);
+            return Err(RepositorySigningFailure::did_document_mismatch());
         }
-        let document_raw = document.raw().clone();
+        let document_raw =
+            crate::contracts::encode_exact_to_serde_value(document.raw()).map_err(|cause| {
+                RepositorySigningFailure::external_port_failure_with_source(
+                    "DID document conversion failed",
+                    cause,
+                )
+            })?;
         let document_revision =
             identity_document_revision(&document_raw).map_err(RepositorySigningFailure::Hash)?;
         Ok(DidAuthorityInput {
@@ -211,7 +400,7 @@ impl RepositoryAuthorityPort for PersistentRepositoryAuthorityPort {
             pds_endpoint: document
                 .pds_endpoint()
                 .map_err(|cause| RepositorySigningFailure::Identity(cause.clone()))?
-                .ok_or(RepositorySigningFailure::DidDocumentMismatch)?
+                .ok_or_else(RepositorySigningFailure::did_document_mismatch)?
                 .to_owned(),
             document_revision,
             document_raw,
@@ -227,29 +416,35 @@ impl RepositoryAuthorityPort for PersistentRepositoryAuthorityPort {
         did: &Did,
         capability_identity: &str,
     ) -> Result<bool, RepositorySigningFailure> {
-        let metadata = self
-            .store
-            .metadata_store()
-            .map_err(|error| RepositorySigningFailure::ExternalPortFailure(error.to_string()))?;
+        let metadata = self.store.metadata_store().map_err(|error| {
+            RepositorySigningFailure::external_port_failure_with_source("metadata store", error)
+        })?;
+        let now = crate::api::pds_current_timestamp().map_err(RepositorySigningFailure::Clock)?;
         if let Some(active) = crate::oauth::service::is_oauth_capability_active(
             metadata.as_ref(),
             did.as_str(),
             capability_identity,
-            crate::api::pds_current_timestamp(),
+            now,
         )
-        .map_err(|error| RepositorySigningFailure::ExternalPortFailure(error.to_string()))?
-        {
+        .map_err(|error| {
+            RepositorySigningFailure::external_port_failure_with_source(
+                "oauth capability lookup",
+                error,
+            )
+        })? {
             return Ok(active);
         }
         let Some(bytes) = self
             .store
             .get_session(capability_identity)
-            .map_err(|error| RepositorySigningFailure::ExternalPortFailure(error.to_string()))?
+            .map_err(|error| {
+                RepositorySigningFailure::external_port_failure_with_source("session lookup", error)
+            })?
         else {
             return Ok(false);
         };
         let value = crate::contracts::parse_exact_json_bytes(&bytes)
-            .map_err(|_| RepositorySigningFailure::AccountAuthorizationDenied)?;
+            .map_err(RepositorySigningFailure::account_authorization_denied_with_source)?;
         Ok(value
             .get("did")
             .and_then(necoherence::exact_json::JsonValue::as_str)
@@ -290,18 +485,8 @@ impl RepositoryPublicKey {
     }
 
     fn verification_key(&self) -> Result<SigningKey, RepositorySigningFailure> {
-        match self.key.algorithm() {
-            KeyAlgorithm::Secp256k1 => {
-                neco_secp::PublicKey::from_sec1_bytes(self.key.compressed_public_key())
-                    .map(SigningKey::K256)
-                    .map_err(|_| RepositorySigningFailure::InvalidKey)
-            }
-            KeyAlgorithm::P256 => {
-                neco_p256::PublicKey::from_sec1_bytes(self.key.compressed_public_key())
-                    .map(SigningKey::P256)
-                    .map_err(|_| RepositorySigningFailure::InvalidKey)
-            }
-        }
+        SigningKey::new(self.key.algorithm(), self.key.compressed_public_key())
+            .map_err(RepositorySigningFailure::invalid_key_with_source)
     }
 }
 
@@ -313,7 +498,7 @@ pub trait RepositoryKeyPort: Send + Sync {
         prepared: &PreparedRepositoryKey,
     ) -> Result<(), RepositorySigningFailure> {
         if prepared.preparation_identity().is_empty() {
-            return Err(RepositorySigningFailure::InvalidKey);
+            return Err(RepositorySigningFailure::invalid_key());
         }
         Ok(())
     }
@@ -345,7 +530,7 @@ pub trait RepositoryKeyPort: Send + Sync {
         prehash: [u8; 32],
     ) -> Result<[u8; 64], RepositorySigningFailure> {
         let _ = (did, prehash);
-        Err(RepositorySigningFailure::InvalidSignature)
+        Err(RepositorySigningFailure::invalid_signature())
     }
 }
 
@@ -362,7 +547,7 @@ impl PreparedRepositoryKey {
     ) -> Result<Self, RepositorySigningFailure> {
         let preparation_identity = preparation_identity.into();
         if preparation_identity.is_empty() {
-            return Err(RepositorySigningFailure::InvalidKey);
+            return Err(RepositorySigningFailure::invalid_key());
         }
         Ok(Self {
             preparation_identity,
@@ -394,12 +579,17 @@ pub struct FileRepositoryKeyPort {
 impl FileRepositoryKeyPort {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, RepositorySigningFailure> {
         let directory = directory.as_ref().to_path_buf();
-        fs::create_dir_all(&directory)
-            .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
+        fs::create_dir_all(&directory).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("create key directory", error)
+        })?;
         ensure_directory_owner_only(&directory)?;
         let prepared = directory.join("prepared");
-        fs::create_dir_all(&prepared)
-            .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
+        fs::create_dir_all(&prepared).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source(
+                "create prepared key directory",
+                error,
+            )
+        })?;
         ensure_directory_owner_only(&prepared)?;
         Ok(Self { directory })
     }
@@ -423,8 +613,8 @@ impl FileRepositoryKeyPort {
     }
 
     fn create_prepared_key(&self) -> Result<PreparedRepositoryKey, RepositorySigningFailure> {
-        let secret =
-            neco_secp::SecretKey::generate().map_err(|_| RepositorySigningFailure::InvalidKey)?;
+        let secret = neco_secp::SecretKey::generate()
+            .map_err(RepositorySigningFailure::invalid_key_with_source)?;
         let bytes = secret.to_bytes();
         let preparation_identity = format!(
             "{}-{}",
@@ -432,17 +622,20 @@ impl FileRepositoryKeyPort {
             KEY_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
         let prepared_path = self.prepared_key_path(&preparation_identity);
-        atomic_write(&prepared_path, &bytes)
-            .and_then(|()| restrict_owner_only(&prepared_path))
-            .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
+        atomic_write(&prepared_path, &bytes).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("write prepared key", error)
+        })?;
+        restrict_owner_only(&prepared_path).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("write prepared key", error)
+        })?;
         sync_directory(
             prepared_path
                 .parent()
-                .ok_or_else(|| RepositorySigningFailure::FileSecurity("prepared parent".into()))?,
+                .ok_or_else(|| RepositorySigningFailure::file_security("prepared parent"))?,
         )?;
         let public = secret
             .public_key()
-            .map_err(|_| RepositorySigningFailure::InvalidKey)?;
+            .map_err(RepositorySigningFailure::invalid_key_with_source)?;
         PreparedRepositoryKey::from_port(
             preparation_identity,
             RepositoryPublicKey::new(
@@ -473,25 +666,26 @@ impl FileRepositoryKeyPort {
         &self,
         path: &Path,
     ) -> Result<neco_secp::SecretKey, RepositorySigningFailure> {
-        let metadata =
-            fs::symlink_metadata(path).map_err(|_| RepositorySigningFailure::KeyUnavailable)?;
+        let metadata = fs::symlink_metadata(path)
+            .map_err(RepositorySigningFailure::key_unavailable_with_source)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(RepositorySigningFailure::FileSecurity(
-                "repository key must be a regular file".to_owned(),
+            return Err(RepositorySigningFailure::file_security(
+                "repository key must be a regular file",
             ));
         }
         ensure_file_owner_only(path, &metadata)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(path)
-            .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
+        let mut file = OpenOptions::new().read(true).open(path).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("open key", error)
+        })?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
-        let secret: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| RepositorySigningFailure::InvalidKey)?;
-        neco_secp::SecretKey::from_bytes(secret).map_err(|_| RepositorySigningFailure::InvalidKey)
+        file.read_to_end(&mut bytes).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("read key", error)
+        })?;
+        let Ok(secret) = <[u8; 32]>::try_from(bytes) else {
+            return Err(RepositorySigningFailure::invalid_key());
+        };
+        neco_secp::SecretKey::from_bytes(secret)
+            .map_err(RepositorySigningFailure::invalid_key_with_source)
     }
 }
 
@@ -510,7 +704,7 @@ impl RepositoryKeyPort for FileRepositoryKeyPort {
             neco_atproto_identity::did_key::KeyAlgorithm::Secp256k1,
             &(actual
                 .public_key()
-                .map_err(|_| RepositorySigningFailure::InvalidKey)?
+                .map_err(RepositorySigningFailure::invalid_key_with_source)?
                 .to_sec1_bytes()),
         )
         .map_err(RepositorySigningFailure::Identity)?;
@@ -534,7 +728,7 @@ impl RepositoryKeyPort for FileRepositoryKeyPort {
             }
             return Ok(BoundRepositoryKey {
                 did: did.clone(),
-                key_identity: public.identity()?,
+                key_identity: public.identity().map_err(RepositorySigningFailure::Hash)?,
                 public_key: public,
             });
         }
@@ -543,22 +737,24 @@ impl RepositoryKeyPort for FileRepositoryKeyPort {
             neco_atproto_identity::did_key::KeyAlgorithm::Secp256k1,
             &(actual
                 .public_key()
-                .map_err(|_| RepositorySigningFailure::InvalidKey)?
+                .map_err(RepositorySigningFailure::invalid_key_with_source)?
                 .to_sec1_bytes()),
         )
         .map_err(RepositorySigningFailure::Identity)?;
         if &public != prepared.public_key() {
             return Err(RepositorySigningFailure::KeyMismatch);
         }
-        fs::hard_link(&prepared_path, &final_path)
-            .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
-        restrict_owner_only(&final_path)
-            .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
+        fs::hard_link(&prepared_path, &final_path).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("link key", error)
+        })?;
+        restrict_owner_only(&final_path).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("restrict key permissions", error)
+        })?;
         sync_file(&final_path)?;
         sync_directory(&self.directory)?;
         Ok(BoundRepositoryKey {
             did: did.clone(),
-            key_identity: public.identity()?,
+            key_identity: public.identity().map_err(RepositorySigningFailure::Hash)?,
             public_key: public,
         })
     }
@@ -571,17 +767,21 @@ impl RepositoryKeyPort for FileRepositoryKeyPort {
         match fs::remove_file(path) {
             Ok(()) => sync_directory(&self.directory.join("prepared")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(RepositorySigningFailure::FileSecurity(error.to_string())),
+            Err(error) => Err(RepositorySigningFailure::file_security_with_source(
+                "discard prepared key",
+                error,
+            )),
         }
     }
 
     fn unbind_key(&self, did: &Did, key_identity: &str) -> Result<(), RepositorySigningFailure> {
         let current = self.public_key(did)?;
-        if current.identity()? != key_identity {
+        if current.identity().map_err(RepositorySigningFailure::Hash)? != key_identity {
             return Err(RepositorySigningFailure::KeyMismatch);
         }
-        fs::remove_file(self.key_path(did)?)
-            .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
+        fs::remove_file(self.key_path(did)?).map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("remove key", error)
+        })?;
         sync_directory(&self.directory)
     }
 
@@ -589,7 +789,7 @@ impl RepositoryKeyPort for FileRepositoryKeyPort {
         let public = self
             .read_secret(did)?
             .public_key()
-            .map_err(|_| RepositorySigningFailure::InvalidKey)?;
+            .map_err(RepositorySigningFailure::invalid_key_with_source)?;
         let bytes = public.to_sec1_bytes();
         RepositoryPublicKey::new(
             neco_atproto_identity::did_key::KeyAlgorithm::Secp256k1,
@@ -604,7 +804,7 @@ impl RepositoryKeyPort for FileRepositoryKeyPort {
         unsigned_commit: &VerifiedUnsignedCommit,
     ) -> Result<[u8; 64], RepositorySigningFailure> {
         if unsigned_commit.did() != did {
-            return Err(RepositorySigningFailure::RepositoryDidMismatch);
+            return Err(RepositorySigningFailure::repository_did_mismatch());
         }
         let prehash = unsigned_commit
             .prehash()
@@ -612,7 +812,7 @@ impl RepositoryKeyPort for FileRepositoryKeyPort {
         self.read_secret(did)?
             .sign_ecdsa_prehash(prehash)
             .map(|signature| signature.to_bytes())
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)
     }
 
     fn sign_prehash(
@@ -623,7 +823,7 @@ impl RepositoryKeyPort for FileRepositoryKeyPort {
         self.read_secret(did)?
             .sign_ecdsa_prehash(prehash)
             .map(|signature| signature.to_bytes())
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)
     }
 }
 
@@ -690,35 +890,35 @@ impl CommitDidAuthorityReceipt {
         observed_at_unix_millis: u64,
     ) -> Result<Self, RepositorySigningFailure> {
         if commit.did() != &authority.did {
-            return Err(RepositorySigningFailure::RepositoryDidMismatch);
+            return Err(RepositorySigningFailure::repository_did_mismatch());
         }
         let parsed = neco_atproto_repo::core_cid_to_binary(commit_cid)
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)?;
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)?;
         let computed =
             neco_atproto_repo::cid_bridge::compute_cid(parsed.codec(), signed_commit_bytes)
                 .map_err(|cause| RepositorySigningFailure::Hash(ContentHashFailure::Cid(cause)))?;
         if computed != parsed {
-            return Err(RepositorySigningFailure::InvalidSignature);
+            return Err(RepositorySigningFailure::invalid_signature());
         }
         let decoded = CommitData::decode(signed_commit_bytes)
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)?;
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)?;
         if &decoded != commit
             || decoded
                 .signed_bytes()
-                .map_err(|_| RepositorySigningFailure::InvalidSignature)?
+                .map_err(RepositorySigningFailure::invalid_signature_with_source)?
                 != signed_commit_bytes
         {
-            return Err(RepositorySigningFailure::InvalidSignature);
+            return Err(RepositorySigningFailure::invalid_signature());
         }
         let document = authority.document_raw.clone();
         let repository_signing_key =
             document_signing_key(&document).map_err(RepositorySigningFailure::Identity)?;
         let public = RepositoryPublicKey::from_did_key_for_state(&repository_signing_key)?;
         verify_commit_signature(commit, &public.verification_key()?)
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)?;
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)?;
         let unsigned_bytes = commit
             .unsigned_bytes()
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)?;
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)?;
         let raw_cid = |bytes: &[u8]| {
             cid_multibase(neco_cid::Codec::Raw, bytes).map_err(RepositorySigningFailure::Hash)
         };
@@ -728,7 +928,7 @@ impl CommitDidAuthorityReceipt {
             || authority.observation_source.is_empty()
             || authority.authority_kind != DidAuthorityKind::for_did(&authority.did)
         {
-            return Err(RepositorySigningFailure::DidDocumentMismatch);
+            return Err(RepositorySigningFailure::did_document_mismatch());
         }
         let authority_kind = authority.authority_kind.as_str().to_owned();
         let authority_observation_identity = commit_authority_observation_identity(
@@ -761,7 +961,9 @@ impl CommitDidAuthorityReceipt {
             verifier_identity: "neco-atproto.commit-did-authority".to_owned(),
             verifier_version: 1,
             repository_signing_key,
-            repository_signing_key_identity: public.identity()?,
+            repository_signing_key_identity: public
+                .identity()
+                .map_err(RepositorySigningFailure::Hash)?,
         };
         receipt.identity = receipt.compute_identity()?;
         Ok(receipt)
@@ -813,8 +1015,9 @@ impl CommitDidAuthorityReceipt {
         let document_cid = cid_multibase(neco_cid::Codec::Raw, &self.did_document_bytes)
             .map_err(RepositorySigningFailure::Hash)?;
         let document: serde_json::Value = serde_json::from_slice(&self.did_document_bytes)
-            .map_err(|_| RepositorySigningFailure::DidDocumentMismatch)?;
-        let did = Did::new(&self.did).map_err(|_| RepositorySigningFailure::DidDocumentMismatch)?;
+            .map_err(RepositorySigningFailure::did_document_mismatch_with_source)?;
+        let did = Did::new(&self.did)
+            .map_err(RepositorySigningFailure::did_document_mismatch_with_source)?;
         let decoded = decode_did_document(
             &did,
             &self.did_document_bytes,
@@ -826,7 +1029,7 @@ impl CommitDidAuthorityReceipt {
         let pds_endpoint = decoded
             .pds_endpoint()
             .map_err(|cause| RepositorySigningFailure::Identity(cause.clone()))?
-            .ok_or(RepositorySigningFailure::DidDocumentMismatch)?;
+            .ok_or_else(RepositorySigningFailure::did_document_mismatch)?;
         let observed_key =
             document_signing_key(&document).map_err(RepositorySigningFailure::Identity)?;
         if self.identity != self.compute_identity()?
@@ -838,7 +1041,7 @@ impl CommitDidAuthorityReceipt {
             || self.authority_kind
                 != DidAuthorityKind::for_did(
                     &Did::new(&self.did)
-                        .map_err(|_| RepositorySigningFailure::DidDocumentMismatch)?,
+                        .map_err(RepositorySigningFailure::did_document_mismatch_with_source)?,
                 )
                 .as_str()
             || self.resolver_source_identity.is_empty()
@@ -861,10 +1064,11 @@ impl CommitDidAuthorityReceipt {
             || document_cid != self.did_document_bytes_cid
             || observed_key != self.repository_signing_key
             || RepositoryPublicKey::from_did_key_for_state(&self.repository_signing_key)?
-                .identity()?
+                .identity()
+                .map_err(RepositorySigningFailure::Hash)?
                 != self.repository_signing_key_identity
         {
-            return Err(RepositorySigningFailure::StaleCapability);
+            return Err(RepositorySigningFailure::stale_capability());
         }
         Ok(())
     }
@@ -878,20 +1082,20 @@ impl CommitDidAuthorityReceipt {
         self.validate_preserved()?;
         if commit
             .signed_bytes()
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)?
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)?
             != signed_commit_bytes
         {
-            return Err(RepositorySigningFailure::InvalidSignature);
+            return Err(RepositorySigningFailure::invalid_signature());
         }
         let parsed = neco_atproto_repo::core_cid_to_binary(commit_cid)
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)?;
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)?;
         let signed_bytes_cid = cid_multibase(neco_cid::Codec::Raw, signed_commit_bytes)
             .map_err(RepositorySigningFailure::Hash)?;
         let signature_target_cid = cid_multibase(
             neco_cid::Codec::Raw,
             &commit
                 .unsigned_bytes()
-                .map_err(|_| RepositorySigningFailure::InvalidSignature)?,
+                .map_err(RepositorySigningFailure::invalid_signature_with_source)?,
         )
         .map_err(RepositorySigningFailure::Hash)?;
         let computed =
@@ -903,12 +1107,12 @@ impl CommitDidAuthorityReceipt {
             || self.signed_commit_bytes_cid != signed_bytes_cid
             || self.signature_target_bytes_cid != signature_target_cid
         {
-            return Err(RepositorySigningFailure::InvalidSignature);
+            return Err(RepositorySigningFailure::invalid_signature());
         }
         let key = RepositoryPublicKey::from_did_key_for_state(&self.repository_signing_key)?
             .verification_key()?;
         verify_commit_signature(commit, &key)
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)
     }
 }
 
@@ -953,12 +1157,14 @@ impl RepositoryAuthorityReceipt {
             "accountObservationRevision": self.account_observation_revision,
             "lifecycleRevision": self.lifecycle_revision,
         }))
-        .map_err(|error| RepositorySigningFailure::ExternalPortFailure(error.to_string()))
+        .map_err(|error| {
+            RepositorySigningFailure::external_port_failure_with_source("encode receipt", error)
+        })
     }
 
     pub fn verification_key(&self) -> Result<SigningKey, RepositorySigningFailure> {
         let public = RepositoryPublicKey::from_did_key_for_state(&self.did_key)?;
-        if public.identity()? != self.key_identity {
+        if public.identity().map_err(RepositorySigningFailure::Hash)? != self.key_identity {
             return Err(RepositorySigningFailure::KeyMismatch);
         }
         public.verification_key()
@@ -995,10 +1201,16 @@ impl RepositorySigningService {
         }
         let (capability, receipt) =
             self.verify_current(repository_did, actor_capability_identity)?;
-        self.capabilities
-            .lock()
-            .map_err(|_| RepositorySigningFailure::ExternalPortFailure("capability mutex".into()))?
-            .insert(repository_did.as_str().to_owned(), capability);
+        let mut capabilities = match self.capabilities.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(RepositorySigningFailure::external_port_failure(
+                    "capability mutex",
+                ));
+            }
+        };
+        capabilities.insert(repository_did.as_str().to_owned(), capability);
         Ok(receipt)
     }
 
@@ -1018,11 +1230,11 @@ impl RepositorySigningService {
         let authority = self.authority_port.did_authority(commit.did())?;
         let observed_at_unix_millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| RepositorySigningFailure::ExternalPortFailure("system clock".to_owned()))?
+            .map_err(RepositorySigningFailure::Clock)?
             .as_millis()
             .try_into()
-            .map_err(|_| {
-                RepositorySigningFailure::ExternalPortFailure("system clock".to_owned())
+            .map_err(|err| {
+                RepositorySigningFailure::external_port_failure_with_source("system clock", err)
             })?;
         CommitDidAuthorityReceipt::verified(
             commit_cid,
@@ -1050,21 +1262,28 @@ impl RepositorySigningService {
             .document()
             .map_err(RepositorySigningFailure::Identity)?;
         if account.did != *did || !account.hosted || document.id() != did {
-            return Err(RepositorySigningFailure::AccountNotHosted);
+            return Err(RepositorySigningFailure::account_not_hosted());
         }
+        let document_raw =
+            crate::contracts::encode_exact_to_serde_value(document.raw()).map_err(|cause| {
+                RepositorySigningFailure::external_port_failure_with_source(
+                    "DID document conversion failed",
+                    cause,
+                )
+            })?;
         let did_key =
-            document_signing_key(document.raw()).map_err(RepositorySigningFailure::Identity)?;
+            document_signing_key(&document_raw).map_err(RepositorySigningFailure::Identity)?;
         let public = self.key_port.public_key(did)?;
         if public.did_key() != did_key {
             return Err(RepositorySigningFailure::KeyMismatch);
         }
         Ok(RepositoryAuthorityReceipt {
             did: did.clone(),
-            key_identity: public.identity()?,
+            key_identity: public.identity().map_err(RepositorySigningFailure::Hash)?,
             did_key,
-            did_document_cid: identity_document_revision(document.raw())
+            did_document_cid: identity_document_revision(&document_raw)
                 .map_err(RepositorySigningFailure::Hash)?,
-            did_document_revision: identity_document_revision(document.raw())
+            did_document_revision: identity_document_revision(&document_raw)
                 .map_err(RepositorySigningFailure::Hash)?,
             account_observation_revision: account.availability.receipt().observation_revision(),
             lifecycle_revision: account.lifecycle_revision,
@@ -1084,6 +1303,14 @@ impl RepositorySigningService {
         self.key_port.discard_prepared_key(prepared)
     }
 
+    pub(crate) fn unbind_account_key(
+        &self,
+        did: &Did,
+        key_identity: &str,
+    ) -> Result<(), RepositorySigningFailure> {
+        self.key_port.unbind_key(did, key_identity)
+    }
+
     pub(crate) fn validate_prepared_account_key(
         &self,
         prepared: &PreparedRepositoryKey,
@@ -1097,7 +1324,7 @@ impl RepositorySigningService {
         key_identity: &str,
     ) -> Result<(), RepositorySigningFailure> {
         let public = self.key_port.public_key(did)?;
-        if public.identity()? != key_identity {
+        if public.identity().map_err(RepositorySigningFailure::Hash)? != key_identity {
             return Err(RepositorySigningFailure::KeyMismatch);
         }
         Ok(())
@@ -1148,11 +1375,12 @@ impl RepositorySigningService {
         saved_receipt: Option<&[u8]>,
     ) -> Result<(), RepositorySigningFailure> {
         let saved_key_identity =
-            saved_key_identity.ok_or(RepositorySigningFailure::KeyUnavailable)?;
-        let saved_receipt = saved_receipt.ok_or(RepositorySigningFailure::DidDocumentMismatch)?;
+            saved_key_identity.ok_or_else(RepositorySigningFailure::key_unavailable)?;
+        let saved_receipt =
+            saved_receipt.ok_or_else(RepositorySigningFailure::did_document_mismatch)?;
         let account = self.authority_port.account_authority(did)?;
         if account.did != *did || !account.hosted {
-            return Err(RepositorySigningFailure::AccountNotHosted);
+            return Err(RepositorySigningFailure::account_not_hosted());
         }
         if account.availability.is_available()
             && account.lifecycle != RepositoryLifecycleState::EmbeddedPdsActive
@@ -1161,15 +1389,17 @@ impl RepositorySigningService {
         }
         let document = self.authority_port.did_authority(did)?;
         if document.did != *did {
-            return Err(RepositorySigningFailure::DidDocumentMismatch);
+            return Err(RepositorySigningFailure::did_document_mismatch());
         }
         let did_key = document_signing_key(&document.document_raw)
             .map_err(RepositorySigningFailure::Identity)?;
         let public_key = self.key_port.public_key(did)?;
         if public_key.did_key() != did_key {
-            return Err(RepositorySigningFailure::DidDocumentMismatch);
+            return Err(RepositorySigningFailure::did_document_mismatch());
         }
-        let key_identity = public_key.identity()?;
+        let key_identity = public_key
+            .identity()
+            .map_err(RepositorySigningFailure::Hash)?;
         if saved_key_identity != key_identity {
             return Err(RepositorySigningFailure::KeyMismatch);
         }
@@ -1178,7 +1408,7 @@ impl RepositorySigningService {
         let document_cid = cid_multibase(neco_cid::Codec::Raw, &document_bytes)
             .map_err(RepositorySigningFailure::Hash)?;
         let receipt: serde_json::Value = serde_json::from_slice(saved_receipt)
-            .map_err(|_| RepositorySigningFailure::DidDocumentMismatch)?;
+            .map_err(RepositorySigningFailure::did_document_mismatch_with_source)?;
         if receipt.get("did").and_then(serde_json::Value::as_str) != Some(did.as_str())
             || receipt
                 .get("keyIdentity")
@@ -1202,7 +1432,7 @@ impl RepositorySigningService {
                 .and_then(serde_json::Value::as_u64)
                 != Some(account.lifecycle_revision)
         {
-            return Err(RepositorySigningFailure::StaleCapability);
+            return Err(RepositorySigningFailure::stale_capability());
         }
         Ok(())
     }
@@ -1215,10 +1445,10 @@ impl RepositorySigningService {
     {
         let account = self.authority_port.account_authority(did)?;
         if account.did != *did {
-            return Err(RepositorySigningFailure::RepositoryDidMismatch);
+            return Err(RepositorySigningFailure::repository_did_mismatch());
         }
         if !account.hosted {
-            return Err(RepositorySigningFailure::AccountNotHosted);
+            return Err(RepositorySigningFailure::account_not_hosted());
         }
         let grant = crate::account::authorize_repository_write(
             did,
@@ -1232,7 +1462,7 @@ impl RepositorySigningService {
             crate::account::AccountAuthorizationFailure::LifecycleInactive => {
                 RepositorySigningFailure::LifecycleInactive
             }
-            _ => RepositorySigningFailure::AccountAuthorizationDenied,
+            other => RepositorySigningFailure::account_authorization_denied_with_source(other),
         })?;
         crate::account::consume_repository_write_grant(
             did,
@@ -1243,16 +1473,16 @@ impl RepositorySigningService {
             actor_capability_identity,
             &grant,
         )
-        .map_err(|_| RepositorySigningFailure::AccountAuthorizationDenied)?;
+        .map_err(RepositorySigningFailure::account_authorization_denied_with_source)?;
         let document = self.authority_port.did_authority(did)?;
         if !self
             .authority_port
             .session_capability_active(did, actor_capability_identity)?
         {
-            return Err(RepositorySigningFailure::StaleCapability);
+            return Err(RepositorySigningFailure::stale_capability());
         }
         if document.did != *did {
-            return Err(RepositorySigningFailure::DidDocumentMismatch);
+            return Err(RepositorySigningFailure::did_document_mismatch());
         }
         let raw = document.document_raw.clone();
         let did_key = document_signing_key(&raw).map_err(RepositorySigningFailure::Identity)?;
@@ -1261,7 +1491,9 @@ impl RepositorySigningService {
         if public_key.did_key() != did_key {
             return Err(RepositorySigningFailure::KeyMismatch);
         }
-        let key_identity = public_key.identity()?;
+        let key_identity = public_key
+            .identity()
+            .map_err(RepositorySigningFailure::Hash)?;
         let document_bytes = encode_identity_json(&raw);
         let did_document_cid = cid_multibase(neco_cid::Codec::Raw, &document_bytes)
             .map_err(RepositorySigningFailure::Hash)?;
@@ -1289,33 +1521,41 @@ impl RepositorySigningService {
         unsigned_commit: &VerifiedUnsignedCommit,
     ) -> Result<[u8; 64], RepositorySigningFailure> {
         if unsigned_commit.did() != did {
-            return Err(RepositorySigningFailure::RepositoryDidMismatch);
+            return Err(RepositorySigningFailure::repository_did_mismatch());
         }
-        let authorized = self
-            .capabilities
-            .lock()
-            .map_err(|_| RepositorySigningFailure::ExternalPortFailure("capability mutex".into()))?
-            .get(did.as_str())
-            .cloned()
-            .ok_or(RepositorySigningFailure::StaleCapability)?;
+        let authorized = {
+            let capabilities = match self.capabilities.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    drop(poisoned);
+                    return Err(RepositorySigningFailure::external_port_failure(
+                        "capability mutex",
+                    ));
+                }
+            };
+            capabilities
+                .get(did.as_str())
+                .cloned()
+                .ok_or_else(RepositorySigningFailure::stale_capability)?
+        };
         let (current, _) = self
             .verify_current(did, authorized.grant.actor_capability_identity())
-            .map_err(|_| RepositorySigningFailure::StaleCapability)?;
+            .map_err(RepositorySigningFailure::stale_capability_with_source)?;
         if current != authorized {
-            return Err(RepositorySigningFailure::StaleCapability);
+            return Err(RepositorySigningFailure::stale_capability());
         }
         let signature = self.key_port.sign(did, unsigned_commit)?;
         let public = self.key_port.public_key(did)?;
-        let commit = neco_atproto_repo::CommitData::new(
+        let commit = neco_atproto_repo::UnsignedCommitData::new(
             unsigned_commit.did().as_str().to_owned(),
             unsigned_commit.rev().as_str().to_owned(),
             unsigned_commit.data().clone(),
             unsigned_commit.prev().cloned(),
         )
-        .map_err(|_| RepositorySigningFailure::InvalidSignature)?
-        .with_sig(signature.to_vec());
+        .map_err(RepositorySigningFailure::invalid_signature_with_source)?
+        .with_sig(EcdsaSignature::from_array(signature));
         verify_commit_signature(&commit, &public.verification_key()?)
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)?;
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)?;
         Ok(signature)
     }
 
@@ -1324,22 +1564,30 @@ impl RepositorySigningService {
         did: &Did,
         prehash: [u8; 32],
     ) -> Result<[u8; 64], RepositorySigningFailure> {
-        let authorized = self
-            .capabilities
-            .lock()
-            .map_err(|_| RepositorySigningFailure::ExternalPortFailure("capability mutex".into()))?
-            .get(did.as_str())
-            .cloned()
-            .ok_or(RepositorySigningFailure::StaleCapability)?;
+        let authorized = {
+            let capabilities = match self.capabilities.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    drop(poisoned);
+                    return Err(RepositorySigningFailure::external_port_failure(
+                        "capability mutex",
+                    ));
+                }
+            };
+            capabilities
+                .get(did.as_str())
+                .cloned()
+                .ok_or_else(RepositorySigningFailure::stale_capability)?
+        };
         let (current, _) = self
             .verify_current(did, authorized.grant.actor_capability_identity())
-            .map_err(|_| RepositorySigningFailure::StaleCapability)?;
+            .map_err(RepositorySigningFailure::stale_capability_with_source)?;
         if current != authorized {
-            return Err(RepositorySigningFailure::StaleCapability);
+            return Err(RepositorySigningFailure::stale_capability());
         }
         self.key_port
             .sign_prehash(did, prehash)
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)
     }
 }
 
@@ -1356,41 +1604,41 @@ struct CreatedRepositorySigner {
 impl CommitSigner for CreatedRepositorySigner {
     fn sign(&self, unsigned: &VerifiedUnsignedCommit) -> Result<[u8; 64], CommitSignError> {
         if unsigned.did() != &self.receipt.did || unsigned.prev().is_some() {
-            return Err(CommitSignError::SignFailed);
+            return Err(CommitSignError::sign_failed());
         }
         self.service
             .validate_bound_account_key(&self.receipt.did, &self.receipt.key_identity)
-            .map_err(|_| CommitSignError::SignFailed)?;
+            .map_err(CommitSignError::sign_failed_with_source)?;
         let signature = self
             .service
             .key_port
             .sign(&self.receipt.did, unsigned)
-            .map_err(|_| CommitSignError::SignFailed)?;
+            .map_err(CommitSignError::sign_failed_with_source)?;
         let public = self
             .service
             .key_port
             .public_key(&self.receipt.did)
-            .map_err(|_| CommitSignError::SignFailed)?;
-        let commit = CommitData::new(
+            .map_err(CommitSignError::sign_failed_with_source)?;
+        let commit = UnsignedCommitData::new(
             unsigned.did().as_str().to_owned(),
             unsigned.rev().as_str().to_owned(),
             unsigned.data().clone(),
             None,
         )
-        .map_err(|_| CommitSignError::SignFailed)?
-        .with_sig(signature.to_vec());
+        .map_err(CommitSignError::sign_failed_with_source)?
+        .with_sig(EcdsaSignature::from_array(signature));
         verify_commit_signature(
             &commit,
             &public
                 .verification_key()
-                .map_err(|_| CommitSignError::SignFailed)?,
+                .map_err(CommitSignError::sign_failed_with_source)?,
         )
-        .map_err(|_| CommitSignError::SignFailed)?;
+        .map_err(CommitSignError::sign_failed_with_source)?;
         Ok(signature)
     }
 
     fn sign_prehash(&self, _prehash: [u8; 32]) -> Result<[u8; 64], CommitSignError> {
-        Err(CommitSignError::SignFailed)
+        Err(CommitSignError::sign_failed())
     }
 }
 
@@ -1398,13 +1646,13 @@ impl CommitSigner for AuthorityBoundRepositorySigner {
     fn sign(&self, unsigned_commit: &VerifiedUnsignedCommit) -> Result<[u8; 64], CommitSignError> {
         self.service
             .sign(&self.did, unsigned_commit)
-            .map_err(|_| CommitSignError::SignFailed)
+            .map_err(CommitSignError::sign_failed_with_source)
     }
 
     fn sign_prehash(&self, prehash: [u8; 32]) -> Result<[u8; 64], CommitSignError> {
         self.service
             .sign_prehash(&self.did, prehash)
-            .map_err(|_| CommitSignError::SignFailed)
+            .map_err(CommitSignError::sign_failed_with_source)
     }
 }
 
@@ -1435,15 +1683,18 @@ pub(crate) fn document_signing_key(
         "pds-document",
         SourceKind::Plc,
     )?;
-    let key = document.signing_key().ok_or_else(|| {
-        IdentityFailure::new(
-            IdentityFailureKind::Projection,
-            "pds_document_key",
-            document.origin(),
-            "verificationMethod",
-            "atproto signing key is missing",
-        )
-    })?;
+    let key = document
+        .signing_key()
+        .map_err(Clone::clone)?
+        .ok_or_else(|| {
+            IdentityFailure::new(
+                IdentityFailureKind::Projection,
+                "pds_document_key",
+                document.origin(),
+                "verificationMethod",
+                "atproto signing key is missing",
+            )
+        })?;
     Ok(encode_did_key(key))
 }
 
@@ -1486,7 +1737,7 @@ fn sync_file(path: &Path) -> Result<(), RepositorySigningFailure> {
         .read(true)
         .open(path)
         .and_then(|file| file.sync_all())
-        .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))
+        .map_err(|error| RepositorySigningFailure::file_security_with_source("sync file", error))
 }
 
 fn sync_directory(path: &Path) -> Result<(), RepositorySigningFailure> {
@@ -1494,7 +1745,9 @@ fn sync_directory(path: &Path) -> Result<(), RepositorySigningFailure> {
         .read(true)
         .open(path)
         .and_then(|directory| directory.sync_all())
-        .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))
+        .map_err(|error| {
+            RepositorySigningFailure::file_security_with_source("sync directory", error)
+        })
 }
 
 fn json_required_string(
@@ -1505,7 +1758,7 @@ fn json_required_string(
         .get(name)
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| RepositorySigningFailure::ExternalPortFailure(format!("{name} is absent")))
+        .ok_or_else(|| RepositorySigningFailure::external_port_failure(format!("{name} is absent")))
 }
 
 fn json_required_bool(
@@ -1515,31 +1768,23 @@ fn json_required_bool(
     value
         .get(name)
         .and_then(serde_json::Value::as_bool)
-        .ok_or_else(|| RepositorySigningFailure::ExternalPortFailure(format!("{name} is absent")))
-}
-
-fn json_required_u64(
-    value: &serde_json::Value,
-    name: &str,
-) -> Result<u64, RepositorySigningFailure> {
-    value
-        .get(name)
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| RepositorySigningFailure::ExternalPortFailure(format!("{name} is absent")))
+        .ok_or_else(|| RepositorySigningFailure::external_port_failure(format!("{name} is absent")))
 }
 
 #[cfg(unix)]
 pub(crate) fn ensure_directory_owner_only(path: &Path) -> Result<(), RepositorySigningFailure> {
     use std::os::unix::fs::PermissionsExt;
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))?;
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        RepositorySigningFailure::file_security_with_source("stat directory", error)
+    })?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(RepositorySigningFailure::FileSecurity(
-            "repository key directory must be a directory".to_owned(),
+        return Err(RepositorySigningFailure::file_security(
+            "repository key directory must be a directory",
         ));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| RepositorySigningFailure::FileSecurity(error.to_string()))
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+        RepositorySigningFailure::file_security_with_source("set directory permissions", error)
+    })
 }
 
 #[cfg(not(unix))]
@@ -1554,7 +1799,7 @@ pub(crate) fn ensure_file_owner_only(
 ) -> Result<(), RepositorySigningFailure> {
     use std::os::unix::fs::PermissionsExt;
     if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(RepositorySigningFailure::FileSecurity(format!(
+        return Err(RepositorySigningFailure::file_security(format!(
             "repository key has non-owner permissions: {}",
             path.display()
         )));
@@ -1611,7 +1856,10 @@ mod tests {
         ) -> Result<BoundRepositoryKey, RepositorySigningFailure> {
             Ok(BoundRepositoryKey {
                 did: did.clone(),
-                key_identity: prepared.public_key().identity()?,
+                key_identity: prepared
+                    .public_key()
+                    .identity()
+                    .map_err(RepositorySigningFailure::Hash)?,
                 public_key: prepared.public_key().clone(),
             })
         }
@@ -1633,16 +1881,14 @@ mod tests {
 
         fn public_key(&self, _did: &Did) -> Result<RepositoryPublicKey, RepositorySigningFailure> {
             if *self.fail.lock().expect("failure mutex") {
-                return Err(RepositorySigningFailure::ExternalPortFailure(
-                    "injected".to_owned(),
-                ));
+                return Err(RepositorySigningFailure::external_port_failure("injected"));
             }
             let public = self
                 .secret
                 .lock()
                 .expect("key mutex")
                 .public_key()
-                .map_err(|_| RepositorySigningFailure::InvalidKey)?;
+                .map_err(RepositorySigningFailure::invalid_key_with_source)?;
             Ok(RepositoryPublicKey::new(
                 neco_atproto_identity::did_key::KeyAlgorithm::Secp256k1,
                 &(public.to_sec1_bytes()),
@@ -1656,19 +1902,17 @@ mod tests {
             unsigned_commit: &VerifiedUnsignedCommit,
         ) -> Result<[u8; 64], RepositorySigningFailure> {
             if unsigned_commit.did() != did {
-                return Err(RepositorySigningFailure::RepositoryDidMismatch);
+                return Err(RepositorySigningFailure::repository_did_mismatch());
             }
             if *self.fail.lock().expect("failure mutex") {
-                return Err(RepositorySigningFailure::ExternalPortFailure(
-                    "injected".to_owned(),
-                ));
+                return Err(RepositorySigningFailure::external_port_failure("injected"));
             }
             self.secret
                 .lock()
                 .expect("key mutex")
                 .sign_ecdsa_prehash(unsigned_commit.prehash().expect("prehash"))
                 .map(|signature| signature.to_bytes())
-                .map_err(|_| RepositorySigningFailure::InvalidSignature)
+                .map_err(RepositorySigningFailure::invalid_signature_with_source)
         }
 
         fn sign_prehash(
@@ -1677,9 +1921,7 @@ mod tests {
             prehash: [u8; 32],
         ) -> Result<[u8; 64], RepositorySigningFailure> {
             if *self.fail.lock().expect("failure mutex") {
-                return Err(RepositorySigningFailure::ExternalPortFailure(
-                    "injected".to_owned(),
-                ));
+                return Err(RepositorySigningFailure::external_port_failure("injected"));
             }
             let _ = did;
             self.secret
@@ -1687,7 +1929,7 @@ mod tests {
                 .expect("key mutex")
                 .sign_ecdsa_prehash(prehash)
                 .map(|signature| signature.to_bytes())
-                .map_err(|_| RepositorySigningFailure::InvalidSignature)
+                .map_err(RepositorySigningFailure::invalid_signature_with_source)
         }
     }
 
@@ -1777,7 +2019,7 @@ mod tests {
                 .to_multibase(Base::Base32Lower),
         )
         .expect("cid");
-        let commit = neco_atproto_repo::CommitData::new(
+        let commit = neco_atproto_repo::UnsignedCommitData::new(
             did.as_str().to_owned(),
             "3k7c4o5j7z2ab".to_owned(),
             data,
@@ -1808,17 +2050,17 @@ mod tests {
         let (service, _, _, unsigned) = setup();
         let did = did();
         let other = Did::new("did:plc:bob123").expect("did");
-        assert_eq!(
+        assert!(matches!(
             service.authorize_public_write(&other, &did, "session-capability"),
             Err(RepositorySigningFailure::BearerDidMismatch)
-        );
+        ));
         service
             .authorize_public_write(&did, &did, "session-capability")
             .expect("authority");
-        assert_eq!(
+        assert!(matches!(
             service.sign(&other, &unsigned),
-            Err(RepositorySigningFailure::RepositoryDidMismatch)
-        );
+            Err(RepositorySigningFailure::RepositoryDidMismatch { .. })
+        ));
     }
 
     #[test]
@@ -1834,10 +2076,10 @@ mod tests {
                 5,
             )
             .expect("availability");
-        assert_eq!(
+        assert!(matches!(
             service.authorize_public_write(&did, &did, "session-capability"),
-            Err(RepositorySigningFailure::AccountAuthorizationDenied)
-        );
+            Err(RepositorySigningFailure::AccountAuthorizationDenied { .. })
+        ));
         let mut account = authority.account.lock().expect("account");
         account.availability = crate::account::AccountAvailability::from_wire(
             &did,
@@ -1848,17 +2090,17 @@ mod tests {
         )
         .expect("availability");
         drop(account);
-        assert_eq!(
+        assert!(matches!(
             service.authorize_public_write(&did, &did, "session-capability"),
-            Err(RepositorySigningFailure::AccountAuthorizationDenied)
-        );
+            Err(RepositorySigningFailure::AccountAuthorizationDenied { .. })
+        ));
         let mut account = authority.account.lock().expect("account");
         account.hosted = false;
         drop(account);
-        assert_eq!(
+        assert!(matches!(
             service.authorize_public_write(&did, &did, "session-capability"),
-            Err(RepositorySigningFailure::AccountNotHosted)
-        );
+            Err(RepositorySigningFailure::AccountNotHosted { .. })
+        ));
     }
 
     #[test]
@@ -1867,10 +2109,10 @@ mod tests {
         let did = did();
         authority.account.lock().expect("account").lifecycle =
             RepositoryLifecycleState::EmbeddedPdsInactive;
-        assert_eq!(
+        assert!(matches!(
             service.authorize_public_write(&did, &did, "session-capability"),
             Err(RepositorySigningFailure::LifecycleInactive)
-        );
+        ));
     }
 
     #[test]
@@ -1889,20 +2131,20 @@ mod tests {
                 5,
             )
             .expect("availability");
-        assert_eq!(
+        assert!(matches!(
             service.sign(&did, &unsigned),
-            Err(RepositorySigningFailure::StaleCapability)
-        );
+            Err(RepositorySigningFailure::StaleCapability { .. })
+        ));
 
         let (service, key, authority, unsigned) = setup();
         service
             .authorize_public_write(&did, &did, "session-capability")
             .expect("authority");
         key.rotate(8);
-        assert_eq!(
+        assert!(matches!(
             service.sign(&did, &unsigned),
-            Err(RepositorySigningFailure::StaleCapability)
-        );
+            Err(RepositorySigningFailure::StaleCapability { .. })
+        ));
         let new_did_key = key.public_key(&did).expect("public").did_key();
         *authority.document.lock().expect("document") = document(&did, &new_did_key, "doc-4");
         service
@@ -1922,10 +2164,10 @@ mod tests {
             .session_active
             .lock()
             .expect("actor capability mutex") = false;
-        assert_eq!(
+        assert!(matches!(
             service.sign(&did, &unsigned),
-            Err(RepositorySigningFailure::StaleCapability)
-        );
+            Err(RepositorySigningFailure::StaleCapability { .. })
+        ));
     }
 
     #[test]
@@ -1934,7 +2176,7 @@ mod tests {
         *key.fail.lock().expect("failure mutex") = true;
         assert!(matches!(
             service.authorize_public_write(&did(), &did(), "session-capability"),
-            Err(RepositorySigningFailure::ExternalPortFailure(_))
+            Err(RepositorySigningFailure::ExternalPortFailure { .. })
         ));
     }
 
@@ -1946,7 +2188,12 @@ mod tests {
         let key =
             RepositoryPublicKey::new(neco_atproto_identity::did_key::KeyAlgorithm::P256, &(bytes))
                 .expect("validated repository public key");
-        assert!(matches!(key.verification_key(), Ok(SigningKey::P256(_))));
+        assert_eq!(
+            key.verification_key()
+                .expect("verification key")
+                .algorithm(),
+            KeyAlgorithm::P256
+        );
         assert_eq!(
             parse_did_key(&key.did_key()).expect("did:key").algorithm(),
             KeyAlgorithm::P256
@@ -1969,7 +2216,10 @@ mod tests {
             ) -> Result<BoundRepositoryKey, RepositorySigningFailure> {
                 Ok(BoundRepositoryKey {
                     did: did.clone(),
-                    key_identity: prepared.public_key().identity()?,
+                    key_identity: prepared
+                        .public_key()
+                        .identity()
+                        .map_err(RepositorySigningFailure::Hash)?,
                     public_key: prepared.public_key().clone(),
                 })
             }
@@ -1996,7 +2246,7 @@ mod tests {
                 let public = self
                     .0
                     .public_key()
-                    .map_err(|_| RepositorySigningFailure::InvalidKey)?;
+                    .map_err(RepositorySigningFailure::invalid_key_with_source)?;
                 Ok(RepositoryPublicKey::new(
                     neco_atproto_identity::did_key::KeyAlgorithm::P256,
                     &(public.to_sec1_bytes()),
@@ -2010,12 +2260,12 @@ mod tests {
                 unsigned_commit: &VerifiedUnsignedCommit,
             ) -> Result<[u8; 64], RepositorySigningFailure> {
                 if unsigned_commit.did() != did {
-                    return Err(RepositorySigningFailure::RepositoryDidMismatch);
+                    return Err(RepositorySigningFailure::repository_did_mismatch());
                 }
                 self.0
                     .sign_ecdsa_prehash(unsigned_commit.prehash().expect("prehash"))
                     .map(|signature| signature.to_bytes())
-                    .map_err(|_| RepositorySigningFailure::InvalidSignature)
+                    .map_err(RepositorySigningFailure::invalid_signature_with_source)
             }
         }
 
@@ -2088,10 +2338,10 @@ mod tests {
         service
             .authorize_public_write(&did, &did, "session-capability")
             .expect("authority");
-        assert_eq!(
+        assert!(matches!(
             service.sign(&did, &unsigned),
-            Err(RepositorySigningFailure::InvalidSignature)
-        );
+            Err(RepositorySigningFailure::InvalidSignature { .. })
+        ));
     }
 
     #[test]
@@ -2104,7 +2354,7 @@ mod tests {
                 .to_multibase(Base::Base32Lower),
         )
         .expect("data CID");
-        let unsigned = CommitData::new(
+        let unsigned = UnsignedCommitData::new(
             did.as_str().to_owned(),
             "3k7c4o5j7z2ab".to_owned(),
             data,
@@ -2119,9 +2369,8 @@ mod tests {
             .expect("key")
             .sign_ecdsa_prehash(digest)
             .expect("signature")
-            .to_bytes()
-            .to_vec();
-        let commit = unsigned.with_sig(signature);
+            .to_bytes();
+        let commit = unsigned.with_sig(EcdsaSignature::from_array(signature));
         let signed = commit.signed_bytes().expect("signed bytes");
         let root = Cid::new(
             neco_cid::Cid::compute(Codec::DagCbor, &signed)
@@ -2138,9 +2387,11 @@ mod tests {
             ($field:ident, $value:expr) => {{
                 let mut changed = receipt.clone();
                 changed.$field = $value;
-                assert_eq!(
-                    changed.validate_preserved(),
-                    Err(RepositorySigningFailure::StaleCapability),
+                assert!(
+                    matches!(
+                        changed.validate_preserved(),
+                        Err(RepositorySigningFailure::StaleCapability { .. })
+                    ),
                     "{}",
                     stringify!($field)
                 );
@@ -2186,10 +2437,10 @@ mod tests {
         let port = FileRepositoryKeyPort::open(directory.path()).expect("port");
         let did = did();
         let discarded = port.prepare_key().expect("prepare");
-        assert_eq!(
+        assert!(matches!(
             port.public_key(&did),
-            Err(RepositorySigningFailure::KeyUnavailable)
-        );
+            Err(RepositorySigningFailure::KeyUnavailable { .. })
+        ));
         port.discard_prepared_key(&discarded).expect("discard");
         assert!(std::fs::read_dir(directory.path().join("prepared"))
             .expect("prepared directory")
@@ -2208,13 +2459,13 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("permissions");
             assert!(matches!(
                 port.public_key(&did),
-                Err(RepositorySigningFailure::FileSecurity(_))
+                Err(RepositorySigningFailure::FileSecurity { .. })
             ));
             fs::remove_file(&path).expect("remove");
             symlink("/dev/null", &path).expect("symlink");
             assert!(matches!(
                 port.public_key(&did),
-                Err(RepositorySigningFailure::FileSecurity(_))
+                Err(RepositorySigningFailure::FileSecurity { .. })
             ));
         }
     }

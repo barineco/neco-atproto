@@ -234,7 +234,9 @@ export class BinaryOutput {
 
 export class NetworkOperationResult {
   public constructor(
-    public readonly value: unknown,
+    public readonly status: number,
+    public readonly contentType: string | null,
+    public readonly body: Uint8Array,
     public readonly execution: OperationExecution,
   ) {}
 }
@@ -359,23 +361,12 @@ export async function executeNetworkOperation(
   if (response.status < 200n || response.status >= 300n) {
     throw new NetworkOperationFailure("status", execution, response.status);
   }
-  const encoding = descriptor.output.encoding;
-  let value: unknown;
-  if (encoding !== null && encoding !== "application/json") {
-    const mediaHeader = response.headers.find((h) => h.name.toLowerCase() === "content-type");
-    const mediaType = mediaHeader === undefined ? null : new TextDecoder().decode(mediaHeader.value);
-    if (mediaType === null || (encoding !== "*/*" && encoding !== mediaType)) {
-      throw new NetworkOperationFailure("decode", execution, mediaType);
-    }
-    value = new BinaryOutput(mediaType, responseBody);
-  } else if (responseBody.length === 0 && encoding === null) {
-    value = null;
-  } else {
-    try {
-      value = JSON.parse(new TextDecoder().decode(responseBody));
-    } catch (error) {
-      throw new NetworkOperationFailure("decode", execution, error);
-    }
-  }
-  return new NetworkOperationResult(value, execution);
+  const mediaHeader = response.headers.find((h) => h.name.toLowerCase() === "content-type");
+  const responseContentType = mediaHeader === undefined ? null : new TextDecoder().decode(mediaHeader.value);
+  return new NetworkOperationResult(
+    Number(response.status),
+    responseContentType,
+    responseBody,
+    execution,
+  );
 }

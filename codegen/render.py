@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 sys.dont_write_bytecode = True
 
 
@@ -18,6 +19,12 @@ from sdk_render import emit_sdk
 from goal_render import emit_goals
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def necoherence_generator_version() -> str:
+    cargo_toml = tomllib.loads((ROOT / "codegen/generator/Cargo.toml").read_text(encoding="utf-8"))
+    dep = cargo_toml["dependencies"]["necoherence-generator"]
+    return dep["version"] if isinstance(dep, dict) else str(dep)
 
 OUTPUTS = {
     "python": "packages/python/src/neco_atproto/lexicon.py",
@@ -187,12 +194,15 @@ def render_all(
         raise GenerationFailure("generated input agreement", "exchange differs from basis or signature library")
     sources, stubs, graph_gz, graph_meta = load_rendered_sources(rendered_dir)
     adapter_gz = compress_adapter_library(files["adapter_library"])
+    selection_bytes = (ROOT / "codegen/generator/declarations/sdk-selection.json").read_bytes()
+    selection = json.loads(selection_bytes)
     adapter_sources, dispatch_counts = emit_all(
         files["adapter_library"],
         files["signature_library"],
         sources,
         files["exchange"],
         files["basis"],
+        selection,
     )
     metadata = json.loads((rendered_dir / "report.json").read_bytes())
     for key, payload in files.items():
@@ -200,8 +210,6 @@ def render_all(
             raise GenerationFailure("generator digest agreement", key)
     adapter_value = json.loads(files["adapter_library"])
     signature_value = json.loads(files["signature_library"])
-    selection_bytes = (ROOT / "codegen/generator/declarations/sdk-selection.json").read_bytes()
-    selection = json.loads(selection_bytes)
     sdk_outputs = []
     goal_outputs = []
     catalog = None
@@ -276,7 +284,7 @@ def render_all(
     scope_digest = extract_scope_digest(sources)
     manifest = {
         "schema": "lexicon-generated-manifest@4",
-        "necoherence_version": "0.4.0",
+        "necoherence_version": necoherence_generator_version(),
         "necoherence_schema_sha256": digest(schema_path.read_bytes()),
         "graph_asset_sha256": graph_meta["sha256"],
         "adapter_asset_sha256": digest(adapter_gz),

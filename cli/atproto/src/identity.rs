@@ -2,7 +2,7 @@ use crate::{config, environment, failure::CliFailure};
 use neco_atproto_core::AtIdentifier;
 use neco_atproto_identity::{
     IdentityFailure, IdentityFailureKind, IdentityInfo, IdentityResolver, ResolvingIdentity,
-    StandardIdentityTransport, IDENTITY_HTTP_BODY_LIMITS,
+    StandardIdentityTransport, Witness, IDENTITY_HTTP_BODY_LIMITS,
 };
 use neco_atproto_xrpc::HttpHostAdapter;
 use necoherence::network_effect::HostConfiguration;
@@ -41,20 +41,24 @@ pub fn resolve(identifier: &str) -> Result<IdentityInfo, CliFailure> {
     let pds = config::get("pds-endpoint")?;
     let plc = config::get("plc-directory")?;
     let identifier = AtIdentifier::new(identifier).map_err(|failure| {
-        IdentityFailure::new(
-            IdentityFailureKind::InvalidSyntax,
-            "resolve_identity",
-            "CLI argument",
-            "identifier",
-            "invalid AT identifier",
+        CliFailure::Identity(
+            IdentityFailure::new(
+                IdentityFailureKind::InvalidSyntax,
+                "resolve_identity",
+                "CLI argument",
+                "identifier",
+                "invalid AT identifier",
+            )
+            .with_source(failure),
         )
-        .with_witness(format!("{:?}", failure))
     })?;
     let mut resolver = ResolvingIdentity::new(
         StandardIdentityTransport::new(identity_executor(&pds), identity_executor(&plc), web),
         environment::configured()?.0,
     );
-    Ok(resolver.resolve_identity(&identifier)?)
+    resolver
+        .resolve_identity(&identifier)
+        .map_err(CliFailure::Identity)
 }
 
 pub fn pds_endpoint(identity: &IdentityInfo) -> Result<&str, IdentityFailure> {
@@ -70,7 +74,7 @@ pub fn pds_endpoint(identity: &IdentityInfo) -> Result<&str, IdentityFailure> {
                 "service",
                 "DID document has no PDS endpoint",
             )
-            .with_witness(identity.did().as_str())
+            .with_witness(Witness::Did(identity.did().clone()))
         })
 }
 

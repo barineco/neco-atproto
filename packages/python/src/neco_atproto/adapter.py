@@ -207,6 +207,7 @@ PERMISSION_SETS: dict[str, PermissionSet] = {item["identity"]: item for item in 
 GROUPS = {item["id"]: item for item in SIGNATURE_LIBRARY["groups"]}
 ANNOTATIONS = tuple(SIGNATURE_LIBRARY["annotations"])
 AUTH_BASIS = {identity: item["auth_basis"] for table in (OPERATIONS, SUBSCRIPTIONS) for identity, item in table.items()}
+REFRESH_AUTH_OPERATIONS: frozenset[str] = frozenset(("com.atproto.server.deleteSession", "com.atproto.server.refreshSession"))
 EXTERNAL_CATALOG = LIBRARY["external"]
 UNSUPPORTED_ATTRIBUTES = tuple(LIBRARY["unsupported_attributes"])
 SEMANTIC_ISSUES = tuple(LIBRARY["semantic_issues"])

@@ -32,7 +32,9 @@ impl std::error::Error for ContentHashFailure {
 pub(crate) fn internal(
     condition: &'static str,
 ) -> impl FnOnce(ContentHashFailure) -> PdsContextError {
-    move |cause| PdsContextError::Internal(ServerFailure::new(condition).with_source(cause))
+    move |cause| {
+        PdsContextError::Internal(ServerFailure::new("internal", condition).with_source(cause))
+    }
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> Result<String, ContentHashFailure> {

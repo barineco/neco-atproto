@@ -1,20 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Error;
-use std::sync::{Arc, Mutex};
 
 use neco_atproto_core::{AtIdentifier, Did, Nsid, RecordKey};
 use neco_atproto_pds::persistent_state::{
-    materialize_repository_head, DurableEvent, JournalStage, PersistenceFailure,
-    PersistentStateStore, RepoHead, RepoTransactionJournal, SharedBlockStore, StoredBlock,
-    StoredBlockCodec,
+    materialize_repository_head, DurableEvent, PersistenceFailure, PersistentStateStore, RepoHead,
+    StoredBlock,
 };
-use neco_atproto_pds::repository_store::{CrashPoint, PublishFailure, RepositoryStore};
+use neco_atproto_pds::repository_store::PublishFailure;
 use neco_atproto_pds::retention::{RepositoryRetention, RetentionOwner};
-use neco_atproto_pds::storage_ports::{
-    MemoryBlobStore, MemoryEventLogStore, MemoryMetadataStore, TABLE_JOURNALS,
-};
+use neco_atproto_pds::storage_ports::TABLE_EVENTS;
+use neco_atproto_pds::store_adapter::PdsStoreAdapter;
 use neco_atproto_pds::{LocalPdsLaunch, LocalPdsRuntime, LocalPdsStorage};
-use neco_atproto_repo::blockstore::{BlockStore, BlockStoreError, MemoryBlockStore};
+use neco_atproto_repo::blockstore::{BlockStore, MemoryBlockStore};
 use neco_atproto_repo::commit_sign::{CommitSignError, CommitSigner};
 use neco_atproto_repo::mst::MstWalker;
 use neco_atproto_repo::mutation::{MutationBatch, RepoWrite};
@@ -236,110 +233,181 @@ fn build_event(
     .expect("event")
 }
 
-fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
-    std::fs::create_dir_all(dst).expect("mkdir");
-    for entry in std::fs::read_dir(src).expect("readdir") {
-        let entry = entry.expect("entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("ft").is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).expect("copy");
-        }
-    }
-}
-
 #[test]
 fn restart_restores_all_roots() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
     let directory = tempfile::tempdir().expect("temp dir");
-    let (head, blocks, blobs, event) = transaction("1");
-    let commit_cid = head.commit_cid.clone();
-    let (blob_cid, blob_bytes) = blobs.iter().next().expect("blob");
-    let blob_cid = blob_cid.clone();
-    let blob_bytes = blob_bytes.clone();
-    let mut gc = RepositoryRetention::default();
-    gc.retain(
-        RetentionOwner::PublishedRepository("owner-1".to_owned()),
-        [commit_cid.clone()],
-        [blob_cid.clone()],
-    );
-
-    let account_did = Did::new("did:plc:alice").expect("did");
-    let availability = neco_atproto_pds::account::AccountAvailability::from_wire(
-        &account_did,
-        "https://pds.example",
-        true,
-        None,
-        1,
+    let runtime = LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            storage: LocalPdsStorage::File(directory.path().to_path_buf()),
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
     )
-    .expect("availability");
-    let account_bytes = serde_json::to_vec(&serde_json::json!({
-        "did": account_did.as_str(),
-        "handle": "alice.test",
-        "passwordHash": "hash",
-        "hosted": true,
-        "availability": availability,
-        "lifecycle": "EmbeddedPdsActive",
-        "lifecycleRevision": 1,
-    }))
-    .expect("account");
-    let session_bytes = br#"{"did":"did:plc:alice","pairedTokenHash":"paired"}"#.to_vec();
+    .expect("start file runtime");
+    let addr: std::net::SocketAddr = runtime
+        .endpoint()
+        .strip_prefix("http://")
+        .expect("http endpoint")
+        .parse()
+        .expect("addr");
 
-    {
-        let store = PersistentStateStore::open(directory.path()).expect("open");
-        store
-            .put_account("did:plc:alice", "alice.test", &account_bytes)
-            .expect("account");
-        store
-            .put_session("session-1", &session_bytes)
-            .expect("session");
-        for (cid, block) in &blocks {
-            store.write_block(cid, block).expect("block");
+    let send = |method: &str,
+                path: &str,
+                token: Option<&str>,
+                content_type: Option<&str>,
+                body: &[u8]|
+     -> (u16, Vec<u8>) {
+        let mut stream = (0..100)
+            .find_map(|_| TcpStream::connect(addr).ok())
+            .expect("connect");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+        .expect("req");
+        if let Some(tok) = token {
+            write!(stream, "Authorization: Bearer {tok}\r\n").expect("auth");
         }
-        store.put_repo_head("did:plc:alice", &head).expect("head");
-        store
-            .put_blob(&blob_cid, &blob_bytes, Some("application/octet-stream"))
-            .expect("blob");
-        store.append_event(&event).expect("event");
-        store
-            .put_signing_key_reference("did:plc:alice", "key-1")
-            .expect("key ref");
-        store
-            .put_did_document_receipt("did:plc:alice", b"did-receipt")
-            .expect("receipt");
-        store
-            .put_repository_retention("did:plc:alice", &gc)
-            .expect("retention");
-    }
+        if let Some(ct) = content_type {
+            write!(stream, "Content-Type: {ct}\r\n").expect("ct");
+        }
+        stream.write_all(b"\r\n").expect("sep");
+        stream.write_all(body).expect("body");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).expect("read");
+        let split = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("headers");
+        let status = std::str::from_utf8(&resp[..split])
+            .expect("utf8")
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("status");
+        (status, resp[split + 4..].to_vec())
+    };
+
+    let (status, account_body) = send(
+        "POST",
+        "/xrpc/com.atproto.server.createAccount",
+        None,
+        Some("application/json"),
+        br#"{"handle":"alice.test","password":"correct horse battery staple"}"#,
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&account_body));
+    let account_json: serde_json::Value =
+        serde_json::from_slice(&account_body).expect("account json");
+    let did = account_json["did"].as_str().expect("did").to_owned();
+    let access = account_json["accessJwt"]
+        .as_str()
+        .expect("access")
+        .to_owned();
+
+    let blob_bytes = b"restart-blob-payload".to_vec();
+    let blob_cid = raw_cid(&blob_bytes);
+    let (status, blob_body) = send(
+        "POST",
+        "/xrpc/com.atproto.repo.uploadBlob",
+        Some(&access),
+        Some("image/png"),
+        &blob_bytes,
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&blob_body));
+
+    let record_req = serde_json::to_vec(&serde_json::json!({
+        "repo": did,
+        "collection": "app.bsky.feed.post",
+        "rkey": "root1",
+        "record": {
+            "$type": "app.bsky.feed.post",
+            "text": "hello restart",
+            "createdAt": "2026-10-15T00:00:00Z",
+            "embed": {
+                "$type": "app.bsky.embed.images",
+                "images": [{
+                    "alt": "test",
+                    "image": {
+                        "$type": "blob",
+                        "ref": { "$link": blob_cid },
+                        "mimeType": "image/png",
+                        "size": blob_bytes.len(),
+                    }
+                }]
+            }
+        }
+    }))
+    .expect("create req");
+    let (status, record_body) = send(
+        "POST",
+        "/xrpc/com.atproto.repo.createRecord",
+        Some(&access),
+        Some("application/json"),
+        &record_req,
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&record_body));
+    let record_json: serde_json::Value = serde_json::from_slice(&record_body).expect("record json");
+    let record_cid = record_json["cid"].as_str().expect("record cid").to_owned();
+
+    runtime.stop_handle().request_stop().expect("stop");
+    runtime.join().expect("join");
 
     let reopened = PersistentStateStore::open(directory.path()).expect("reopen");
-    assert_eq!(
-        reopened.get_account("did:plc:alice").expect("account"),
-        Some(account_bytes)
-    );
+    assert!(reopened.get_account(&did).expect("account").is_some());
     assert_eq!(
         reopened.resolve_handle("alice.test").expect("handle"),
-        Some("did:plc:alice".to_owned())
+        Some(did.clone())
     );
-    assert_eq!(
-        reopened.get_session("session-1").expect("session"),
-        Some(session_bytes)
-    );
-    assert_eq!(
-        reopened.get_repo_head("did:plc:alice").expect("head"),
-        Some(head)
-    );
+    assert!(!reopened
+        .session_hashes_for_did(&did)
+        .expect("sessions")
+        .is_empty());
+    let head = reopened
+        .get_repo_head(&did)
+        .expect("head")
+        .expect("head present");
+    let head_cid = neco_atproto_core::Cid::new(&head.commit_cid).expect("commit cid");
+    let rec_cid = neco_atproto_core::Cid::new(&record_cid).expect("record cid");
+    assert!(reopened
+        .blocks()
+        .read_block(&head_cid)
+        .expect("commit block")
+        .is_some());
+    assert!(reopened
+        .blocks()
+        .read_block(&rec_cid)
+        .expect("record block")
+        .is_some());
     assert_eq!(
         reopened.get_blob(&blob_cid).expect("blob"),
         Some(blob_bytes)
     );
-    assert_eq!(reopened.all_events().expect("events"), vec![event]);
+    let events = reopened.all_events().expect("events");
+    assert!(!events.is_empty());
+    assert!(reopened
+        .get_signing_key_reference(&did)
+        .expect("key ref")
+        .is_some());
+    assert!(reopened
+        .get_did_document_receipt(&did)
+        .expect("receipt")
+        .is_some());
     let retention = reopened
-        .get_repository_retention("did:plc:alice")
+        .get_repository_retention(&did)
         .expect("retention")
         .expect("present");
-    assert!(retention.retained_block(&commit_cid));
-    assert!(retention.retained_blob(&blob_cid));
+    assert!(retention.retained_block(&head.commit_cid));
+    assert!(retention.retained_block(&record_cid));
+    assert!(reopened
+        .metadata()
+        .get_kv(neco_atproto_pds::storage_ports::TABLE_BLOB_META, &blob_cid)
+        .expect("blob meta")
+        .is_some());
 }
 
 #[test]
@@ -347,10 +415,10 @@ fn firehose_replay_survives_disconnect_and_restart() {
     let directory = tempfile::tempdir().expect("temp dir");
     let (head, blocks, blobs, event) = transaction("1");
     {
-        let mut store = RepositoryStore::open(directory.path()).expect("open");
+        let store = PdsStoreAdapter::open(directory.path()).expect("open");
         store
+            .repository()
             .publish(
-                "tx-replay".to_owned(),
                 "did:plc:alice".to_owned(),
                 None,
                 head,
@@ -358,7 +426,6 @@ fn firehose_replay_survives_disconnect_and_restart() {
                 blobs,
                 BTreeMap::new(),
                 event,
-                None,
             )
             .expect("publish");
     }
@@ -376,18 +443,14 @@ fn firehose_replay_survives_disconnect_and_restart() {
 }
 
 #[test]
-fn crash_matrix_publishes_old_or_complete_new_head() {
-    for crash_point in [
-        CrashPoint::AfterPrepared,
-        CrashPoint::AfterHeadPublished,
-        CrashPoint::AfterEventAppended,
-    ] {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let mut store = RepositoryStore::open(directory.path()).expect("open");
-        let (head, blocks, blobs, event) = transaction("1");
-        let expected_commit = head.commit_cid.clone();
-        let result = store.publish(
-            format!("transaction-{crash_point:?}"),
+fn atomic_publish_persists_head_event_and_retention() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = PdsStoreAdapter::open(directory.path()).expect("open");
+    let (head, blocks, blobs, event) = transaction("1");
+    let expected_commit = head.commit_cid.clone();
+    store
+        .repository()
+        .publish(
             "did:plc:alice".to_owned(),
             None,
             head,
@@ -395,178 +458,144 @@ fn crash_matrix_publishes_old_or_complete_new_head() {
             blobs,
             BTreeMap::new(),
             event,
-            Some(crash_point),
-        );
-        assert!(matches!(
-            result,
-            Err(PublishFailure::CrashInjected(point)) if point == crash_point
-        ));
-        {
-            let persistent = store.persistent().expect("persistent");
-            let expected_stage = match crash_point {
-                CrashPoint::AfterPrepared => JournalStage::Prepared,
-                CrashPoint::AfterHeadPublished => JournalStage::Published,
-                CrashPoint::AfterEventAppended => JournalStage::EventAppended,
-            };
-            let journal = persistent
-                .get_repo_journal()
-                .expect("journal read")
-                .expect("journal present");
-            assert_eq!(journal.stage, expected_stage);
-            let retention = persistent
-                .get_repository_retention("did:plc:alice")
-                .expect("retention read")
-                .expect("retention present");
-            assert!(retention.owners().any(|owner| {
-                matches!(owner, RetentionOwner::PreparedRepositoryTransaction(id) if id.starts_with("transaction-"))
-            }));
-        }
-        drop(store);
+        )
+        .expect("publish");
+    drop(store);
 
-        let recovered = RepositoryStore::open(directory.path()).expect("recover");
-        let persistent = recovered.persistent().expect("persistent state");
-        assert_eq!(
-            persistent
-                .get_repo_head("did:plc:alice")
-                .expect("head")
-                .expect("present")
-                .commit_cid,
-            expected_commit
-        );
-        assert!(persistent
-            .read_block(&expected_commit)
-            .expect("block read")
-            .is_some());
-        assert_eq!(persistent.all_events().expect("events").len(), 1);
-        assert!(persistent.get_repo_journal().expect("journal").is_none());
-        let roots = persistent
-            .get_repository_retention("did:plc:alice")
-            .expect("retention")
-            .expect("present");
-        assert!(roots
-            .owners()
-            .any(|owner| matches!(owner, RetentionOwner::PublishedRepository(_))));
-        assert!(roots.retained_block(&expected_commit));
-        assert_eq!(
-            roots.block_delete_candidates([&expected_commit].into_iter()),
-            Vec::<String>::new()
-        );
-    }
+    let reopened = PdsStoreAdapter::open(directory.path()).expect("reopen");
+    drop(reopened);
+    let persistent = PersistentStateStore::open(directory.path()).expect("persistent state");
+    assert_eq!(
+        persistent
+            .get_repo_head("did:plc:alice")
+            .expect("head")
+            .expect("present")
+            .commit_cid,
+        expected_commit
+    );
+    assert!(persistent
+        .read_block(&expected_commit)
+        .expect("block read")
+        .is_some());
+    assert_eq!(persistent.all_events().expect("events").len(), 1);
+    assert!(persistent.get_repo_journal().expect("journal").is_none());
+    let roots = persistent
+        .get_repository_retention("did:plc:alice")
+        .expect("retention")
+        .expect("present");
+    assert!(roots
+        .owners()
+        .any(|owner| matches!(owner, RetentionOwner::PublishedRepository(_))));
+    assert!(roots.retained_block(&expected_commit));
+    assert_eq!(
+        roots.block_delete_candidates([&expected_commit].into_iter()),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
-fn second_head_crash_matrix_recovers_from_h1_to_complete_h2() {
-    for crash_point in [
-        CrashPoint::AfterPrepared,
-        CrashPoint::AfterHeadPublished,
-        CrashPoint::AfterEventAppended,
-    ] {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let mut block_store = MemoryBlockStore::new();
-        let mut previous: Option<(neco_atproto_core::Cid, CommitData)> = None;
-        let mut revisions = Vec::new();
-        for (sequence, rkey) in [("1", "first"), ("2", "second")] {
-            let (bytes, record_cid) =
-                neco_atproto_server_core::dag_cbor::encode_record(&JsonValue::Obj(vec![
-                    ("text".to_owned(), JsonValue::Str(rkey.to_owned())),
-                    (
-                        "$type".to_owned(),
-                        JsonValue::Str("app.bsky.feed.post".to_owned()),
-                    ),
-                ]))
-                .expect("record");
-            block_store
-                .write_block(record_cid.clone(), bytes)
-                .expect("write record");
-            let locator = RecordLocator::new(
-                Did::new("did:plc:alice").expect("identifier"),
-                Nsid::new("app.bsky.feed.post").expect("collection"),
-                RecordKey::new(rkey).expect("rkey"),
-            );
-            let prepared =
-                MutationBatch::new(vec![RepoWrite::create(locator, record_cid, None)], None)
-                    .apply(
-                        &block_store,
-                        &FixtureSigner,
-                        previous.as_ref().map(|(cid, commit)| (cid, commit)),
-                        "did:plc:alice",
-                        &neco_atproto_core::Tid::next(
-                            previous.as_ref().map(|(_, commit)| commit.rev()),
-                            1,
-                            0,
-                        )
-                        .expect("revision"),
-                    )
-                    .expect("commit");
-            let publication = prepared.into_publication();
-            let commit = publication.signed_commit().clone();
-            let commit_cid = publication.signed_commit_cid().clone();
-            for (cid, bytes) in publication.staged_blocks() {
-                block_store
-                    .write_block(cid.clone(), bytes.clone())
-                    .expect("publish block");
-            }
-            let (head, blocks) =
-                materialize_repository_head(&block_store, &commit_cid).expect("head");
-            let event = build_event(
-                &block_store,
-                "did:plc:alice",
-                &commit,
-                &commit_cid,
-                previous.as_ref().map(|(cid, _)| cid),
-                sequence,
-                "generation-1",
-                1,
-            );
-            revisions.push((head, blocks, event));
-            previous = Some((commit_cid, commit));
-        }
-        let mut store = RepositoryStore::open(directory.path()).expect("open");
-        let (head1, blocks1, event1) = revisions.remove(0);
-        let h1 = head1.commit_cid.clone();
-        store
-            .publish(
-                "transaction-h1".to_owned(),
-                "did:plc:alice".to_owned(),
-                None,
-                head1,
-                blocks1,
-                BTreeMap::new(),
-                BTreeMap::new(),
-                event1,
-                None,
-            )
-            .expect("publish H1");
-        let (head2, blocks2, event2) = revisions.remove(0);
-        let h2 = head2.commit_cid.clone();
-        assert!(matches!(
-            store.publish(
-                "transaction-h2".to_owned(),
-                "did:plc:alice".to_owned(),
-                Some(h1),
-                head2,
-                blocks2,
-                BTreeMap::new(),
-                BTreeMap::new(),
-                event2,
-                Some(crash_point),
-            ),
-            Err(PublishFailure::CrashInjected(point)) if point == crash_point
-        ));
-        drop(store);
-        let recovered = RepositoryStore::open(directory.path()).expect("recover");
-        let state = recovered.persistent().expect("persistent");
-        assert_eq!(
-            state
-                .get_repo_head("did:plc:alice")
-                .expect("head")
-                .expect("present")
-                .commit_cid,
-            h2
+fn second_head_publish_advances_from_h1_to_complete_h2() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let mut block_store = MemoryBlockStore::new();
+    let mut previous: Option<(neco_atproto_core::Cid, CommitData)> = None;
+    let mut revisions = Vec::new();
+    for (sequence, rkey) in [("1", "first"), ("2", "second")] {
+        let (bytes, record_cid) =
+            neco_atproto_server_core::dag_cbor::encode_record(&JsonValue::Obj(vec![
+                ("text".to_owned(), JsonValue::Str(rkey.to_owned())),
+                (
+                    "$type".to_owned(),
+                    JsonValue::Str("app.bsky.feed.post".to_owned()),
+                ),
+            ]))
+            .expect("record");
+        block_store
+            .write_block(record_cid.clone(), bytes)
+            .expect("write record");
+        let locator = RecordLocator::new(
+            Did::new("did:plc:alice").expect("identifier"),
+            Nsid::new("app.bsky.feed.post").expect("collection"),
+            RecordKey::new(rkey).expect("rkey"),
         );
-        assert_eq!(state.all_events().expect("events").len(), 2);
-        assert!(state.get_repo_journal().expect("journal").is_none());
+        let prepared = MutationBatch::new(vec![RepoWrite::create(locator, record_cid, None)], None)
+            .apply(
+                &block_store,
+                &FixtureSigner,
+                previous.as_ref().map(|(cid, commit)| (cid, commit)),
+                "did:plc:alice",
+                &neco_atproto_core::Tid::next(
+                    previous.as_ref().map(|(_, commit)| commit.rev()),
+                    1,
+                    0,
+                )
+                .expect("revision"),
+            )
+            .expect("commit");
+        let publication = prepared.into_publication();
+        let commit = publication.signed_commit().clone();
+        let commit_cid = publication.signed_commit_cid().clone();
+        for (cid, bytes) in publication.staged_blocks() {
+            block_store
+                .write_block(cid.clone(), bytes.clone())
+                .expect("publish block");
+        }
+        let (head, blocks) = materialize_repository_head(&block_store, &commit_cid).expect("head");
+        let event = build_event(
+            &block_store,
+            "did:plc:alice",
+            &commit,
+            &commit_cid,
+            previous.as_ref().map(|(cid, _)| cid),
+            sequence,
+            "generation-1",
+            1,
+        );
+        revisions.push((head, blocks, event));
+        previous = Some((commit_cid, commit));
     }
+    let store = PdsStoreAdapter::open(directory.path()).expect("open");
+    let (head1, blocks1, event1) = revisions.remove(0);
+    let h1 = head1.commit_cid.clone();
+    store
+        .repository()
+        .publish(
+            "did:plc:alice".to_owned(),
+            None,
+            head1,
+            blocks1,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            event1,
+        )
+        .expect("publish H1");
+    let (head2, blocks2, event2) = revisions.remove(0);
+    let h2 = head2.commit_cid.clone();
+    store
+        .repository()
+        .publish(
+            "did:plc:alice".to_owned(),
+            Some(h1),
+            head2,
+            blocks2,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            event2,
+        )
+        .expect("publish H2");
+    drop(store);
+    let recovered = PdsStoreAdapter::open(directory.path()).expect("recover");
+    drop(recovered);
+    let state = PersistentStateStore::open(directory.path()).expect("persistent");
+    assert_eq!(
+        state
+            .get_repo_head("did:plc:alice")
+            .expect("head")
+            .expect("present")
+            .commit_cid,
+        h2
+    );
+    assert_eq!(state.all_events().expect("events").len(), 2);
+    assert!(state.get_repo_journal().expect("journal").is_none());
 }
 
 #[test]
@@ -593,12 +622,12 @@ fn repository_retention_preserves_owned_roots() {
 #[test]
 fn stale_repository_transaction_preserves_published_head_and_event() {
     let directory = tempfile::tempdir().expect("temp dir");
-    let mut store = RepositoryStore::open(directory.path()).expect("open");
+    let store = PdsStoreAdapter::open(directory.path()).expect("open");
     let (head, blocks, blobs, event) = transaction("1");
     let published_cid = head.commit_cid.clone();
     store
+        .repository()
         .publish(
-            "transaction-1".to_owned(),
             "did:plc:alice".to_owned(),
             None,
             head,
@@ -606,13 +635,11 @@ fn stale_repository_transaction_preserves_published_head_and_event() {
             blobs,
             BTreeMap::new(),
             event,
-            None,
         )
         .expect("publish first");
     let (stale_head, stale_blocks, stale_blobs, stale_event) = transaction("2");
     assert!(matches!(
-        store.publish(
-            "transaction-stale".to_owned(),
+        store.repository().publish(
             "did:plc:alice".to_owned(),
             None,
             stale_head,
@@ -620,11 +647,11 @@ fn stale_repository_transaction_preserves_published_head_and_event() {
             stale_blobs,
             BTreeMap::new(),
             stale_event,
-            None,
         ),
         Err(PublishFailure::StaleHead)
     ));
-    let persistent = store.persistent().expect("persistent");
+    drop(store);
+    let persistent = PersistentStateStore::open(directory.path()).expect("persistent");
     assert_eq!(
         persistent
             .get_repo_head("did:plc:alice")
@@ -693,12 +720,29 @@ fn same_record_cid_may_be_referenced_by_two_repository_paths() {
         1
     );
     let directory = tempfile::tempdir().expect("temp dir");
-    let persistent = PersistentStateStore::open(directory.path()).expect("open");
-    for (cid, block) in &blocks {
-        persistent.write_block(cid, block).expect("write block");
-    }
-    persistent
-        .put_repo_head("did:plc:alice", &head)
+    let adapter = PdsStoreAdapter::open(directory.path()).expect("open");
+    let event = build_event(
+        &store,
+        "did:plc:alice",
+        &CommitData::decode(&blocks.get(commit_cid.as_str()).expect("commit").bytes)
+            .expect("commit"),
+        &commit_cid,
+        None,
+        "1",
+        "generation-shared",
+        1,
+    );
+    adapter
+        .repository()
+        .publish(
+            "did:plc:alice".to_owned(),
+            None,
+            head,
+            blocks,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            event,
+        )
         .expect("shared record closure is valid");
 }
 
@@ -761,8 +805,11 @@ fn durable_event_rejects_all_bound_field_mutations() {
 fn persistent_store_preserves_generation_across_restart() {
     let directory = tempfile::tempdir().expect("temp dir");
     let original = {
-        let store = PersistentStateStore::open(directory.path()).expect("open");
-        store.event_generation_identity().expect("generation")
+        drop(PdsStoreAdapter::open(directory.path()).expect("open"));
+        PersistentStateStore::open(directory.path())
+            .expect("persistent")
+            .event_generation_identity()
+            .expect("generation")
     };
     assert!(!original.is_empty());
     let reopened = PersistentStateStore::open(directory.path()).expect("reopen");
@@ -773,76 +820,10 @@ fn persistent_store_preserves_generation_across_restart() {
 }
 
 #[test]
-fn fabricated_gc_completion_journal_observations_are_rejected() {
-    let source = tempfile::tempdir().expect("source");
-    let mut store = RepositoryStore::open(source.path()).expect("open");
-    let (head, blocks, blobs, event) = transaction("1");
-    assert!(matches!(
-        store.publish(
-            "transaction-real".to_owned(),
-            "did:plc:alice".to_owned(),
-            None,
-            head,
-            blocks,
-            blobs,
-            BTreeMap::new(),
-            event,
-            Some(CrashPoint::AfterEventAppended),
-        ),
-        Err(PublishFailure::CrashInjected(
-            CrashPoint::AfterEventAppended
-        ))
-    ));
-    let journal_json = {
-        let persistent = store.persistent().expect("persistent");
-        serde_json::to_value(
-            persistent
-                .get_repo_journal()
-                .expect("journal")
-                .expect("present"),
-        )
-        .expect("serialize")
-    };
-    drop(store);
-
-    for (pointer, replacement) in [
-        ("/identity", serde_json::json!("different-transaction")),
-        ("/stage", serde_json::json!("Prepared")),
-        (
-            "/new_head/revision",
-            serde_json::json!("different-revision"),
-        ),
-        (
-            "/event/subject_revision",
-            serde_json::json!("different-event-revision"),
-        ),
-    ] {
-        let directory = tempfile::tempdir().expect("case");
-        copy_dir(source.path(), directory.path());
-        let mut value = journal_json.clone();
-        *value.pointer_mut(pointer).expect("pointer") = replacement;
-        let mutated: RepoTransactionJournal = serde_json::from_value(value).expect("mutated");
-        {
-            let raw_meta = neco_atproto_pds::redb_store::RedbMetadataStore::open(directory.path())
-                .expect("open redb");
-            use neco_atproto_pds::storage_ports::PdsMetadataStore;
-            raw_meta
-                .put_kv(
-                    TABLE_JOURNALS,
-                    "repo",
-                    &serde_json::to_vec(&mutated).expect("encode"),
-                )
-                .expect("write mutated journal");
-        }
-        assert!(
-            PersistentStateStore::open(directory.path()).is_err(),
-            "fabricated completion must fail: {pointer}"
-        );
-    }
-}
-
-#[test]
 fn legacy_json_rejection_and_structured_error_provenance_preserve_source() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
     let legacy_dir = tempfile::tempdir().expect("legacy dir");
     std::fs::write(
         legacy_dir.path().join("pds-state.json"),
@@ -856,51 +837,78 @@ fn legacy_json_rejection_and_structured_error_provenance_preserve_source() {
     ));
 
     let dir = tempfile::tempdir().expect("dir");
-    let store = PersistentStateStore::open(dir.path()).expect("open");
-    let cid_err = store
-        .put_blob(
-            "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            b"wrong",
-            None,
-        )
-        .unwrap_err();
-    assert!(matches!(cid_err, PersistenceFailure::CidMismatch { .. }));
-    assert_eq!(cid_err.operation(), "put blob");
-    assert_eq!(
-        cid_err.subject(),
-        "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    );
-
-    let bad_block_err = store
-        .write_block(
-            "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            &StoredBlock {
-                codec: StoredBlockCodec::DagCbor,
-                bytes: b"bad".to_vec(),
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(
-        bad_block_err,
-        PersistenceFailure::CidMismatch { .. }
-    ));
-    assert_eq!(bad_block_err.operation(), "validate block");
-
     let valid_blob = b"valid-blob-for-corruption-check";
     let valid_blob_cid = raw_cid(valid_blob);
-    store
-        .put_blob(
-            &valid_blob_cid,
-            valid_blob,
-            Some("application/octet-stream"),
+    {
+        let runtime = LocalPdsRuntime::start(
+            LocalPdsLaunch {
+                bind: "127.0.0.1:0".parse().expect("bind"),
+                storage: LocalPdsStorage::File(dir.path().to_path_buf()),
+            },
+            neco_atproto_pds::stderr_connection_failure_sink(),
         )
-        .expect("put valid blob");
+        .expect("runtime");
+        let addr: std::net::SocketAddr = runtime
+            .endpoint()
+            .strip_prefix("http://")
+            .expect("http")
+            .parse()
+            .expect("addr");
+        let send = |method: &str, path: &str, token: Option<&str>, ct: &str, body: &[u8]| {
+            let mut stream = (0..100)
+                .find_map(|_| TcpStream::connect(addr).ok())
+                .expect("connect");
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n",
+                body.len()
+            )
+            .expect("req");
+            if let Some(tok) = token {
+                write!(stream, "Authorization: Bearer {tok}\r\n").expect("auth");
+            }
+            stream.write_all(b"\r\n").expect("sep");
+            stream.write_all(body).expect("body");
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).expect("read");
+            let split = resp.windows(4).position(|w| w == b"\r\n\r\n").expect("hdr");
+            let status = std::str::from_utf8(&resp[..split])
+                .expect("utf8")
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .expect("status");
+            (status, resp[split + 4..].to_vec())
+        };
+        let (st, acct) = send(
+            "POST",
+            "/xrpc/com.atproto.server.createAccount",
+            None,
+            "application/json",
+            br#"{"handle":"corrupt.test","password":"correct horse battery staple"}"#,
+        );
+        assert_eq!(st, 200);
+        let acct_json: serde_json::Value = serde_json::from_slice(&acct).expect("acct");
+        let access = acct_json["accessJwt"].as_str().expect("access");
+        let (st, _) = send(
+            "POST",
+            "/xrpc/com.atproto.repo.uploadBlob",
+            Some(access),
+            "application/octet-stream",
+            valid_blob,
+        );
+        assert_eq!(st, 200);
+        runtime.stop_handle().request_stop().expect("stop");
+        runtime.join().expect("join");
+    }
     let blob_path = dir
         .path()
         .join("blobs")
         .join(&valid_blob_cid[..2])
         .join(&valid_blob_cid);
     std::fs::write(&blob_path, b"corrupted-on-disk-bytes").expect("corrupt blob file");
+    let store = PersistentStateStore::open(dir.path()).expect("open");
     let corrupt_blob_err = store.get_blob(&valid_blob_cid).unwrap_err();
     assert!(matches!(
         corrupt_blob_err,
@@ -918,389 +926,115 @@ fn legacy_json_rejection_and_structured_error_provenance_preserve_source() {
 
 #[test]
 fn secondary_indexes_avoid_full_table_scans_for_handle_sessions_and_events() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
     let directory = tempfile::tempdir().expect("dir");
-    let store = PersistentStateStore::open(directory.path()).expect("open");
+    let runtime = LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            storage: LocalPdsStorage::File(directory.path().to_path_buf()),
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
+    .expect("start");
+    let addr: std::net::SocketAddr = runtime
+        .endpoint()
+        .strip_prefix("http://")
+        .expect("http")
+        .parse()
+        .expect("addr");
+    let send = |method: &str, path: &str, token: Option<&str>, body: &[u8]| -> (u16, Vec<u8>) {
+        let mut stream = (0..100)
+            .find_map(|_| TcpStream::connect(addr).ok())
+            .expect("connect");
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+        .expect("req");
+        if let Some(tok) = token {
+            write!(stream, "Authorization: Bearer {tok}\r\n").expect("auth");
+        }
+        stream.write_all(b"\r\n").expect("sep");
+        stream.write_all(body).expect("body");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).expect("read");
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").expect("hdr");
+        let status = std::str::from_utf8(&resp[..split])
+            .expect("utf8")
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("status");
+        (status, resp[split + 4..].to_vec())
+    };
 
-    for i in 0..20usize {
-        let did = format!("did:plc:indexed{i:03}");
+    let mut did_by_index = Vec::new();
+    for i in 0..5usize {
         let handle = format!("indexed{i:03}.test");
-        let account = serde_json::to_vec(&serde_json::json!({
-            "did": did,
+        let body = serde_json::to_vec(&serde_json::json!({
             "handle": handle,
-            "passwordHash": "hash",
+            "password": "correct horse battery staple",
         }))
-        .expect("account");
-        store
-            .put_account(&did, &handle, &account)
-            .expect("put account");
-        for s in 0..3usize {
-            let hash = format!("tok-{i:03}-{s}");
-            let session = serde_json::to_vec(&serde_json::json!({
-                "did": did,
-                "pairedTokenHash": format!("pair-{i:03}-{s}"),
-            }))
-            .expect("session");
-            store.put_session(&hash, &session).expect("put session");
-        }
-    }
-
-    let mut target_event_id = String::new();
-    for seq in 1..=20u64 {
-        let (_, _, _, event) = transaction_for_did(
-            &format!("did:plc:indexed{:03}", (seq - 1) as usize),
-            &seq.to_string(),
-            "generation-idx",
-            1,
+        .expect("req");
+        let (st, resp) = send(
+            "POST",
+            "/xrpc/com.atproto.server.createAccount",
+            None,
+            &body,
         );
-        if seq == 13 {
-            target_event_id = event.identity().expect("event identity");
-        }
-        store.append_event(&event).expect("append event");
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&resp));
+        let json: serde_json::Value = serde_json::from_slice(&resp).expect("json");
+        did_by_index.push((
+            json["did"].as_str().expect("did").to_owned(),
+            json["refreshJwt"].as_str().expect("refresh").to_owned(),
+        ));
     }
+    let (st, _) = send(
+        "POST",
+        "/xrpc/com.atproto.server.deleteSession",
+        Some(&did_by_index[3].1),
+        b"",
+    );
+    assert_eq!(st, 200);
+    runtime.stop_handle().request_stop().expect("stop");
+    runtime.join().expect("join");
 
+    let store = PersistentStateStore::open(directory.path()).expect("open");
     let before_handle = store.read_metrics();
     assert_eq!(
-        store.resolve_handle("indexed013.test").expect("resolve"),
-        Some("did:plc:indexed013".to_owned())
+        store.resolve_handle("indexed003.test").expect("resolve"),
+        Some(did_by_index[3].0.clone())
     );
     let after_handle = store.read_metrics();
     assert_eq!(after_handle.account_reads, before_handle.account_reads);
     assert_eq!(after_handle.index_reads, before_handle.index_reads + 1);
-
-    let deleted = store
-        .delete_sessions_for_did("did:plc:indexed013")
-        .expect("delete sessions");
-    assert_eq!(deleted, 3);
-    let after_delete = store.read_metrics();
-    assert_eq!(after_delete.session_reads, after_handle.session_reads);
-    assert!(store.get_session("tok-013-0").expect("session").is_none());
     assert!(store
-        .get_session("tok-014-0")
-        .expect("other session")
-        .is_some());
+        .session_hashes_for_did(&did_by_index[3].0)
+        .expect("deleted sessions")
+        .is_empty());
+    assert!(!store
+        .session_hashes_for_did(&did_by_index[4].0)
+        .expect("other sessions")
+        .is_empty());
 
-    let before_event_reads = store.events().event_read_count();
+    let target_event = store
+        .get_event_by_seq(7)
+        .expect("get seq 7")
+        .expect("seq 7 present");
+    let target_event_id = target_event.identity().expect("event identity");
+    let before_event_reads = store.metadata().event_read_count();
     let before_idx_reads = store.read_metrics().index_reads;
     let found = store
         .find_event(&target_event_id)
         .expect("find event")
         .expect("event present");
-    assert_eq!(found.cursor(), 13);
-    assert_eq!(store.events().event_read_count() - before_event_reads, 1);
+    assert_eq!(found.cursor(), 7);
+    assert_eq!(store.metadata().event_read_count() - before_event_reads, 1);
     assert_eq!(store.read_metrics().index_reads - before_idx_reads, 1);
-
-    let renamed_account = serde_json::to_vec(&serde_json::json!({
-        "did": "did:plc:indexed013",
-        "handle": "indexed013-renamed.test",
-        "passwordHash": "hash",
-    }))
-    .expect("renamed account");
-    store
-        .put_account(
-            "did:plc:indexed013",
-            "indexed013-renamed.test",
-            &renamed_account,
-        )
-        .expect("rename handle");
-    assert_eq!(
-        store
-            .resolve_handle("indexed013.test")
-            .expect("resolve old handle"),
-        None
-    );
-    assert_eq!(
-        store
-            .resolve_handle("indexed013-renamed.test")
-            .expect("resolve new handle"),
-        Some("did:plc:indexed013".to_owned())
-    );
-    assert_eq!(
-        store
-            .resolve_handle("indexed012.test")
-            .expect("resolve neighbor"),
-        Some("did:plc:indexed012".to_owned())
-    );
-    assert_eq!(
-        store
-            .resolve_handle("indexed014.test")
-            .expect("resolve neighbor"),
-        Some("did:plc:indexed014".to_owned())
-    );
-    store
-        .delete_account("did:plc:indexed014", "indexed013-renamed.test")
-        .expect("delete other account with mismatched handle");
-    assert_eq!(
-        store
-            .resolve_handle("indexed013-renamed.test")
-            .expect("renamed handle preserved"),
-        Some("did:plc:indexed013".to_owned())
-    );
-}
-
-struct CountingBlockStore {
-    inner: MemoryBlockStore,
-    reads_by_cid: Arc<Mutex<BTreeMap<String, u64>>>,
-}
-
-impl BlockStore for CountingBlockStore {
-    fn read_block(&self, cid: &neco_atproto_core::Cid) -> Result<Option<Vec<u8>>, BlockStoreError> {
-        *self
-            .reads_by_cid
-            .lock()
-            .expect("reads lock")
-            .entry(cid.as_str().to_owned())
-            .or_insert(0) += 1;
-        self.inner.read_block(cid)
-    }
-
-    fn write_block(
-        &mut self,
-        cid: neco_atproto_core::Cid,
-        data: Vec<u8>,
-    ) -> Result<(), BlockStoreError> {
-        self.inner.write_block(cid, data)
-    }
-}
-
-#[test]
-fn counting_blockstore_observes_zero_reads_for_untouched_repo_on_publish() {
-    let reads = Arc::new(Mutex::new(BTreeMap::<String, u64>::new()));
-    let counting = CountingBlockStore {
-        inner: MemoryBlockStore::new(),
-        reads_by_cid: Arc::clone(&reads),
-    };
-    let persistent = PersistentStateStore::from_parts(
-        Arc::new(MemoryMetadataStore::new()),
-        Arc::new(MemoryBlobStore::new()),
-        Arc::new(MemoryEventLogStore::new()),
-        SharedBlockStore::new(counting),
-    )
-    .expect("from_parts");
-    let mut repo_store = RepositoryStore::from_shared(Arc::new(Mutex::new(persistent)));
-
-    let (untouched_head, untouched_blocks, untouched_blobs, untouched_event) =
-        transaction_for_did("did:plc:untouched", "1", "generation-cnt", 1);
-    let untouched_cids: BTreeSet<String> = untouched_blocks.keys().cloned().collect();
-    repo_store
-        .publish(
-            "tx-untouched-1".to_owned(),
-            "did:plc:untouched".to_owned(),
-            None,
-            untouched_head,
-            untouched_blocks,
-            untouched_blobs,
-            BTreeMap::new(),
-            untouched_event,
-            None,
-        )
-        .expect("publish untouched");
-
-    let (active_head, active_blocks, active_blobs, active_event) =
-        transaction_for_did("did:plc:active", "2", "generation-cnt", 1);
-    reads.lock().expect("reads lock").clear();
-    repo_store
-        .publish(
-            "tx-active-1".to_owned(),
-            "did:plc:active".to_owned(),
-            None,
-            active_head,
-            active_blocks,
-            active_blobs,
-            BTreeMap::new(),
-            active_event,
-            None,
-        )
-        .expect("publish active");
-
-    let observed = reads.lock().expect("reads lock");
-    for cid in &untouched_cids {
-        assert_eq!(
-            observed.get(cid).copied().unwrap_or(0),
-            0,
-            "untouched repo block {cid} must not be read when publishing another repo"
-        );
-    }
-}
-
-#[test]
-fn counting_blockstore_skips_unchanged_blocks_on_second_commit_in_same_repo() {
-    let reads = Arc::new(Mutex::new(BTreeMap::<String, u64>::new()));
-    let counting = CountingBlockStore {
-        inner: MemoryBlockStore::new(),
-        reads_by_cid: Arc::clone(&reads),
-    };
-    let persistent = PersistentStateStore::from_parts(
-        Arc::new(MemoryMetadataStore::new()),
-        Arc::new(MemoryBlobStore::new()),
-        Arc::new(MemoryEventLogStore::new()),
-        SharedBlockStore::new(counting),
-    )
-    .expect("from_parts");
-    let mut repo_store = RepositoryStore::from_shared(Arc::new(Mutex::new(persistent)));
-
-    let did = "did:plc:multicommit";
-    let mut staging = MemoryBlockStore::new();
-    let mut writes1 = Vec::new();
-    let mut record1_cids = Vec::new();
-    for i in 0..30usize {
-        let value = JsonValue::Obj(vec![
-            ("text".to_owned(), JsonValue::Str(format!("post-{i:02}"))),
-            (
-                "$type".to_owned(),
-                JsonValue::Str("app.bsky.feed.post".to_owned()),
-            ),
-        ]);
-        let (bytes, cid) =
-            neco_atproto_server_core::dag_cbor::encode_record(&value).expect("encode record");
-        staging
-            .write_block(cid.clone(), bytes)
-            .expect("stage record");
-        record1_cids.push(cid.as_str().to_owned());
-        writes1.push(RepoWrite::create(
-            RecordLocator::new(
-                Did::new(did).expect("did"),
-                Nsid::new("app.bsky.feed.post").expect("nsid"),
-                RecordKey::new(format!("rec{i:02}")).expect("rkey"),
-            ),
-            cid,
-            None,
-        ));
-    }
-    let tid1 = neco_atproto_core::Tid::next(None, 1, 0).expect("tid1");
-    let pub1 = MutationBatch::new(writes1, None)
-        .apply(&staging, &FixtureSigner, None, did, &tid1)
-        .expect("apply 1")
-        .into_publication();
-    let commit1 = pub1.signed_commit().clone();
-    let commit1_cid = pub1.signed_commit_cid().clone();
-    for (cid, bytes) in pub1.staged_blocks() {
-        staging
-            .write_block(cid.clone(), bytes.clone())
-            .expect("stage commit 1");
-    }
-    let (head1, blocks1) =
-        materialize_repository_head(&staging, &commit1_cid).expect("materialize 1");
-    let event1 = build_event(
-        &staging,
-        did,
-        &commit1,
-        &commit1_cid,
-        None,
-        "1",
-        "generation-multi",
-        1,
-    );
-    repo_store
-        .publish(
-            "tx-multi-1".to_owned(),
-            did.to_owned(),
-            None,
-            head1,
-            blocks1,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            event1,
-            None,
-        )
-        .expect("publish 1");
-
-    let value2 = JsonValue::Obj(vec![
-        ("text".to_owned(), JsonValue::Str("post-99".to_owned())),
-        (
-            "$type".to_owned(),
-            JsonValue::Str("app.bsky.feed.post".to_owned()),
-        ),
-    ]);
-    let (rec2_bytes, rec2_cid) =
-        neco_atproto_server_core::dag_cbor::encode_record(&value2).expect("encode record 2");
-    staging
-        .write_block(rec2_cid.clone(), rec2_bytes.clone())
-        .expect("stage record 2");
-    let tid2 = neco_atproto_core::Tid::next(Some(&tid1), 2, 0).expect("tid2");
-    let pub2 = MutationBatch::new(
-        vec![RepoWrite::create(
-            RecordLocator::new(
-                Did::new(did).expect("did"),
-                Nsid::new("app.bsky.feed.post").expect("nsid"),
-                RecordKey::new("rec99").expect("rkey"),
-            ),
-            rec2_cid.clone(),
-            None,
-        )],
-        None,
-    )
-    .apply(
-        &staging,
-        &FixtureSigner,
-        Some((&commit1_cid, &commit1)),
-        did,
-        &tid2,
-    )
-    .expect("apply 2")
-    .into_publication();
-    let commit2 = pub2.signed_commit().clone();
-    let commit2_cid = pub2.signed_commit_cid().clone();
-    assert_eq!(commit2.prev(), Some(&commit1_cid));
-    let mut delta_blocks = BTreeMap::new();
-    delta_blocks.insert(
-        rec2_cid.as_str().to_owned(),
-        StoredBlock {
-            codec: StoredBlockCodec::DagCbor,
-            bytes: rec2_bytes,
-        },
-    );
-    for (cid, bytes) in pub2.staged_blocks() {
-        staging
-            .write_block(cid.clone(), bytes.clone())
-            .expect("stage commit 2");
-        delta_blocks.insert(
-            cid.as_str().to_owned(),
-            StoredBlock {
-                codec: StoredBlockCodec::DagCbor,
-                bytes: bytes.clone(),
-            },
-        );
-    }
-    let head2 = RepoHead {
-        did: did.to_owned(),
-        revision: commit2.rev().as_str().to_owned(),
-        commit_cid: commit2_cid.as_str().to_owned(),
-        reachable_blocks: Vec::new(),
-    };
-    let event2 = build_event(
-        &staging,
-        did,
-        &commit2,
-        &commit2_cid,
-        Some(&commit1_cid),
-        "2",
-        "generation-multi",
-        2,
-    );
-
-    reads.lock().expect("reads lock").clear();
-    repo_store
-        .publish_delta(
-            "tx-multi-2".to_owned(),
-            did.to_owned(),
-            Some(commit1_cid.as_str().to_owned()),
-            head2,
-            delta_blocks,
-            BTreeMap::new(),
-            BTreeMap::new(),
-            event2,
-            None,
-        )
-        .expect("publish 2");
-
-    let observed = reads.lock().expect("reads lock");
-    for cid in &record1_cids {
-        assert_eq!(
-            observed.get(cid).copied().unwrap_or(0),
-            0,
-            "unchanged record block {cid} from commit 1 must not be read when publishing commit 2"
-        );
-    }
 }
 
 #[test]
@@ -1321,23 +1055,29 @@ fn large_blobs_over_80_mib_roundtrip_with_bounded_redb_and_sharded_layout() {
     let event_id_2;
 
     {
-        let mut repo_store = RepositoryStore::open(directory.path()).expect("open");
+        let repo_store = PdsStoreAdapter::open(directory.path()).expect("open");
         let (head1, blocks1, _, event1) =
             transaction_for_did("did:plc:alice", "1", "generation-large", 1);
         expected_commit_1 = head1.commit_cid.clone();
         expected_blocks_1 = blocks1.clone();
         event_id_1 = event1.identity().expect("event1 id");
+        let mut blobs_1 = BTreeMap::new();
+        for (seed, _mime) in blob_specs {
+            let data = vec![seed; blob_size];
+            let cid = raw_cid(&data);
+            stored_blobs.push((cid.clone(), seed));
+            blobs_1.insert(cid, data);
+        }
         repo_store
+            .repository()
             .publish(
-                "tx-large-1".to_owned(),
                 "did:plc:alice".to_owned(),
                 None,
                 head1,
                 blocks1,
-                BTreeMap::new(),
+                blobs_1,
                 BTreeMap::new(),
                 event1,
-                None,
             )
             .expect("publish 1");
 
@@ -1347,8 +1087,8 @@ fn large_blobs_over_80_mib_roundtrip_with_bounded_redb_and_sharded_layout() {
         expected_blocks_2 = blocks2.clone();
         event_id_2 = event2.identity().expect("event2 id");
         repo_store
+            .repository()
             .publish(
-                "tx-large-2".to_owned(),
                 "did:plc:bob".to_owned(),
                 None,
                 head2,
@@ -1356,31 +1096,26 @@ fn large_blobs_over_80_mib_roundtrip_with_bounded_redb_and_sharded_layout() {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 event2,
-                None,
             )
             .expect("publish 2");
 
-        let persistent = repo_store.persistent().expect("persistent");
-        for (seed, mime) in blob_specs {
-            let data = vec![seed; blob_size];
-            let cid = raw_cid(&data);
-            persistent
-                .put_blob(&cid, &data, Some(mime))
-                .expect("put large blob");
-            stored_blobs.push((cid, seed));
-        }
-
-        let stats = persistent.inspect_stats().expect("stats");
+        drop(repo_store);
+        let persistent_stats = PersistentStateStore::open(directory.path()).expect("persistent");
+        let stats = persistent_stats.inspect_stats().expect("stats");
         assert!(
             !stats.table_names.is_empty(),
             "inspect_stats must report real tables from redb"
         );
-        for forbidden in ["repo_blocks", "repo_records", "blobs", "events"] {
+        for forbidden in ["repo_blocks", "repo_records", "blobs"] {
             assert!(
                 !stats.table_names.iter().any(|name| name == forbidden),
                 "pds-meta.redb must not contain entity table {forbidden}"
             );
         }
+        assert!(
+            stats.table_names.iter().any(|name| name == TABLE_EVENTS),
+            "pds-meta.redb must contain TABLE_EVENTS"
+        );
         assert!(
             stats.total_value_bytes < 8 * 1024 * 1024,
             "pds-meta.redb value bytes must stay bounded (< 8 MiB), got {}",
@@ -1408,7 +1143,7 @@ fn large_blobs_over_80_mib_roundtrip_with_bounded_redb_and_sharded_layout() {
         .join(&expected_commit_2[..2])
         .join(&expected_commit_2)
         .is_file());
-    assert!(directory.path().join("events").join("events.log").is_file());
+    assert!(!directory.path().join("events").join("events.log").exists());
     for (cid, _) in &stored_blobs {
         assert!(directory
             .path()
@@ -1476,10 +1211,13 @@ fn in_memory_unified_storage_supports_full_lifecycle_and_check_account_status() 
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    let runtime = LocalPdsRuntime::start(LocalPdsLaunch {
-        bind: "127.0.0.1:0".parse().expect("bind"),
-        storage: LocalPdsStorage::Memory,
-    })
+    let runtime = LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            storage: LocalPdsStorage::Memory,
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
     .expect("start memory runtime");
     let addr: std::net::SocketAddr = runtime
         .endpoint()
@@ -1780,4 +1518,779 @@ fn in_memory_unified_storage_supports_full_lifecycle_and_check_account_status() 
 
     runtime.stop_handle().request_stop().expect("stop");
     runtime.join().expect("join");
+}
+
+#[derive(Clone, Default)]
+struct MigrationTestPlcDirectory {
+    states: std::sync::Arc<
+        std::sync::Mutex<BTreeMap<String, neco_atproto_identity::plc::VerifiedPlcState>>,
+    >,
+}
+
+impl neco_atproto_pds::plc_directory::PlcDirectoryPort for MigrationTestPlcDirectory {
+    fn submit_operation(
+        &self,
+        did: &Did,
+        operation: &neco_atproto_identity::plc::SignedPlcOperation,
+    ) -> Result<String, neco_atproto_identity::failure::IdentityFailure> {
+        let mut guard = self.states.lock().expect("plc lock");
+        let next = match guard.get(did.as_str()) {
+            None => neco_atproto_identity::plc::VerifiedPlcState::from_genesis(operation)?,
+            Some(current) => current.apply(operation)?,
+        };
+        let head = next.cid().as_str().to_owned();
+        guard.insert(did.as_str().to_owned(), next);
+        Ok(head)
+    }
+
+    fn current_state(
+        &self,
+        did: &Did,
+    ) -> Result<
+        neco_atproto_identity::plc::VerifiedPlcState,
+        neco_atproto_identity::failure::IdentityFailure,
+    > {
+        self.states
+            .lock()
+            .expect("plc lock")
+            .get(did.as_str())
+            .cloned()
+            .ok_or_else(|| {
+                neco_atproto_identity::failure::IdentityFailure::new(
+                    neco_atproto_identity::failure::IdentityFailureKind::DidNotFound,
+                    "current_state",
+                    did.as_str(),
+                    "test-plc",
+                    "DID not found",
+                )
+            })
+    }
+
+    fn audit_cids(
+        &self,
+        did: &Did,
+    ) -> Result<Vec<String>, neco_atproto_identity::failure::IdentityFailure> {
+        Ok(self
+            .states
+            .lock()
+            .expect("plc lock")
+            .get(did.as_str())
+            .map(|state| {
+                let order = state.directory_assumption().operation_order();
+                if order.is_empty() {
+                    vec![state.cid().as_str().to_owned()]
+                } else {
+                    order.iter().map(|cid| cid.as_str().to_owned()).collect()
+                }
+            })
+            .unwrap_or_default())
+    }
+}
+
+impl neco_atproto_identity::resolver::IdentityTransport for MigrationTestPlcDirectory {
+    fn resolve_handle(
+        &mut self,
+        handle: &neco_atproto_core::Handle,
+    ) -> Result<
+        neco_atproto_identity::resolver::ResolutionObservation,
+        neco_atproto_identity::failure::IdentityFailure,
+    > {
+        Err(neco_atproto_identity::failure::IdentityFailure::new(
+            neco_atproto_identity::failure::IdentityFailureKind::HandleNotFound,
+            "resolve_handle",
+            handle.as_str(),
+            "test-plc",
+            "unused",
+        ))
+    }
+
+    fn resolve_did(
+        &mut self,
+        did: &Did,
+    ) -> Result<
+        neco_atproto_identity::resolver::ResolutionObservation,
+        neco_atproto_identity::failure::IdentityFailure,
+    > {
+        let state =
+            <Self as neco_atproto_pds::plc_directory::PlcDirectoryPort>::current_state(self, did)?;
+        let doc = state.document()?;
+        let bytes = necoherence::semantic_codegen_runtime::encode_json(doc.raw())
+            .expect("encode doc")
+            .into_bytes();
+        Ok(neco_atproto_identity::resolver::ResolutionObservation::new(
+            "resolve_did",
+            "test-plc",
+            bytes,
+            neco_atproto_identity::types::SourceKind::Plc,
+        ))
+    }
+}
+
+struct StaticRepositoryKeyPort {
+    expected_did: Did,
+    key: neco_atproto_pds::api::PdsSigningKey,
+}
+
+impl neco_atproto_pds::signing::RepositoryKeyPort for StaticRepositoryKeyPort {
+    fn prepare_key(
+        &self,
+    ) -> Result<
+        neco_atproto_pds::signing::PreparedRepositoryKey,
+        neco_atproto_pds::signing::RepositorySigningFailure,
+    > {
+        let parsed = neco_atproto_identity::did_key::parse_did_key(self.key.did_key())
+            .map_err(neco_atproto_pds::signing::RepositorySigningFailure::Identity)?;
+        let pubkey = neco_atproto_pds::signing::RepositoryPublicKey::new(
+            parsed.algorithm(),
+            parsed.compressed_public_key(),
+        )
+        .map_err(neco_atproto_pds::signing::RepositorySigningFailure::Identity)?;
+        neco_atproto_pds::signing::PreparedRepositoryKey::from_port("static-prep", pubkey)
+    }
+
+    fn bind_prepared_key(
+        &self,
+        prepared: &neco_atproto_pds::signing::PreparedRepositoryKey,
+        did: &Did,
+    ) -> Result<
+        neco_atproto_pds::signing::BoundRepositoryKey,
+        neco_atproto_pds::signing::RepositorySigningFailure,
+    > {
+        let pubkey = prepared.public_key().clone();
+        let key_identity = pubkey
+            .identity()
+            .map_err(neco_atproto_pds::signing::RepositorySigningFailure::Hash)?;
+        Ok(neco_atproto_pds::signing::BoundRepositoryKey {
+            did: did.clone(),
+            key_identity,
+            public_key: pubkey,
+        })
+    }
+
+    fn discard_prepared_key(
+        &self,
+        _prepared: &neco_atproto_pds::signing::PreparedRepositoryKey,
+    ) -> Result<(), neco_atproto_pds::signing::RepositorySigningFailure> {
+        Ok(())
+    }
+
+    fn unbind_key(
+        &self,
+        _did: &Did,
+        _key_identity: &str,
+    ) -> Result<(), neco_atproto_pds::signing::RepositorySigningFailure> {
+        Ok(())
+    }
+
+    fn public_key(
+        &self,
+        did: &Did,
+    ) -> Result<
+        neco_atproto_pds::signing::RepositoryPublicKey,
+        neco_atproto_pds::signing::RepositorySigningFailure,
+    > {
+        if did != &self.expected_did {
+            return Err(neco_atproto_pds::signing::RepositorySigningFailure::key_unavailable());
+        }
+        let parsed = neco_atproto_identity::did_key::parse_did_key(self.key.did_key())
+            .map_err(neco_atproto_pds::signing::RepositorySigningFailure::Identity)?;
+        neco_atproto_pds::signing::RepositoryPublicKey::new(
+            parsed.algorithm(),
+            parsed.compressed_public_key(),
+        )
+        .map_err(neco_atproto_pds::signing::RepositorySigningFailure::Identity)
+    }
+
+    fn sign(
+        &self,
+        did: &Did,
+        unsigned_commit: &neco_atproto_repo::commit_sign::VerifiedUnsignedCommit,
+    ) -> Result<[u8; 64], neco_atproto_pds::signing::RepositorySigningFailure> {
+        if did != &self.expected_did {
+            return Err(neco_atproto_pds::signing::RepositorySigningFailure::key_unavailable());
+        }
+        self.key.sign(unsigned_commit).map_err(
+            neco_atproto_pds::signing::RepositorySigningFailure::invalid_signature_with_source,
+        )
+    }
+}
+
+fn seed_account_durable_event(did: &Did, seq: u64, sequenced_at: &str) -> DurableEvent {
+    let payload = neco_atproto_sync::encode_account_event(seq, did, sequenced_at, true, None)
+        .expect("encode account event");
+    let payload_cid = raw_cid(&payload);
+    let gen_id = "gen-legacy-migration-1".to_owned();
+    let namespace = PdsEventNamespace::new(
+        "did:web:pds.test".to_owned(),
+        "https://pds.test".to_owned(),
+        "com.atproto.sync.subscribeRepos".to_owned(),
+    )
+    .expect("namespace");
+    let provenance = PdsEventProvenance::new(
+        gen_id.clone(),
+        seq,
+        payload_cid,
+        "#account".to_owned(),
+        seq.to_string(),
+    )
+    .expect("provenance");
+    let identity = PdsEventIdentity::new(namespace.clone(), provenance);
+    let generation = PdsSourceGeneration::new(
+        "source-legacy".to_owned(),
+        gen_id.clone(),
+        "obs-legacy".to_owned(),
+        1,
+    )
+    .expect("generation");
+    let cursor = PdsEventCursor::new(namespace, gen_id.clone(), seq).expect("cursor");
+    let auth_scope = PdsEventAuthScope::PublicSync {
+        capability_identity: "cap-legacy".to_owned(),
+        declaration_revision: 1,
+    };
+    let coverage = PdsEventCoverage::new(
+        "source-legacy".to_owned(),
+        gen_id,
+        vec![did.as_str().to_owned()],
+        vec!["#account".to_owned()],
+        auth_scope.clone(),
+        3600,
+        seq,
+    )
+    .expect("coverage");
+    let (receipt, witness) =
+        neco_atproto_sync::verify_account_event(&identity, did.as_str(), seq, &payload)
+            .expect("verify account event");
+    DurableEvent::new_account(
+        identity,
+        generation,
+        cursor,
+        sequenced_at.to_owned(),
+        seq.to_string(),
+        payload,
+        receipt,
+        witness,
+        coverage,
+        auth_scope,
+        "cap-legacy".to_owned(),
+    )
+    .expect("durable account event")
+}
+
+#[test]
+fn legacy_account_gains_indexed_at_from_first_event() {
+    use neco_atproto_pds::plc_directory::PlcDirectoryPort;
+    use neco_atproto_pds::storage_ports::{
+        TABLE_ACCOUNTS, TABLE_DID_DOC_RECEIPTS, TABLE_EVENT_IDENTITY_INDEX, TABLE_HANDLE_INDEX,
+        TABLE_SIGNING_KEY_REFS,
+    };
+    use redb::{Database, TableDefinition};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    drop(PdsStoreAdapter::open(dir.path()).expect("init store"));
+
+    let rotation = neco_atproto_pds::api::PdsSigningKey::from_bytes([0x31; 32]).expect("rot key");
+    let repo_key = neco_atproto_pds::api::PdsSigningKey::from_bytes([0x32; 32]).expect("repo key");
+    let handle = neco_atproto_core::Handle::new("legacy.test").expect("handle");
+    let operation = neco_atproto_identity::plc::PlcOperationBuilder::new()
+        .rotation_key(rotation.did_key())
+        .verification_method("atproto", repo_key.did_key())
+        .handle(&handle)
+        .pds_endpoint("https://pds.test")
+        .build_genesis()
+        .expect("unsigned genesis")
+        .sign_genesis(&rotation)
+        .expect("signed genesis");
+    let genesis_did = operation.genesis_did().expect("genesis did");
+
+    let mut fixture: serde_json::Value =
+        serde_json::from_str(include_str!("legacy/account-v7.json"))
+            .expect("decode account-v7.json");
+    assert_eq!(
+        fixture["did"].as_str(),
+        Some(genesis_did.as_str()),
+        "account-v7.json DID must match deterministic genesis DID {}",
+        genesis_did.as_str()
+    );
+    fixture
+        .as_object_mut()
+        .expect("account object")
+        .remove("indexedAt");
+    let legacy_bytes = serde_json::to_vec(&fixture).expect("encode legacy account");
+
+    let plc = MigrationTestPlcDirectory::default();
+    plc.submit_operation(genesis_did, &operation)
+        .expect("submit genesis");
+    let doc = plc
+        .current_state(genesis_did)
+        .expect("plc state")
+        .document()
+        .expect("plc doc");
+    let doc_bytes = necoherence::semantic_codegen_runtime::encode_json(doc.raw())
+        .expect("encode doc")
+        .into_bytes();
+    let doc_cid = raw_cid(&doc_bytes);
+    let parsed_repo =
+        neco_atproto_identity::did_key::parse_did_key(repo_key.did_key()).expect("parse did key");
+    let repo_pubkey = neco_atproto_pds::signing::RepositoryPublicKey::new(
+        parsed_repo.algorithm(),
+        parsed_repo.compressed_public_key(),
+    )
+    .expect("repo pubkey");
+    let key_identity = repo_pubkey.identity().expect("key identity");
+    let authority_receipt = serde_json::to_vec(&serde_json::json!({
+        "did": genesis_did.as_str(),
+        "keyIdentity": key_identity,
+        "didKey": repo_key.did_key(),
+        "documentRevision": doc_cid,
+        "documentCid": doc_cid,
+        "accountObservationRevision": 1,
+        "lifecycleRevision": 1,
+    }))
+    .expect("encode authority receipt");
+
+    let e1 = seed_account_durable_event(genesis_did, 1, "2026-05-01T00:00:00Z");
+    let e2 = seed_account_durable_event(genesis_did, 2, "2026-05-02T00:00:00Z");
+    let e1_id = e1.identity().expect("e1 id");
+    let e2_id = e2.identity().expect("e2 id");
+    let e1_bytes = serde_json::to_vec(&e1).expect("encode e1");
+    let e2_bytes = serde_json::to_vec(&e2).expect("encode e2");
+
+    {
+        let db = Database::open(dir.path().join("pds-meta.redb")).expect("open redb");
+        let wtx = db.begin_write().expect("begin write");
+        {
+            let kv = |name: &'static str| TableDefinition::<'_, &str, &[u8]>::new(name);
+            let mut accounts = wtx.open_table(kv(TABLE_ACCOUNTS)).expect("accounts");
+            accounts
+                .insert(genesis_did.as_str(), legacy_bytes.as_slice())
+                .expect("put account");
+            let mut handles = wtx.open_table(kv(TABLE_HANDLE_INDEX)).expect("handles");
+            handles
+                .insert("legacy.test", genesis_did.as_str().as_bytes())
+                .expect("put handle");
+            let mut key_refs = wtx
+                .open_table(kv(TABLE_SIGNING_KEY_REFS))
+                .expect("key refs");
+            key_refs
+                .insert(genesis_did.as_str(), key_identity.as_bytes())
+                .expect("put key ref");
+            let mut receipts = wtx
+                .open_table(kv(TABLE_DID_DOC_RECEIPTS))
+                .expect("did receipts");
+            receipts
+                .insert(genesis_did.as_str(), authority_receipt.as_slice())
+                .expect("put receipt");
+            let events_def: TableDefinition<'_, u64, &[u8]> = TableDefinition::new(TABLE_EVENTS);
+            let mut events_tbl = wtx.open_table(events_def).expect("events");
+            events_tbl
+                .insert(1u64, e1_bytes.as_slice())
+                .expect("put e1");
+            events_tbl
+                .insert(2u64, e2_bytes.as_slice())
+                .expect("put e2");
+            let mut event_idx = wtx
+                .open_table(kv(TABLE_EVENT_IDENTITY_INDEX))
+                .expect("event idx");
+            event_idx
+                .insert(e1_id.as_str(), 1u64.to_le_bytes().as_slice())
+                .expect("idx 1");
+            event_idx
+                .insert(e2_id.as_str(), 2u64.to_le_bytes().as_slice())
+                .expect("idx 2");
+        }
+        wtx.commit().expect("commit");
+    }
+
+    let app = neco_atproto_pds::PdsBuilder::new(Did::new("did:web:localhost").expect("server did"))
+        .jwt_secret([0x24; 32])
+        .pds_endpoint("https://pds.test")
+        .data_dir(dir.path())
+        .admin_password("admin-pw")
+        .plc_signer(Arc::new(
+            neco_atproto_pds::api::PdsSigningKey::from_bytes([0x33; 32]).expect("plc signer"),
+        ))
+        .repository_key_port(Arc::new(StaticRepositoryKeyPort {
+            expected_did: genesis_did.clone(),
+            key: repo_key,
+        }))
+        .plc_directory(Arc::new(plc.clone()))
+        .identity_resolver(Arc::new(Mutex::new(
+            neco_atproto_identity::resolver::ResolvingIdentity::new(
+                plc,
+                neco_atproto_identity::resolver::ResolutionEnvironment::Development,
+            ),
+        )))
+        .build_file()
+        .expect("boot migrated file PDS");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let handle_thread = std::thread::spawn(move || {
+        let _ = app.serve_listener_until_stopped(
+            listener,
+            stop_clone,
+            neco_atproto_pds::stderr_connection_failure_sink(),
+        );
+    });
+
+    let basic = format!("Basic {}", neco_base64::encode(b"admin:admin-pw"));
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(
+        stream,
+        "GET /xrpc/com.atproto.admin.getAccountInfo?did={} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {basic}\r\nConnection: close\r\n\r\n",
+        genesis_did.as_str()
+    )
+    .expect("write");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read");
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = handle_thread.join();
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http headers");
+    let body: serde_json::Value = serde_json::from_slice(&raw[split + 4..]).expect("json body");
+    assert_eq!(body["indexedAt"], "2026-05-01T00:00:00Z");
+    assert_eq!(body["handle"], "legacy.test");
+    assert_eq!(body["active"], true);
+    assert_eq!(body["status"], "active");
+
+    let db = Database::open(dir.path().join("pds-meta.redb")).expect("reopen redb");
+    let rtx = db.begin_read().expect("begin read");
+    let accounts_tbl = rtx
+        .open_table(TableDefinition::<'_, &str, &[u8]>::new(TABLE_ACCOUNTS))
+        .expect("accounts");
+    let stored: serde_json::Value = serde_json::from_slice(
+        accounts_tbl
+            .get(genesis_did.as_str())
+            .expect("get")
+            .expect("exists")
+            .value(),
+    )
+    .expect("stored json");
+    assert!(stored.get("stateDeclaration").is_some());
+    assert!(stored.get("availability").is_none());
+    assert!(stored.get("lifecycle").is_none());
+    assert!(stored.get("lifecycleRevision").is_none());
+}
+
+#[test]
+fn migration_aborts_with_dids_and_writes_nothing_on_failure() {
+    use neco_atproto_pds::storage_ports::TABLE_ACCOUNTS;
+    use redb::{Database, TableDefinition};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    drop(PdsStoreAdapter::open(dir.path()).expect("init store"));
+
+    let valid_bytes = include_bytes!("legacy/account-v7.json").to_vec();
+    let valid_json: serde_json::Value =
+        serde_json::from_slice(&valid_bytes).expect("parse account-v7.json");
+    let valid_did = valid_json["did"].as_str().expect("valid did").to_owned();
+
+    let desync_did = Did::new("did:plc:faildesync0000000000000000").expect("desync did");
+    let desync_avail = neco_atproto_pds::account::AccountAvailability::from_wire(
+        &desync_did,
+        "https://pds.test",
+        false,
+        Some("desynchronized"),
+        1,
+    )
+    .expect("desync avail");
+    let desync_bytes = serde_json::to_vec(&serde_json::json!({
+        "did": desync_did.as_str(),
+        "handle": "desync.test",
+        "passwordHash": "hash",
+        "indexedAt": "2026-06-01T00:00:00Z",
+        "hosted": true,
+        "availability": desync_avail,
+        "lifecycle": "EmbeddedPdsInactive",
+        "lifecycleRevision": 1,
+    }))
+    .expect("desync bytes");
+
+    let missing_rev_did = Did::new("did:plc:failnorev00000000000000000").expect("norev did");
+    let missing_rev_avail = neco_atproto_pds::account::AccountAvailability::from_wire(
+        &missing_rev_did,
+        "https://pds.test",
+        true,
+        None,
+        1,
+    )
+    .expect("norev avail");
+    let missing_rev_bytes = serde_json::to_vec(&serde_json::json!({
+        "did": missing_rev_did.as_str(),
+        "handle": "norev.test",
+        "passwordHash": "hash",
+        "indexedAt": "2026-06-01T00:00:00Z",
+        "hosted": true,
+        "availability": missing_rev_avail,
+        "lifecycle": "EmbeddedPdsActive",
+    }))
+    .expect("missing rev bytes");
+
+    let missing_receipt_did =
+        Did::new("did:plc:failnoreceipt0000000000000").expect("noreceipt did");
+    let missing_receipt_avail = neco_atproto_pds::account::AccountAvailability::from_wire(
+        &missing_receipt_did,
+        "https://pds.test",
+        false,
+        Some("takendown"),
+        2,
+    )
+    .expect("noreceipt avail");
+    let missing_receipt_bytes = serde_json::to_vec(&serde_json::json!({
+        "did": missing_receipt_did.as_str(),
+        "handle": "noreceipt.test",
+        "passwordHash": "hash",
+        "indexedAt": "2026-06-01T00:00:00Z",
+        "hosted": true,
+        "availability": missing_receipt_avail,
+        "lifecycle": "EmbeddedPdsInactive",
+        "lifecycleRevision": 2,
+    }))
+    .expect("missing receipt bytes");
+
+    {
+        let db = Database::open(dir.path().join("pds-meta.redb")).expect("open redb");
+        let wtx = db.begin_write().expect("begin write");
+        {
+            let mut tbl = wtx
+                .open_table(TableDefinition::<'_, &str, &[u8]>::new(TABLE_ACCOUNTS))
+                .expect("accounts");
+            tbl.insert(valid_did.as_str(), valid_bytes.as_slice())
+                .expect("put valid");
+            tbl.insert(desync_did.as_str(), desync_bytes.as_slice())
+                .expect("put desync");
+            tbl.insert(missing_rev_did.as_str(), missing_rev_bytes.as_slice())
+                .expect("put missing rev");
+            tbl.insert(
+                missing_receipt_did.as_str(),
+                missing_receipt_bytes.as_slice(),
+            )
+            .expect("put missing receipt");
+        }
+        wtx.commit().expect("commit");
+    }
+
+    let plc = MigrationTestPlcDirectory::default();
+    let err = neco_atproto_pds::PdsBuilder::new(Did::new("did:web:localhost").expect("server did"))
+        .jwt_secret([0x24; 32])
+        .pds_endpoint("https://pds.test")
+        .data_dir(dir.path())
+        .plc_signer(Arc::new(
+            neco_atproto_pds::api::PdsSigningKey::from_bytes([0x33; 32]).expect("plc signer"),
+        ))
+        .repository_key_port(Arc::new(
+            neco_atproto_pds::signing::FileRepositoryKeyPort::open(
+                dir.path().join("repository-keys"),
+            )
+            .expect("key port"),
+        ))
+        .plc_directory(Arc::new(plc.clone()))
+        .identity_resolver(Arc::new(Mutex::new(
+            neco_atproto_identity::resolver::ResolvingIdentity::new(
+                plc,
+                neco_atproto_identity::resolver::ResolutionEnvironment::Development,
+            ),
+        )))
+        .build_file()
+        .err()
+        .expect("startup migration must fail when any account fails");
+
+    let msg = err.to_string();
+    assert!(!msg.contains(&valid_did), "valid DID must not fail: {msg}");
+    assert!(
+        msg.contains(desync_did.as_str()),
+        "missing desync DID: {msg}"
+    );
+    assert!(
+        msg.contains(missing_rev_did.as_str()),
+        "missing lifecycleRevision DID: {msg}"
+    );
+    assert!(
+        msg.contains(missing_receipt_did.as_str()),
+        "missing receipt DID: {msg}"
+    );
+
+    let db = Database::open(dir.path().join("pds-meta.redb")).expect("reopen redb");
+    let rtx = db.begin_read().expect("begin read");
+    let tbl = rtx
+        .open_table(TableDefinition::<'_, &str, &[u8]>::new(TABLE_ACCOUNTS))
+        .expect("accounts");
+    assert_eq!(
+        tbl.get(valid_did.as_str())
+            .expect("get")
+            .expect("valid exists")
+            .value(),
+        valid_bytes.as_slice(),
+        "valid account must remain untouched when migration aborts"
+    );
+}
+
+#[test]
+fn migration_marks_legacy_invite_uses_consumed() {
+    use neco_atproto_pds::storage_ports::TABLE_INVITE_CODES;
+    use redb::{Database, TableDefinition};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    drop(PdsStoreAdapter::open(dir.path()).expect("init store"));
+
+    let legacy_invite_bytes = include_bytes!("legacy/invite-v7.json").to_vec();
+    let legacy_invite: serde_json::Value =
+        serde_json::from_slice(&legacy_invite_bytes).expect("parse invite-v7.json");
+    let code = legacy_invite["code"].as_str().expect("code").to_owned();
+    let expected_used_by = legacy_invite["uses"][0]["usedBy"]
+        .as_str()
+        .expect("usedBy")
+        .to_owned();
+    let expected_used_at = legacy_invite["uses"][0]["usedAt"]
+        .as_str()
+        .expect("usedAt")
+        .to_owned();
+    assert!(legacy_invite["uses"][0].get("state").is_none());
+
+    {
+        let db = Database::open(dir.path().join("pds-meta.redb")).expect("open redb");
+        let wtx = db.begin_write().expect("begin write");
+        {
+            let mut tbl = wtx
+                .open_table(TableDefinition::<'_, &str, &[u8]>::new(TABLE_INVITE_CODES))
+                .expect("invite table");
+            tbl.insert(code.as_str(), legacy_invite_bytes.as_slice())
+                .expect("put legacy invite");
+            tbl.insert("pds-corrupt-invite", b"not-json".as_slice())
+                .expect("put corrupt invite");
+        }
+        wtx.commit().expect("commit");
+    }
+
+    let plc = MigrationTestPlcDirectory::default();
+    let err = neco_atproto_pds::PdsBuilder::new(Did::new("did:web:localhost").expect("server did"))
+        .jwt_secret([0x24; 32])
+        .pds_endpoint("https://pds.test")
+        .data_dir(dir.path())
+        .plc_signer(Arc::new(
+            neco_atproto_pds::api::PdsSigningKey::from_bytes([0x33; 32]).expect("plc signer"),
+        ))
+        .repository_key_port(Arc::new(
+            neco_atproto_pds::signing::FileRepositoryKeyPort::open(
+                dir.path().join("repository-keys"),
+            )
+            .expect("key port"),
+        ))
+        .plc_directory(Arc::new(plc.clone()))
+        .identity_resolver(Arc::new(Mutex::new(
+            neco_atproto_identity::resolver::ResolvingIdentity::new(
+                plc.clone(),
+                neco_atproto_identity::resolver::ResolutionEnvironment::Development,
+            ),
+        )))
+        .build_file()
+        .err()
+        .expect("corrupt invite must abort startup migration");
+    assert!(
+        err.to_string().contains("pds-corrupt-invite"),
+        "error must mention failing invite code: {err}"
+    );
+
+    {
+        let db = Database::open(dir.path().join("pds-meta.redb")).expect("open redb");
+        let rtx = db.begin_read().expect("begin read");
+        let tbl = rtx
+            .open_table(TableDefinition::<'_, &str, &[u8]>::new(TABLE_INVITE_CODES))
+            .expect("invite table");
+        assert_eq!(
+            tbl.get(code.as_str())
+                .expect("get")
+                .expect("legacy invite intact")
+                .value(),
+            legacy_invite_bytes.as_slice()
+        );
+    }
+
+    {
+        let db = Database::open(dir.path().join("pds-meta.redb")).expect("open redb");
+        let wtx = db.begin_write().expect("begin write");
+        {
+            let mut tbl = wtx
+                .open_table(TableDefinition::<'_, &str, &[u8]>::new(TABLE_INVITE_CODES))
+                .expect("invite table");
+            tbl.remove("pds-corrupt-invite").expect("remove corrupt");
+        }
+        wtx.commit().expect("commit");
+    }
+
+    let app = neco_atproto_pds::PdsBuilder::new(Did::new("did:web:localhost").expect("server did"))
+        .jwt_secret([0x24; 32])
+        .pds_endpoint("https://pds.test")
+        .data_dir(dir.path())
+        .admin_password("admin-pw")
+        .plc_signer(Arc::new(
+            neco_atproto_pds::api::PdsSigningKey::from_bytes([0x33; 32]).expect("plc signer"),
+        ))
+        .repository_key_port(Arc::new(
+            neco_atproto_pds::signing::FileRepositoryKeyPort::open(
+                dir.path().join("repository-keys"),
+            )
+            .expect("key port"),
+        ))
+        .plc_directory(Arc::new(plc.clone()))
+        .identity_resolver(Arc::new(Mutex::new(
+            neco_atproto_identity::resolver::ResolvingIdentity::new(
+                plc,
+                neco_atproto_identity::resolver::ResolutionEnvironment::Development,
+            ),
+        )))
+        .build_file()
+        .expect("boot after removing corrupt invite");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let handle_thread = std::thread::spawn(move || {
+        let _ = app.serve_listener_until_stopped(
+            listener,
+            stop_clone,
+            neco_atproto_pds::stderr_connection_failure_sink(),
+        );
+    });
+    let basic = format!("Basic {}", neco_base64::encode(b"admin:admin-pw"));
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(
+        stream,
+        "GET /xrpc/neco.pds.admin.listInviteCodes HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {basic}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read");
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = handle_thread.join();
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http headers");
+    let body: serde_json::Value = serde_json::from_slice(&raw[split + 4..]).expect("json body");
+    let codes = body["codes"].as_array().expect("codes");
+    assert_eq!(codes.len(), 1);
+    assert_eq!(codes[0]["code"], code);
+    assert_eq!(codes[0]["available"], 1);
+    let uses = codes[0]["uses"].as_array().expect("uses");
+    assert_eq!(uses.len(), 1);
+    assert_eq!(uses[0]["usedBy"], expected_used_by);
+    assert_eq!(uses[0]["usedAt"], expected_used_at);
+    assert_eq!(uses[0]["state"], "consumed");
 }

@@ -1,0 +1,13 @@
+{
+  "available": 1,
+  "code": "pds-b3735d94-f56accdc-f90019f4",
+  "createdAt": "2026-12-16T07:09:13Z",
+  "disabled": false,
+  "forAccount": null,
+  "uses": [
+    {
+      "usedAt": "2026-12-16T07:09:13Z",
+      "usedBy": "did:plc:vgvjbjrsrwurtlg4kpzcp6kx"
+    }
+  ]
+}

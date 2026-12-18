@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use neco_atproto::{
     credentials::StoredSession, lexicon, sdk, Client, ExecutionContext, RouteRole, RouteSelection,
-    SessionTokenPurpose,
 };
 use neco_atproto_core::{AtUri, Did, Nsid};
 use neco_atproto_pds::PdsBuilder;
@@ -23,7 +22,10 @@ fn spawn_pds() -> String {
         .jwt_secret([0x73; 32])
         .pds_endpoint(&endpoint)
         .build_test_fixture();
-    thread::spawn(move || app.serve_listener(listener).expect("serve PDS"));
+    thread::spawn(move || {
+        app.serve_listener(listener, neco_atproto_pds::stderr_connection_failure_sink())
+            .expect("serve PDS")
+    });
     endpoint
 }
 
@@ -51,8 +53,7 @@ fn bearer<'a>(
 ) -> ExecutionContext<'a> {
     let route =
         RouteSelection::new(transport.endpoint(), RouteRole::PdsRepository).expect("PDS route");
-    ExecutionContext::bearer(route, transport, session, SessionTokenPurpose::Access)
-        .expect("bearer context")
+    ExecutionContext::bearer(route, transport, session).expect("bearer context")
 }
 
 fn wait_ready(endpoint: &str) {
@@ -98,7 +99,7 @@ fn sdk_consumer_authenticates_and_mutates_a_real_pds_repository() {
     .output;
     let session = StoredSession::bearer(
         Did::new(&account.did).expect("account DID"),
-        url::Url::parse(&endpoint).expect("PDS URL"),
+        neco_atproto::HttpUrl::parse(&endpoint).expect("PDS URL"),
         account.accessJwt.clone(),
         Some(account.refreshJwt.clone()),
     )

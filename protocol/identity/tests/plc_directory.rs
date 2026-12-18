@@ -114,7 +114,8 @@ fn controlled_directory_receipt_is_distinct_from_local_signature() {
         let observation = directory.submit(&request).unwrap();
         assert_eq!(peer.join().unwrap(), request.body());
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(request.body()).unwrap(),
+            necoherence::exact_json::parse_json_text(std::str::from_utf8(request.body()).unwrap())
+                .unwrap(),
             *genesis.raw()
         );
         assert_eq!(observation.submitted_did(), genesis.genesis_did().unwrap());
@@ -152,7 +153,8 @@ fn controlled_directory_receipt_is_distinct_from_local_signature() {
     assert_eq!(request.did(), state.did());
     assert_eq!(request.cid(), update.cid());
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(request.body()).unwrap(),
+        necoherence::exact_json::parse_json_text(std::str::from_utf8(request.body()).unwrap())
+            .unwrap(),
         *update.raw()
     );
     assert!(build_post_request(
@@ -217,8 +219,12 @@ fn http_directory_fetches_audit_evidence_for_state_verification() {
         .sign_genesis(&signer)
         .unwrap();
     let did = genesis.genesis_did().unwrap().clone();
+    let raw_op: serde_json::Value = serde_json::from_str(
+        &necoherence::semantic_codegen_runtime::encode_json(genesis.raw()).unwrap(),
+    )
+    .unwrap();
     let audit = serde_json::json!([{
-        "did":did.as_str(), "cid":genesis.cid().as_str(), "operation":genesis.raw(),
+        "did":did.as_str(), "cid":genesis.cid().as_str(), "operation":raw_op,
         "createdAt":"2026-10-15T00:00:00Z", "nullified":false
     }])
     .to_string();

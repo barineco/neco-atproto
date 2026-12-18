@@ -1,18 +1,41 @@
 use neco_cbor::{decode_dag, encode_dag, CborValue, DecodeError, EncodeError};
 use neco_cid::Codec;
 use necoherence::exact_json::JsonValue;
+use necoherence::semantic_codegen_runtime::{base64_decode, base64_encode, BytesCodecFailure};
+use necoherence::semantic_types::{BytesAlphabet, BytesPolicy, ProfileRef};
 
 use core::fmt;
+
+pub fn atproto_bytes_policy() -> BytesPolicy {
+    BytesPolicy {
+        reference: ProfileRef {
+            identity: "atproto-data-model".to_owned(),
+            revision: "1".to_owned(),
+            content_digest: "fd9932c6520dec75975131d25ad0d5624c4f8979e035ee15eee9381008c95af2"
+                .to_owned(),
+        },
+        padding_optional: true,
+        alphabet: BytesAlphabet::Standard,
+        strict_pad_bits: true,
+        wrapper: Some("binary".to_owned()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DagCborError {
     Encode(EncodeError),
     Decode(DecodeError),
     UnsupportedNumber,
-    Signed64(necoherence::semantic_codegen_runtime::BigInt),
+    Signed64(necoherence::Integer),
     InvalidCid(neco_atproto_core::CidError),
     CidBridge(neco_atproto_repo::CidBridgeError),
-    InvalidBytes(String),
+    InvalidBytes {
+        operand_path: Vec<String>,
+        source: BytesCodecFailure,
+    },
+    InvalidBytesObject {
+        operand_path: Vec<String>,
+    },
 }
 
 impl fmt::Display for DagCborError {
@@ -24,12 +47,27 @@ impl fmt::Display for DagCborError {
             Self::Signed64(value) => write!(f, "integer outside signed-64 range: {value}"),
             Self::InvalidCid(e) => write!(f, "invalid CID: {e:?}"),
             Self::CidBridge(e) => write!(f, "CID bridge error: {e}"),
-            Self::InvalidBytes(reason) => write!(f, "invalid $bytes: {reason}"),
+            Self::InvalidBytes { .. } | Self::InvalidBytesObject { .. } => {
+                f.write_str("invalid $bytes")
+            }
         }
     }
 }
 
-impl std::error::Error for DagCborError {}
+impl std::error::Error for DagCborError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidBytes { source, .. } => Some(source),
+            Self::Encode(_)
+            | Self::Decode(_)
+            | Self::UnsupportedNumber
+            | Self::Signed64(_)
+            | Self::InvalidCid(_)
+            | Self::CidBridge(_)
+            | Self::InvalidBytesObject { .. } => None,
+        }
+    }
+}
 
 /// JsonValue を DAG-CBOR バイト列にエンコードし、CID を計算する。
 pub fn encode_record(value: &JsonValue) -> Result<(Vec<u8>, neco_atproto_core::Cid), DagCborError> {
@@ -49,11 +87,24 @@ pub fn decode_record(bytes: &[u8]) -> Result<JsonValue, DagCborError> {
 }
 
 fn json_to_cbor(value: &JsonValue) -> Result<CborValue, DagCborError> {
+    let policy = atproto_bytes_policy();
+    let mut path = Vec::new();
+    json_to_cbor_with_path(&policy, value, &mut path)
+}
+
+fn json_to_cbor_with_path(
+    policy: &BytesPolicy,
+    value: &JsonValue,
+    path: &mut Vec<String>,
+) -> Result<CborValue, DagCborError> {
     match value {
         JsonValue::Null => Ok(CborValue::Null),
         JsonValue::Bool(b) => Ok(CborValue::Bool(*b)),
-        JsonValue::Num(n) => {
-            let signed = i64::try_from(n).map_err(|_| DagCborError::Signed64(n.clone()))?;
+        JsonValue::Int(n) => {
+            let signed = n
+                .to_string()
+                .parse::<i64>()
+                .map_err(|_err| DagCborError::Signed64(n.clone()))?;
             if signed >= 0 {
                 Ok(CborValue::Unsigned(signed as u64))
             } else {
@@ -63,13 +114,19 @@ fn json_to_cbor(value: &JsonValue) -> Result<CborValue, DagCborError> {
         JsonValue::Dec(_) => Err(DagCborError::UnsupportedNumber),
         JsonValue::Str(s) => Ok(CborValue::Text(s.clone())),
         JsonValue::Arr(arr) => {
-            let items: Result<Vec<_>, _> = arr.iter().map(json_to_cbor).collect();
-            Ok(CborValue::Array(items?))
+            let mut items = Vec::with_capacity(arr.len());
+            for (index, item) in arr.iter().enumerate() {
+                path.push(index.to_string());
+                let encoded = json_to_cbor_with_path(policy, item, path)?;
+                path.pop();
+                items.push(encoded);
+            }
+            Ok(CborValue::Array(items))
         }
         JsonValue::Obj(obj) => {
-            if obj.len() == 1 {
-                match (obj[0].0.as_str(), &obj[0].1) {
-                    ("$link", JsonValue::Str(value)) => {
+            if let [(key, val)] = obj.as_slice() {
+                if key == "$link" {
+                    if let JsonValue::Str(value) = val {
                         let cid =
                             neco_atproto_core::Cid::new(value).map_err(DagCborError::InvalidCid)?;
                         let binary = neco_atproto_repo::core_cid_to_binary(&cid)
@@ -80,41 +137,61 @@ fn json_to_cbor(value: &JsonValue) -> Result<CborValue, DagCborError> {
                         payload.extend_from_slice(&cid_bytes);
                         return Ok(CborValue::Tag(42, Box::new(CborValue::Bytes(payload))));
                     }
-                    ("$bytes", JsonValue::Str(value)) => {
-                        return Ok(CborValue::Bytes(base64_decode(value)?));
-                    }
-                    _ => {}
                 }
             }
-            let entries: Result<Vec<_>, _> = obj
-                .iter()
-                .map(|(key, entry)| {
-                    json_to_cbor(entry).map(|encoded| (CborValue::Text(key.clone()), encoded))
-                })
-                .collect();
-            Ok(CborValue::Map(entries?))
+            if obj.iter().any(|(key, _)| key == "$bytes") {
+                let mut operand_path = path.clone();
+                operand_path.push("$bytes".to_owned());
+                if let [(_, JsonValue::Str(encoded))] = obj.as_slice() {
+                    let bytes = base64_decode(policy, encoded).map_err(|source| {
+                        DagCborError::InvalidBytes {
+                            operand_path,
+                            source,
+                        }
+                    })?;
+                    return Ok(CborValue::Bytes(bytes));
+                }
+                return Err(DagCborError::InvalidBytesObject { operand_path });
+            }
+            let mut entries = Vec::with_capacity(obj.len());
+            for (key, entry) in obj {
+                path.push(key.clone());
+                let encoded = json_to_cbor_with_path(policy, entry, path)?;
+                path.pop();
+                entries.push((CborValue::Text(key.clone()), encoded));
+            }
+            Ok(CborValue::Map(entries))
         }
     }
 }
 
 fn cbor_to_json(value: &CborValue) -> JsonValue {
+    let policy = atproto_bytes_policy();
+    cbor_to_json_with_policy(&policy, value)
+}
+
+fn cbor_to_json_with_policy(policy: &BytesPolicy, value: &CborValue) -> JsonValue {
     match value {
         CborValue::Null => JsonValue::Null,
         CborValue::Bool(b) => JsonValue::Bool(*b),
-        CborValue::Unsigned(u) => JsonValue::Num((*u).into()),
-        CborValue::Negative(i) => JsonValue::Num((*i).into()),
+        CborValue::Unsigned(u) => JsonValue::Int((*u).into()),
+        CborValue::Negative(i) => JsonValue::Int((*i).into()),
         CborValue::Text(s) => JsonValue::Str(s.clone()),
         CborValue::Bytes(b) => {
-            let encoded = base64_encode(b);
+            let encoded = base64_encode(policy, b);
             JsonValue::Obj(vec![("$bytes".into(), JsonValue::Str(encoded))])
         }
-        CborValue::Array(arr) => JsonValue::Arr(arr.iter().map(cbor_to_json).collect()),
+        CborValue::Array(arr) => JsonValue::Arr(
+            arr.iter()
+                .map(|item| cbor_to_json_with_policy(policy, item))
+                .collect(),
+        ),
         CborValue::Map(entries) => {
             let fields: Vec<(String, JsonValue)> = entries
                 .iter()
                 .filter_map(|(k, v)| {
                     if let CborValue::Text(key) = k {
-                        Some((key.clone(), cbor_to_json(v)))
+                        Some((key.clone(), cbor_to_json_with_policy(policy, v)))
                     } else {
                         None
                     }
@@ -129,149 +206,14 @@ fn cbor_to_json(value: &CborValue) -> JsonValue {
             )]),
             Err(_) => {
                 if let CborValue::Tag(42, inner) = value {
-                    cbor_to_json(inner)
+                    cbor_to_json_with_policy(policy, inner)
                 } else {
                     JsonValue::Null
                 }
             }
         },
-        CborValue::Tag(_, inner) => cbor_to_json(inner),
+        CborValue::Tag(_, inner) => cbor_to_json_with_policy(policy, inner),
     }
-}
-
-/// 最小限の base64 エンコーダ (標準ライブラリ非依存)。
-fn base64_decode(input: &str) -> Result<Vec<u8>, DagCborError> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let bytes = input.as_bytes();
-    let mut end = bytes.len();
-    let mut padding = 0usize;
-    while padding < 2 && end > 0 && bytes[end - 1] == b'=' {
-        end -= 1;
-        padding += 1;
-    }
-    if bytes[..end].contains(&b'=') {
-        return Err(DagCborError::InvalidBytes(
-            "padding appears before the final group".into(),
-        ));
-    }
-
-    let body = &bytes[..end];
-    if body.len() % 4 == 1 {
-        return Err(DagCborError::InvalidBytes(
-            "body length modulo 4 equals 1".into(),
-        ));
-    }
-    if padding > 0 && !(body.len() + padding).is_multiple_of(4) {
-        return Err(DagCborError::InvalidBytes(
-            "padded length is not a multiple of 4".into(),
-        ));
-    }
-
-    let mut values = Vec::with_capacity(body.len());
-    for byte in body {
-        let Some(index) = TABLE.iter().position(|item| item == byte) else {
-            return Err(DagCborError::InvalidBytes(format!(
-                "alphabet character out of range: {}",
-                *byte as char
-            )));
-        };
-        values.push(index as u8);
-    }
-
-    let expected_padding = match values.len() % 4 {
-        0 => 0,
-        2 => 2,
-        3 => 1,
-        _ => {
-            return Err(DagCborError::InvalidBytes(
-                "body length modulo 4 equals 1".into(),
-            ))
-        }
-    };
-    if padding > 0 && padding != expected_padding {
-        return Err(DagCborError::InvalidBytes(
-            "padding count does not match body length".into(),
-        ));
-    }
-
-    let mut output = Vec::new();
-    let mut index = 0usize;
-    while index + 4 <= values.len() {
-        let accumulator = (u32::from(values[index]) << 18)
-            | (u32::from(values[index + 1]) << 12)
-            | (u32::from(values[index + 2]) << 6)
-            | u32::from(values[index + 3]);
-        output.push((accumulator >> 16) as u8);
-        output.push((accumulator >> 8) as u8);
-        output.push(accumulator as u8);
-        index += 4;
-    }
-
-    match values.len() - index {
-        0 => Ok(output),
-        2 => {
-            let accumulator = (u32::from(values[index]) << 6) | u32::from(values[index + 1]);
-            if accumulator & 0x0f != 0 {
-                return Err(DagCborError::InvalidBytes(
-                    "non-zero leftover bits in final group".into(),
-                ));
-            }
-            output.push((accumulator >> 4) as u8);
-            Ok(output)
-        }
-        3 => {
-            let accumulator = (u32::from(values[index]) << 12)
-                | (u32::from(values[index + 1]) << 6)
-                | u32::from(values[index + 2]);
-            if accumulator & 0x03 != 0 {
-                return Err(DagCborError::InvalidBytes(
-                    "non-zero leftover bits in final group".into(),
-                ));
-            }
-            output.push((accumulator >> 10) as u8);
-            output.push((accumulator >> 2) as u8);
-            Ok(output)
-        }
-        _ => Err(DagCborError::InvalidBytes(
-            "body length modulo 4 equals 1".into(),
-        )),
-    }
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
-    let chunks = input.chunks(3);
-
-    for chunk in chunks {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        output.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        output.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-
-        if chunk.len() > 1 {
-            output.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            output.push('=');
-        }
-
-        if chunk.len() > 2 {
-            output.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            output.push('=');
-        }
-    }
-
-    output
 }
 
 #[cfg(test)]
@@ -281,20 +223,20 @@ mod tests {
 
     #[test]
     fn record_numbers_are_signed_64_integers() {
-        use necoherence::semantic_codegen_runtime::BigInt;
+        use necoherence::Integer;
         for integer in [i64::MIN, i64::MAX, 9007199254740993] {
-            let value = JsonValue::Obj(vec![("number".into(), JsonValue::Num(integer.into()))]);
+            let value = JsonValue::Obj(vec![("number".into(), JsonValue::Int(integer.into()))]);
             let (bytes, cid) = encode_record(&value).unwrap();
             let decoded = decode_record(&bytes).unwrap();
             assert_eq!(decoded, value);
             assert_eq!(encode_record(&decoded).unwrap(), (bytes, cid));
         }
         for number in [
-            BigInt::from(i64::MAX) + BigInt::from(1),
-            BigInt::from(i64::MIN) - BigInt::from(1),
+            "9223372036854775808".parse::<Integer>().unwrap(),
+            "-9223372036854775809".parse::<Integer>().unwrap(),
         ] {
             assert!(matches!(
-                encode_record(&JsonValue::Num(number)),
+                encode_record(&JsonValue::Int(number)),
                 Err(DagCborError::Signed64(_))
             ));
         }
@@ -310,7 +252,7 @@ mod tests {
     fn roundtrip_json_to_dag_cbor() {
         let json = JsonValue::Obj(vec![
             ("text".into(), JsonValue::Str("hello".into())),
-            ("count".into(), JsonValue::Num(42.into())),
+            ("count".into(), JsonValue::Int(42.into())),
             ("active".into(), JsonValue::Bool(true)),
             (
                 "tags".into(),
@@ -324,7 +266,7 @@ mod tests {
 
         let decoded = decode_record(&bytes).unwrap();
         assert_eq!(decoded.get("text"), Some(&JsonValue::Str("hello".into())));
-        assert_eq!(decoded.get("count"), Some(&JsonValue::Num(42.into())));
+        assert_eq!(decoded.get("count"), Some(&JsonValue::Int(42.into())));
         assert_eq!(decoded.get("active"), Some(&JsonValue::Bool(true)));
         assert_eq!(
             decoded.get("tags"),
@@ -364,6 +306,123 @@ mod tests {
         let (encoded, _) = encode_record(&bytes).unwrap();
         let cbor = decode_dag(&encoded).unwrap();
         assert_eq!(cbor, CborValue::Bytes(vec![1, 2]));
-        assert_eq!(decode_record(&encoded).unwrap(), bytes);
+        assert_eq!(
+            decode_record(&encoded).unwrap(),
+            JsonValue::Obj(vec![("$bytes".into(), JsonValue::Str("AQI".into()))])
+        );
+    }
+
+    #[test]
+    fn bytes_codec_preserves_provenance_and_rejects_invalid_forms() {
+        use necoherence::semantic_codegen_runtime::BytesCodecCondition;
+        use std::error::Error;
+
+        let nested = JsonValue::Obj(vec![(
+            "record".into(),
+            JsonValue::Obj(vec![(
+                "embed".into(),
+                JsonValue::Obj(vec![("$bytes".into(), JsonValue::Str("-_8=".into()))]),
+            )]),
+        )]);
+        let err = encode_record(&nested).unwrap_err();
+        assert_eq!(err.to_string(), "invalid $bytes");
+        match &err {
+            DagCborError::InvalidBytes {
+                operand_path,
+                source,
+            } => {
+                assert_eq!(operand_path, &vec!["record", "embed", "$bytes"]);
+                assert_eq!(
+                    source.condition,
+                    BytesCodecCondition::InvalidCharacter {
+                        offset: 0,
+                        byte: b'-',
+                    }
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let source = err.source().expect("source must be present");
+        assert!(source.downcast_ref::<BytesCodecFailure>().is_some());
+
+        for (input, expected) in [
+            (
+                "AQ=",
+                BytesCodecCondition::PaddingCount {
+                    expected: 2,
+                    found: 1,
+                },
+            ),
+            (
+                "AQ===",
+                BytesCodecCondition::PaddingCount {
+                    expected: 2,
+                    found: 3,
+                },
+            ),
+            ("AQ=ID", BytesCodecCondition::PaddingPosition { offset: 2 }),
+            ("A", BytesCodecCondition::InvalidLength),
+            ("AQIDB", BytesCodecCondition::InvalidLength),
+            (
+                "=",
+                BytesCodecCondition::PaddingCount {
+                    expected: 0,
+                    found: 1,
+                },
+            ),
+            (
+                "==",
+                BytesCodecCondition::PaddingCount {
+                    expected: 0,
+                    found: 2,
+                },
+            ),
+            ("AR", BytesCodecCondition::NonZeroPaddingBits { offset: 1 }),
+            (
+                "AR==",
+                BytesCodecCondition::NonZeroPaddingBits { offset: 1 },
+            ),
+        ] {
+            let doc = JsonValue::Obj(vec![(
+                "items".into(),
+                JsonValue::Arr(vec![JsonValue::Obj(vec![(
+                    "$bytes".into(),
+                    JsonValue::Str(input.into()),
+                )])]),
+            )]);
+            let err = encode_record(&doc).unwrap_err();
+            assert_eq!(err.to_string(), "invalid $bytes");
+            match err {
+                DagCborError::InvalidBytes {
+                    operand_path,
+                    source,
+                } => {
+                    assert_eq!(operand_path, vec!["items", "0", "$bytes"]);
+                    assert_eq!(source.condition, expected, "input={input}");
+                }
+                other => panic!("unexpected error for {input}: {other:?}"),
+            }
+        }
+
+        for accepted in ["AQ", "AQ=="] {
+            let doc = JsonValue::Obj(vec![("$bytes".into(), JsonValue::Str(accepted.into()))]);
+            let (encoded, _) = encode_record(&doc).unwrap();
+            assert_eq!(decode_dag(&encoded).unwrap(), CborValue::Bytes(vec![0x01]));
+            assert_eq!(
+                decode_record(&encoded).unwrap(),
+                JsonValue::Obj(vec![("$bytes".into(), JsonValue::Str("AQ".into()))])
+            );
+        }
+
+        let multi_key = JsonValue::Obj(vec![
+            ("$bytes".into(), JsonValue::Str("AQ".into())),
+            ("x".into(), JsonValue::Int(1.into())),
+        ]);
+        let multi_err = encode_record(&multi_key).unwrap_err();
+        assert_eq!(multi_err.to_string(), "invalid $bytes");
+        assert!(matches!(
+            multi_err,
+            DagCborError::InvalidBytesObject { operand_path } if operand_path == vec!["$bytes"]
+        ));
     }
 }

@@ -1,4 +1,4 @@
-use crate::failure::{IdentityFailure, IdentityFailureKind};
+use crate::failure::{IdentityFailure, IdentityFailureKind, Witness};
 use crate::resolver::{decode_method_identifier, IdentityTransport, ResolutionObservation};
 use crate::types::SourceKind;
 use neco_atproto_core::{Did, Handle, Nsid};
@@ -31,7 +31,7 @@ fn retrieve<E: OperationExecutor>(
     let operation = "resolve_did";
     let failure = |kind, condition| {
         IdentityFailure::new(kind, operation, executor.endpoint(), "did", condition)
-            .with_witness(did.as_str())
+            .with_witness(Witness::Did(did.clone()))
     };
     let target = absolute_target(executor.endpoint(), path)
         .ok_or_else(|| failure(IdentityFailureKind::InvalidSyntax, "HTTP origin required"))?;
@@ -120,7 +120,7 @@ impl<E: OperationExecutor> IdentityTransport for StandardIdentityTransport<E> {
                 "operation",
                 "invalid operation NSID",
             )
-            .with_witness(format!("{:?}", cause.condition()))
+            .with_source(cause)
         })?;
         let request = XrpcRequest::new(
             nsid,
@@ -149,7 +149,7 @@ impl<E: OperationExecutor> IdentityTransport for StandardIdentityTransport<E> {
                 "method",
                 condition,
             )
-            .with_witness(did.as_str())
+            .with_witness(Witness::Did(did.clone()))
         };
         if did.as_str().starts_with("did:plc:") {
             let mut encoded = String::new();
@@ -173,7 +173,7 @@ impl<E: OperationExecutor> IdentityTransport for StandardIdentityTransport<E> {
                     "identifier",
                     "invalid did:web percent encoding",
                 )
-                .with_witness(did.as_str())
+                .with_witness(Witness::Did(did.clone()))
             })?;
             retrieve(&mut (self.web)(&host), did, "/.well-known/did.json")
         } else {

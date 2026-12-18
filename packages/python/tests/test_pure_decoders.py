@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
-import os
 import struct
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -49,12 +46,7 @@ def test_car_fixture_preserves_roots_sections_and_opaque_blocks() -> None:
     car_path = fixture / "carv1-basic.car"
     json_path = fixture / "carv1-basic.json"
     if not (car_path.is_file() and json_path.is_file()):
-        if os.environ.get("NECO_ATPROTO_OFFLINE") == "1":
-            pytest.skip("carv1-basic fixture not cached; run python3 codegen/scripts/fetch-sources.py --group car-fixture")
-        fetcher = repo_root / "codegen" / "scripts" / "fetch-sources.py"
-        result = subprocess.run([sys.executable, str(fetcher), "--group", "car-fixture"], capture_output=True, text=True)
-        if result.returncode != 0 or not (car_path.is_file() and json_path.is_file()):
-            pytest.skip(f"unable to download carv1-basic fixture: {result.stderr.strip()}")
+        pytest.fail("carv1-basic fixture not found; run python3 codegen/scripts/fetch-sources.py --group car-fixture")
     data = car_path.read_bytes()
     metadata = json.loads(json_path.read_text())
     decoded = decode_car(data, _LIMITS)

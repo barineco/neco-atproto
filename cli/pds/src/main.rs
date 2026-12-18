@@ -11,7 +11,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            let _ = writeln!(io::stderr().lock(), "error: {}", error.message());
+            let _ = writeln!(io::stderr().lock(), "error: {error}");
             match error {
                 neco_atproto_pds_cli::CliFailure::Usage(_) => ExitCode::from(2),
                 neco_atproto_pds_cli::CliFailure::Runtime(_) => ExitCode::from(1),

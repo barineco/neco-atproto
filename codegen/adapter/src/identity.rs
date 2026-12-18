@@ -23,7 +23,9 @@ pub fn valid_nsid(identity: &str) -> bool {
     if parts.len() < 3 || identity.len() > 317 {
         return false;
     }
-    let authority = &parts[..parts.len() - 1];
+    let Some((name, authority)) = parts.split_last() else {
+        return false;
+    };
     if authority.join(".").len() > 253 {
         return false;
     }
@@ -43,10 +45,8 @@ pub fn valid_nsid(identity: &str) -> bool {
                     .is_some_and(u8::is_ascii_alphanumeric)
                 && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
-        && parts.last().is_some_and(|name| {
-            !name.is_empty()
-                && name.len() <= 63
-                && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && name.bytes().all(|c| c.is_ascii_alphanumeric())
-        })
+        && !name.is_empty()
+        && name.len() <= 63
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.bytes().all(|c| c.is_ascii_alphanumeric())
 }

@@ -91,8 +91,7 @@ fn catalog() -> #(List(String), List(RawRecipe)) {
 
 fn to_descriptor(raw: RawRecipe) -> RecipeDescriptor {
   let #(id, goal, args, raw_sites, _, _) = raw
-  let sites =
-    list.map(raw_sites, fn(s) { SiteDescriptor(s.0, s.1, s.2) })
+  let sites = list.map(raw_sites, fn(s) { SiteDescriptor(s.0, s.1, s.2) })
   RecipeDescriptor(id, goal, args, sites)
 }
 
@@ -156,17 +155,42 @@ pub fn execute_recipe(
   inputs: List(#(String, json.JsonValue)),
   dispatch: fn(SiteCall) -> SiteOutcome,
 ) -> GoalResult {
+  case
+    execute_recipe_with_state(recipe_id, inputs, Nil, fn(state, call) {
+      Ok(#(state, dispatch(call)))
+    })
+  {
+    Ok(result) -> result
+    Error(#(result, _)) -> result
+  }
+}
+
+pub fn execute_recipe_with_state(
+  recipe_id: String,
+  inputs: List(#(String, json.JsonValue)),
+  initial_state: state,
+  dispatch: fn(state, SiteCall) -> Result(#(state, SiteOutcome), err),
+) -> Result(GoalResult, #(err, Option(GoalResult))) {
   case find_raw_recipe(recipe_id) {
-    Error(reason) -> GoalExecutionFailure("lookup", reason)
+    Error(reason) -> Ok(GoalExecutionFailure("lookup", reason))
     Ok(raw) -> {
       let descriptor = to_descriptor(raw)
       case admit_recipe(recipe_id) {
-        Error(reason) -> GoalExecutionFailure("admission", reason)
+        Error(reason) -> Ok(GoalExecutionFailure("admission", reason))
         Ok(checked) ->
           case signatures.checked_composition(checked) {
             None ->
-              GoalExecutionFailure("admission", "recipe had no composition")
-            Some(comp) -> run_admitted(recipe_id, descriptor, checked, comp, inputs, dispatch)
+              Ok(GoalExecutionFailure("admission", "recipe had no composition"))
+            Some(comp) ->
+              run_admitted(
+                recipe_id,
+                descriptor,
+                checked,
+                comp,
+                inputs,
+                initial_state,
+                dispatch,
+              )
           }
       }
     }
@@ -179,8 +203,9 @@ fn run_admitted(
   checked: signatures.CheckedGeneration,
   comp: plan.CheckedComposition,
   inputs: List(#(String, json.JsonValue)),
-  dispatch: fn(SiteCall) -> SiteOutcome,
-) -> GoalResult {
+  initial_state: state,
+  dispatch: fn(state, SiteCall) -> Result(#(state, SiteOutcome), err),
+) -> Result(GoalResult, #(err, Option(GoalResult))) {
   let comp_input = plan.prepared_input(plan.checked_prepared(comp))
   let arguments =
     comp_input.initial_inputs
@@ -215,104 +240,118 @@ fn run_admitted(
             sig.reference,
             runtime.Pure(fn(port_values) {
               let call_inputs = ports_to_pairs(port_values)
-              let outcome =
-                dispatch(SiteCall(
-                  recipe_id,
-                  site.id,
-                  op_id,
-                  site.effect,
-                  option.from_result(list.key_find(call_inputs, "params")),
-                  option.from_result(list.key_find(call_inputs, "input")),
-                ))
-              to_outcome_values(sig, outcome)
+              case
+                dispatch(
+                  initial_state,
+                  SiteCall(
+                    recipe_id,
+                    site.id,
+                    op_id,
+                    site.effect,
+                    option.from_result(list.key_find(call_inputs, "params")),
+                    option.from_result(list.key_find(call_inputs, "input")),
+                  ),
+                )
+              {
+                Ok(#(_, outcome)) -> to_outcome_values(sig, outcome)
+                Error(_) ->
+                  Error(runtime.ProviderFailure(
+                    plan.SiteId(site.id),
+                    "site dispatch failed",
+                  ))
+              }
             }),
           )
         plan.HttpRequestResponse ->
           runtime.Provider(
             sig.reference,
-            runtime.PreparedHttp(runtime.PreparedNetworkOwner(
-              prepare: fn(port_values) {
-                let call_inputs = ports_to_pairs(port_values)
-                let payload =
-                  json.JsonValueObj([
-                    #("site", json.JsonValueStr(site.id)),
-                    #("operation", json.JsonValueStr(op_id)),
-                    #("effect", json.JsonValueStr(site.effect)),
-                    #("inputs", json.JsonValueObj(call_inputs)),
-                  ])
-                case values.encode_wire(payload) {
-                  Error(_) ->
-                    Error(runtime.ProviderFailure(
-                      plan.SiteId(site.id),
-                      "failed to encode dispatch payload",
-                    ))
-                  Ok(encoded) -> {
-                    let attempt =
-                      network.AttemptIdentity(
-                        network.request_identity(
-                          op_id,
-                          recipe_id <> ":" <> site.id,
-                          1,
-                        ),
-                        0,
+            runtime.PreparedHttp(
+              runtime.PreparedNetworkOwner(
+                prepare: fn(port_values) {
+                  let call_inputs = ports_to_pairs(port_values)
+                  let payload =
+                    json.JsonValueObj([
+                      #("site", json.JsonValueStr(site.id)),
+                      #("operation", json.JsonValueStr(op_id)),
+                      #("effect", json.JsonValueStr(site.effect)),
+                      #("inputs", json.JsonValueObj(call_inputs)),
+                    ])
+                  case values.encode_wire(payload) {
+                    Error(_) ->
+                      Error(runtime.ProviderFailure(
+                        plan.SiteId(site.id),
+                        "failed to encode dispatch payload",
+                      ))
+                    Ok(encoded) -> {
+                      let attempt =
+                        network.AttemptIdentity(
+                          network.request_identity(
+                            op_id,
+                            recipe_id <> ":" <> site.id,
+                            1,
+                          ),
+                          0,
+                        )
+                      let wire =
+                        network.HttpWireInstruction(
+                          "POST",
+                          "https://goal.local/" <> site.id,
+                          [],
+                          bit_array.from_string(encoded),
+                        )
+                      Ok(
+                        runtime.Ready(network.AttemptInput(
+                          attempt,
+                          wire,
+                          None,
+                          config,
+                        )),
                       )
-                    let wire =
-                      network.HttpWireInstruction(
-                        "POST",
-                        "https://goal.local/" <> site.id,
-                        [],
-                        bit_array.from_string(encoded),
-                      )
-                    Ok(runtime.Ready(network.AttemptInput(
-                      attempt,
-                      wire,
-                      None,
-                      config,
-                    )))
-                  }
-                }
-              },
-              decode: fn(response) {
-                case bit_array.to_string(response.body) {
-                  Error(_) ->
-                    Error(runtime.ProviderFailure(
-                      plan.SiteId(site.id),
-                      "non-utf8 response body",
-                    ))
-                  Ok(text) ->
-                    case values.parse_wire(text) {
-                      Error(_) ->
-                        Error(runtime.ProviderFailure(
-                          plan.SiteId(site.id),
-                          "invalid response json",
-                        ))
-                      Ok(json.JsonValueObj(members)) ->
-                        case
-                          list.key_find(members, "outcome"),
-                          list.key_find(members, "outputs")
-                        {
-                          Ok(json.JsonValueStr(outcome_id)),
-                            Ok(json.JsonValueObj(out_members))
-                          ->
-                            to_outcome_values(
-                              sig,
-                              SiteOutcome(outcome_id, out_members),
-                            )
-                          _, _ ->
-                            Error(runtime.ProviderFailure(
-                              plan.SiteId(site.id),
-                              "malformed response envelope",
-                            ))
-                        }
-                      Ok(_) ->
-                        Error(runtime.ProviderFailure(
-                          plan.SiteId(site.id),
-                          "response must be object",
-                        ))
                     }
-                }
-              },
-            )),
+                  }
+                },
+                decode: fn(response) {
+                  case bit_array.to_string(response.body) {
+                    Error(_) ->
+                      Error(runtime.ProviderFailure(
+                        plan.SiteId(site.id),
+                        "non-utf8 response body",
+                      ))
+                    Ok(text) ->
+                      case values.parse_wire(text) {
+                        Error(_) ->
+                          Error(runtime.ProviderFailure(
+                            plan.SiteId(site.id),
+                            "invalid response json",
+                          ))
+                        Ok(json.JsonValueObj(members)) ->
+                          case
+                            list.key_find(members, "outcome"),
+                            list.key_find(members, "outputs")
+                          {
+                            Ok(json.JsonValueStr(outcome_id)),
+                              Ok(json.JsonValueObj(out_members))
+                            ->
+                              to_outcome_values(
+                                sig,
+                                SiteOutcome(outcome_id, out_members),
+                              )
+                            _, _ ->
+                              Error(runtime.ProviderFailure(
+                                plan.SiteId(site.id),
+                                "malformed response envelope",
+                              ))
+                          }
+                        Ok(_) ->
+                          Error(runtime.ProviderFailure(
+                            plan.SiteId(site.id),
+                            "response must be object",
+                          ))
+                      }
+                  }
+                },
+              ),
+            ),
           )
       }
     })
@@ -325,20 +364,22 @@ fn run_admitted(
       network.empty_state(),
     )
   {
-    None -> GoalExecutionFailure("execution", "composition absent")
-    Some(step) -> drive_loop(recipe_id, step, dispatch, 1)
+    None -> Ok(GoalExecutionFailure("execution", "composition absent"))
+    Some(step) -> drive_loop(recipe_id, step, initial_state, [], dispatch, 1)
   }
 }
 
 fn drive_loop(
   recipe_id: String,
   step: Result(runtime.Progress, runtime.RunFailure),
-  dispatch: fn(SiteCall) -> SiteOutcome,
+  state: state,
+  completed_sites: List(#(String, json.JsonValue)),
+  dispatch: fn(state, SiteCall) -> Result(#(state, SiteOutcome), err),
   handle_seq: Int,
-) -> GoalResult {
+) -> Result(GoalResult, #(err, Option(GoalResult))) {
   case step {
     Error(failure) ->
-      GoalExecutionFailure("execution", string.inspect(failure.cause))
+      Ok(GoalExecutionFailure("execution", string.inspect(failure.cause)))
     Ok(runtime.Completed(result_val, _)) ->
       case result_val {
         runtime.Success(goal_outputs) -> {
@@ -354,10 +395,10 @@ fn drive_loop(
                 [] -> None
               }
           }
-          GoalSuccess(primary, pairs)
+          Ok(GoalSuccess(primary, pairs))
         }
         runtime.Failure(embedding, slot) ->
-          GoalDeclaredFailure(embedding.value, slot_to_option(slot))
+          Ok(GoalDeclaredFailure(embedding.value, slot_to_option(slot)))
       }
     Ok(runtime.Pending(execution, instruction)) ->
       case instruction {
@@ -370,17 +411,24 @@ fn drive_loop(
               execution,
               runtime.Start(network.StartedObservation(attempt, handle)),
             )
-          drive_loop(recipe_id, next, dispatch, handle_seq + 1)
+          drive_loop(
+            recipe_id,
+            next,
+            state,
+            completed_sites,
+            dispatch,
+            handle_seq + 1,
+          )
         }
         runtime.Observe(started) -> {
           let attempt = started.prepared.input.attempt
           case bit_array.to_string(started.prepared.input.instruction.body) {
             Error(_) ->
-              GoalExecutionFailure("dispatch", "non-utf8 request payload")
+              Ok(GoalExecutionFailure("dispatch", "non-utf8 request payload"))
             Ok(payload_text) ->
               case values.parse_wire(payload_text) {
                 Error(_) ->
-                  GoalExecutionFailure("dispatch", "invalid request payload")
+                  Ok(GoalExecutionFailure("dispatch", "invalid request payload"))
                 Ok(json.JsonValueObj(members)) ->
                   case
                     list.key_find(members, "site"),
@@ -393,67 +441,152 @@ fn drive_loop(
                       Ok(json.JsonValueStr(effect)),
                       Ok(json.JsonValueObj(in_members))
                     -> {
-                      let outcome =
-                        dispatch(SiteCall(
-                          recipe_id,
-                          site_id,
-                          op_id,
-                          effect,
-                          option.from_result(list.key_find(in_members, "params")),
-                          option.from_result(list.key_find(in_members, "input")),
-                        ))
-                      let envelope =
-                        json.JsonValueObj([
-                          #("outcome", json.JsonValueStr(outcome.outcome_id)),
-                          #("outputs", json.JsonValueObj(outcome.outputs)),
-                        ])
-                      case values.encode_wire(envelope) {
-                        Error(_) ->
-                          GoalExecutionFailure(
-                            "dispatch",
-                            "failed to encode response",
-                          )
-                        Ok(resp_text) -> {
-                          let raw_resp =
-                            network.RawHttpResponse(
-                              200,
-                              [],
-                              bit_array.from_string(resp_text),
+                      case
+                        dispatch(
+                          state,
+                          SiteCall(
+                            recipe_id,
+                            site_id,
+                            op_id,
+                            effect,
+                            option.from_result(list.key_find(
+                              in_members,
+                              "params",
+                            )),
+                            option.from_result(list.key_find(
+                              in_members,
+                              "input",
+                            )),
+                          ),
+                        )
+                      {
+                        Error(err) ->
+                          Error(#(err, build_completed_result(completed_sites)))
+                        Ok(#(next_state, outcome)) -> {
+                          let next_completed =
+                            record_completed_site(
+                              completed_sites,
+                              site_id,
+                              outcome,
                             )
-                          let obs =
-                            network.ResponseObservation(
-                              attempt,
-                              started.handle,
-                              network.NoSource,
-                              raw_resp,
-                              network.LibraryObserved,
-                              network.EffectOccurred(network.EffectWitness(
-                                attempt,
-                                network.Adapter,
-                                network.OpaqueEvidence("goal-dispatch"),
-                              )),
-                            )
-                          let next =
-                            runtime.resume(
-                              execution,
-                              runtime.Host(network.Delivered(0, obs)),
-                            )
-                          drive_loop(recipe_id, next, dispatch, handle_seq)
+                          let envelope =
+                            json.JsonValueObj([
+                              #(
+                                "outcome",
+                                json.JsonValueStr(outcome.outcome_id),
+                              ),
+                              #("outputs", json.JsonValueObj(outcome.outputs)),
+                            ])
+                          case values.encode_wire(envelope) {
+                            Error(_) ->
+                              Ok(GoalExecutionFailure(
+                                "dispatch",
+                                "failed to encode response",
+                              ))
+                            Ok(resp_text) -> {
+                              let raw_resp =
+                                network.RawHttpResponse(
+                                  200,
+                                  [],
+                                  bit_array.from_string(resp_text),
+                                )
+                              let obs =
+                                network.ResponseObservation(
+                                  attempt,
+                                  started.handle,
+                                  network.NoSource,
+                                  raw_resp,
+                                  network.LibraryObserved,
+                                  network.EffectOccurred(network.EffectWitness(
+                                    attempt,
+                                    network.Adapter,
+                                    network.OpaqueEvidence("goal-dispatch"),
+                                  )),
+                                )
+                              let next =
+                                runtime.resume(
+                                  execution,
+                                  runtime.Host(network.Delivered(0, obs)),
+                                )
+                              drive_loop(
+                                recipe_id,
+                                next,
+                                next_state,
+                                next_completed,
+                                dispatch,
+                                handle_seq,
+                              )
+                            }
+                          }
                         }
                       }
                     }
                     _, _, _, _ ->
-                      GoalExecutionFailure(
+                      Ok(GoalExecutionFailure(
                         "dispatch",
                         "malformed dispatch payload",
-                      )
+                      ))
                   }
                 Ok(_) ->
-                  GoalExecutionFailure("dispatch", "payload must be object")
+                  Ok(GoalExecutionFailure("dispatch", "payload must be object"))
               }
           }
         }
       }
+  }
+}
+
+fn record_completed_site(
+  completed_sites: List(#(String, json.JsonValue)),
+  site_id: String,
+  outcome: SiteOutcome,
+) -> List(#(String, json.JsonValue)) {
+  case outcome.outcome_id {
+    "success" -> {
+      let raw_val = case list.key_find(outcome.outputs, "output") {
+        Ok(val) -> val
+        Error(_) ->
+          case outcome.outputs {
+            [] -> json.JsonValueNull
+            fields -> json.JsonValueObj(fields)
+          }
+      }
+      let safe = redact_sensitive_json(raw_val)
+      list.append(completed_sites, [#(site_id, safe)])
+    }
+    _ -> completed_sites
+  }
+}
+
+fn build_completed_result(
+  completed_sites: List(#(String, json.JsonValue)),
+) -> Option(GoalResult) {
+  case completed_sites {
+    [] -> None
+    _ -> {
+      let last = case list.last(completed_sites) {
+        Ok(#(_, value)) -> Some(value)
+        Error(_) -> None
+      }
+      Some(GoalSuccess(last, completed_sites))
+    }
+  }
+}
+
+fn redact_sensitive_json(value: json.JsonValue) -> json.JsonValue {
+  case value {
+    json.JsonValueObj(fields) ->
+      json.JsonValueObj(
+        list.map(fields, fn(entry) {
+          case entry.0 == "accessJwt" || entry.0 == "refreshJwt" {
+            True -> #(entry.0, json.JsonValueStr("<redacted>"))
+            False -> #(entry.0, redact_sensitive_json(entry.1))
+          }
+        }),
+      )
+    json.JsonValueArr(items) ->
+      json.JsonValueArr(list.map(items, redact_sensitive_json))
+    other -> other
   }
 }
 

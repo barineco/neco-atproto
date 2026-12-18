@@ -16,7 +16,10 @@ pub mod output;
 pub mod post;
 pub mod read;
 pub mod repl;
+#[cfg(feature = "session-barrier")]
+mod session_barrier;
 mod session_context;
+pub mod session_lock;
 pub mod session_store;
 pub mod whoami;
 
@@ -29,8 +32,8 @@ pub fn run(arguments: &[String]) -> Result<String, CliFailure> {
 }
 
 pub fn run_with_terminal(arguments: &[String], interactive: bool) -> Result<String, CliFailure> {
-    match command::parse_with_terminal(arguments, interactive)? {
-        Invocation::Help(name) => Ok(output::help(name.as_deref())?),
+    match command::parse_with_terminal(arguments, interactive).map_err(CliFailure::Usage)? {
+        Invocation::Help(name) => output::help(name.as_deref()).map_err(CliFailure::Usage),
         Invocation::Version => Ok(output::version()),
         Invocation::Repl => repl::execute(),
         Invocation::Config(invocation) => config::execute(invocation),

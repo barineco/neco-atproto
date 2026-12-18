@@ -14,6 +14,7 @@ packages/*/src/*.egg-info/
 .tmp-*/
 
 services/pds/src/synth/
+services/pds/dashboard/dist/
 codegen/inputs/lexicon/sources/
 codegen/inputs/permission/sources/
 codegen/inputs/protocol/sources/

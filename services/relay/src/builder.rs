@@ -5,6 +5,7 @@ use crate::error::BgsFailure;
 use neco_atproto::subscription::{SubscriptionControl, SubscriptionRequest};
 use neco_atproto_datum::MstIndexStore;
 use neco_atproto_server_core::auth::TokenValidator;
+use neco_atproto_server_core::context::ServerFailure;
 use neco_atproto_server_core::http_host::{
     http::{self, header},
     App as Router, IntoResponse, Request, Response, WebSocketUpgrade,
@@ -112,7 +113,7 @@ impl BgsBuilder {
                         .and_then(|cursor| cursor.parse().ok());
 
                     ws.on_upgrade(move |socket| async move {
-                        crate::relay::run(socket, bus, cursor).await;
+                        crate::relay::run(socket, bus, cursor).await
                     })
                 },
             ),
@@ -179,10 +180,9 @@ fn decode_query_params<P>(
     decode: fn(&JsonValue) -> Result<P, DecodeError>,
 ) -> Result<P, XrpcErrorResponse> {
     let params = query_to_json(raw_query);
-    decode(&params).map_err(|error| XrpcErrorResponse {
-        status: 400,
-        error: Some("InvalidRequest".into()),
-        message: Some(error.to_string()),
+    decode(&params).map_err(|error| {
+        let message = error.to_string();
+        XrpcErrorResponse::new(400, Some("InvalidRequest".into()), Some(message)).with_source(error)
     })
 }
 
@@ -206,7 +206,7 @@ fn query_to_json(raw_query: Option<&str>) -> JsonValue {
 fn query_value_to_json(key: &str, value: &str) -> JsonValue {
     if key == "limit" {
         if let Ok(integer) = value.parse::<i64>() {
-            return JsonValue::Num((integer).into());
+            return JsonValue::Int((integer).into());
         }
     }
     JsonValue::Str(value.to_owned())
@@ -240,20 +240,43 @@ fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
+pub(crate) fn json_response_with<E, F>(
+    value: necoherence::exact_json::JsonValue,
+    encode: F,
+) -> Result<Response, ServerFailure>
+where
+    F: FnOnce(&necoherence::exact_json::JsonValue) -> Result<Vec<u8>, E>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let bytes = encode(&value).map_err(|source| {
+        ServerFailure::new("json_response_with", "JSON response body").with_source(source)
+    })?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
 fn json_response(value: necoherence::exact_json::JsonValue) -> Response {
-    let bytes = serde_json::to_vec(&value).unwrap_or_default();
-    ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+    match json_response_with(value, |value| {
+        necoherence::semantic_codegen_runtime::encode_json(value).map(String::into_bytes)
+    }) {
+        Ok(response) => response,
+        Err(_) => (
+            http::StatusCode::from_u16(500),
+            [(header::CONTENT_TYPE, "application/json")],
+            b"{\"error\":\"InternalServerError\"}".to_vec(),
+        )
+            .into_response(),
+    }
 }
 
 struct BgsTokenValidator;
 
 impl TokenValidator for BgsTokenValidator {
     fn validate(&self, _token: &str) -> Result<AuthInfo, XrpcErrorResponse> {
-        Err(XrpcErrorResponse {
-            status: 401,
-            error: Some("InvalidToken".into()),
-            message: Some("token validation is not configured".into()),
-        })
+        Err(XrpcErrorResponse::new(
+            401,
+            Some("InvalidToken".into()),
+            Some("token validation is not configured".into()),
+        ))
     }
 }
 

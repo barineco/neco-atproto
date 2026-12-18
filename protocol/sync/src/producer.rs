@@ -98,7 +98,8 @@ fn repo_op_to_wire(op: &RepoOp) -> RepoOpMetadata {
 mod tests {
     use super::*;
     use neco_atproto_core::{Cid, Did};
-    use neco_atproto_repo::commit_data::CommitData;
+    use neco_atproto_identity::EcdsaSignature;
+    use neco_atproto_repo::commit_data::{CommitData, UnsignedCommitData};
 
     fn sample_did() -> Did {
         Did::new("did:plc:abc123def456ghi789jkl012").unwrap()
@@ -113,13 +114,14 @@ mod tests {
     }
 
     fn sample_commit_data() -> CommitData {
-        CommitData::new(
+        UnsignedCommitData::new(
             "did:plc:abc123def456ghi789jkl012".to_owned(),
             "3kfxw7r2k4j2x".to_owned(),
             sample_cid_a(),
             None,
         )
         .unwrap()
+        .with_sig(EcdsaSignature::from_array([0; 64]))
     }
 
     #[test]
@@ -172,13 +174,14 @@ mod tests {
             let event = RepoCommitEvent {
                 commit_cid: sample_cid_a(),
                 prev: None,
-                commit: CommitData::new(
+                commit: UnsignedCommitData::new(
                     sample_did().as_str().to_owned(),
                     rev.as_str().to_owned(),
                     sample_cid_a(),
                     None,
                 )
-                .unwrap(),
+                .unwrap()
+                .with_sig(EcdsaSignature::from_array([0; 64])),
                 ops: vec![
                     RepoOp::Create {
                         path: "app.bsky.feed.post/aaa".to_owned(),

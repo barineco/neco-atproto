@@ -66,6 +66,8 @@ pub fn identity_schema_failure_preserves_path_condition_and_generated_cause_test
         RawStreamFrame(1, Some("#identity"), input.0),
       )
     let assert SchemaFailure(
+      "com.atproto.sync.subscribeRepos",
+      "com.atproto.sync.subscribeRepos@/defs/main/message/schema",
       "/did",
       "schema_violation",
       runtime.Constraint(validation.Rejected(cause)),
@@ -127,7 +129,13 @@ pub fn message_schema_checks_nested_array_and_nullable_required_fields_test() {
       #("cid", <<1>>),
     ])
   let invalid = object([#("ops", <<129, invalid_op:bits>>), ..base])
-  let assert Error(SchemaFailure("/ops/0/cid", "schema_violation", _)) =
+  let assert Error(SchemaFailure(
+    "com.atproto.sync.subscribeRepos",
+    "com.atproto.sync.subscribeRepos@/defs/main/message/schema",
+    "/ops/0/cid",
+    "schema_violation",
+    _,
+  )) =
     lib.decode_message_with_context(
       context,
       RawStreamFrame(1, Some("#commit"), invalid),
@@ -137,7 +145,13 @@ pub fn message_schema_checks_nested_array_and_nullable_required_fields_test() {
       #("ops", <<129, valid_op:bits>>),
       ..list.filter(base, fn(pair) { pair.0 != "since" })
     ])
-  let assert Error(SchemaFailure("/since", "schema_violation", _)) =
+  let assert Error(SchemaFailure(
+    "com.atproto.sync.subscribeRepos",
+    "com.atproto.sync.subscribeRepos@/defs/main/message/schema",
+    "/since",
+    "schema_violation",
+    _,
+  )) =
     lib.decode_message_with_context(
       context,
       RawStreamFrame(1, Some("#commit"), absent_since),
@@ -167,7 +181,10 @@ pub fn schema_preserves_unknown_fields_and_open_known_values_test() {
   let assert Ok(json.JsonValueNum(1)) = list.key_find(fields, "new/field~")
   let assert Error(Nil) = list.key_find(fields, "$type")
   let tagged_payload =
-    object([#("$type", text("custom.original#tag")), #("name", text("FutureInfo"))])
+    object([
+      #("$type", text("custom.original#tag")),
+      #("name", text("FutureInfo")),
+    ])
   let assert Ok(tagged_message) =
     lib.decode_message_with_context(
       context,
@@ -180,7 +197,13 @@ pub fn schema_preserves_unknown_fields_and_open_known_values_test() {
     list.key_find(tagged_envelope, "value")
   let assert Ok(json.JsonValueStr("custom.original#tag")) =
     list.key_find(tagged_fields, "$type")
-  let assert Error(SchemaFailure("/active", "schema_violation", _)) =
+  let assert Error(SchemaFailure(
+    "com.atproto.sync.subscribeRepos",
+    "com.atproto.sync.subscribeRepos@/defs/main/message/schema",
+    "/active",
+    "schema_violation",
+    _,
+  )) =
     lib.decode_message_with_context(
       context,
       RawStreamFrame(1, Some("#account"), identity(text("did:plc:abc"))),
@@ -275,4 +298,78 @@ pub fn all_subscription_variants_follow_generated_message_tags_test() {
       context,
       RawStreamFrame(1, Some("#future"), <<255>>),
     )
+}
+
+pub fn non_string_type_is_rejected_before_rewrite_and_seq_follows_typed_value_test() {
+  let assert Ok(context) = lib.initialize_context()
+  let expected_type_id =
+    "com.atproto.sync.subscribeRepos@/defs/main/message/schema"
+  list.each([<<42>>, <<246>>, <<245>>, <<128>>, <<160>>], fn(bad_type) {
+    let payload =
+      object([#("$type", bad_type), #("name", text("OutdatedCursor"))])
+    let assert Error(SchemaFailure(
+      "com.atproto.sync.subscribeRepos",
+      type_id,
+      "/$type",
+      "schema_violation",
+      _,
+    )) =
+      lib.decode_message_with_context(
+        context,
+        RawStreamFrame(1, Some("#info"), payload),
+      )
+    let assert True = type_id == expected_type_id
+  })
+
+  let cid = <<216, 42, 88, 37, 0, 1, 113, 18, 32, 0:size(256)>>
+  let commit_base = [
+    #("seq", <<24, 99>>),
+    #("rebase", <<244>>),
+    #("tooBig", <<244>>),
+    #("repo", text("did:plc:abc")),
+    #("commit", cid),
+    #("rev", text("2222222222222")),
+    #("since", <<246>>),
+    #("blocks", <<64>>),
+    #("ops", <<128>>),
+    #("blobs", <<128>>),
+    #("time", text("2026-10-04T00:00:00Z")),
+  ]
+  let assert Ok(commit_no_type) =
+    lib.decode_message_with_context(
+      context,
+      RawStreamFrame(1, Some("#commit"), object(commit_base)),
+    )
+  let assert Some(99) = lib.stream_message_seq(commit_no_type)
+  let assert Ok(json.JsonValueObj(no_type_env)) =
+    lib.normalize_message(context, commit_no_type)
+  let assert Ok(json.JsonValueObj(no_type_fields)) =
+    list.key_find(no_type_env, "value")
+  let assert Error(Nil) = list.key_find(no_type_fields, "$type")
+
+  let commit_with_type_payload =
+    object([#("$type", text("custom.commit#v1")), ..commit_base])
+  let assert Ok(commit_with_type) =
+    lib.decode_message_with_context(
+      context,
+      RawStreamFrame(1, Some("#commit"), commit_with_type_payload),
+    )
+  let assert Some(99) = lib.stream_message_seq(commit_with_type)
+  let assert Ok(json.JsonValueObj(with_type_env)) =
+    lib.normalize_message(context, commit_with_type)
+  let assert Ok(json.JsonValueObj(with_type_fields)) =
+    list.key_find(with_type_env, "value")
+  let assert Ok(json.JsonValueStr("custom.commit#v1")) =
+    list.key_find(with_type_fields, "$type")
+
+  let assert Ok(info_msg) =
+    lib.decode_message_with_context(
+      context,
+      RawStreamFrame(
+        1,
+        Some("#info"),
+        object([#("name", text("OutdatedCursor"))]),
+      ),
+    )
+  let assert None = lib.stream_message_seq(info_msg)
 }

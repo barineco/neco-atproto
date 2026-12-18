@@ -8,19 +8,19 @@
 
 | 言語 | 実行環境要件 | 基盤版 | 文書 |
 |---|---|---|---|
-| Rust | 1.88 以降 | 0.4.0 | [Rust 向け文書](../packages/rust/README-ja.md) |
-| Python | 3.12 以降 | 0.4.0 | [Python 向け文書](../packages/python/README-ja.md) |
-| TypeScript | Node 22 以降・ESM | 0.4.0 | [TypeScript 向け文書](../packages/typescript/README-ja.md) |
-| Java | Java 21・Gradle 9.8.1 | 0.4.0 | [Java 向け文書](../packages/java/README-ja.md) |
-| Gleam | Erlang ターゲット | 0.4.0 | [Gleam 向け文書](../packages/gleam/README-ja.md) |
+| Rust | 1.88 以降 | 0.5.0 | [Rust 向け文書](../packages/rust/README-ja.md) |
+| Python | 3.12 以降 | 0.5.0 | [Python 向け文書](../packages/python/README-ja.md) |
+| TypeScript | Node 22 以降・ESM | 0.5.0 | [TypeScript 向け文書](../packages/typescript/README-ja.md) |
+| Java | Java 21・Gradle 9.8.1 | 0.5.0 | [Java 向け文書](../packages/java/README-ja.md) |
+| Gleam | Erlang ターゲット | 0.5.0 | [Gleam 向け文書](../packages/gleam/README-ja.md) |
 
-基盤版は依存する `necoherence` のバージョンを表し、非 Rust 四言語はいずれも対応言語版の HTTP アダプター 0.4.0 をあわせて利用します。いずれの言語版も現行の安定・LTS 系列に合わせた意図的な基準です。
+基盤版は依存する `necoherence` のバージョンを表し、非 Rust 四言語はいずれも対応言語版の HTTP アダプター 0.5.0 をあわせて利用します。いずれの言語版も現行の安定・LTS 系列に合わせた意図的な基準です。
 
 ## 五言語で共通する機能
 
 | 機能領域 | 内容 |
 |---|---|
-| 薄い HTTP クライアント | エンドポイント接続、不変セッション保持、汎用 XRPC 呼び出し、ログイン・プロフィール・タイムライン・投稿・スレッド取得の補助関数、レシピ実行 |
+| 薄い HTTP クライアント | エンドポイント接続、原子的なセッション状態保持、汎用 XRPC 呼び出し、ログイン・プロフィール・タイムライン・投稿・スレッド取得の補助関数、レシピ実行 |
 | Lexicon 型とコーデック | SDK 向け閉包に含まれる型定義と値コーデック、需要部分集合での `NotMaterialized` 判定 |
 | AT アダプター | 圧縮アセットから読み込む型記述子、既定値付き復号、書記素数計算、レコードキー検証 |
 | DRISL と CAR 復号 | 上限付き CAR v1 アーカイブと決定論的 CBOR の純粋復号 |
@@ -28,6 +28,15 @@
 | XRPC ワイヤー変換 | XRPC 操作の要求符号化、応答復号、宣言済みエラーの分類 |
 | 権限集合の評価 | 独立した権限集合文書の受理、解釈、および認可判定 |
 | ゴール実行 | 共有ノード正規化済みカタログ `goals_catalog.json.gz` による複数手順の実行 |
+
+各クライアントはセッション状態を原子的に保持します。スネークケースを採用する言語では各操作名をアンダースコア区切りで提供します。
+
+- `restoreSession`: 保存済みセッションから新しいクライアントを生成
+- `withBearer`: ベアラー資格情報で新しいクライアントを生成
+- `withoutSession`: 未認証の新しいクライアントを生成
+- `login`: 認証を実行して保持セッションを更新
+- `refreshSessionExchange`: 一回限りの更新交換でセッションを更新
+- `deleteSessionExchange`: 一回限りの削除交換でセッションを消去
 
 各言語のモジュール名とインポート形式をまとめます。
 

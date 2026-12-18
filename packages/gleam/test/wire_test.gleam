@@ -4,12 +4,16 @@ import gleam/option.{None, Some}
 import gleam/uri
 import lib
 import neco_atproto/adapter
+import neco_atproto/lexicon
 import neco_atproto/wire.{
-  Bytes, DeclaredError, Empty, Json, NonJsonFailure, SchemaViolation,
-  UnknownError, ValueFailure,
+  Bytes, CodecFailure, DeclaredError, Empty, InvalidWire, Json, NonJsonFailure,
+  SchemaViolation, UnknownError, ValueFailure,
 }
 import necoherence/exact_json as json
+import necoherence/semantic_generation_runtime as runtime
 import necoherence/semantic_generation_values as values
+import necoherence/semantic_types as types
+import necoherence/semantic_validation as validation
 
 pub fn query_defaults_explicit_override_unicode_and_bounds_test() {
   let assert Ok(context) = lib.initialize_context()
@@ -411,4 +415,163 @@ pub fn type_id_dispatch_and_source_evidence_cover_public_catalog_test() {
       "{\"error\":\"UnknownFutureError\",\"future\":7}",
     )
   let assert Ok(json.JsonValueNum(7)) = adapter.field(value, "future")
+}
+
+pub fn decode_output_invariants_and_typed_projection_test() {
+  let assert Ok(context) = lib.initialize_context()
+  let assert Ok(profile) =
+    lib.wire_operation(context, "app.bsky.actor.getProfile")
+  let valid_profile =
+    bit_array.from_string(
+      "{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}",
+    )
+
+  // Content-type rules: case-insensitive media type and charset=utf-8 accepted; other charset or media type rejected
+  list.each(
+    [
+      "application/json",
+      "Application/JSON; Charset=UTF-8",
+      "application/json; charset=\"utf-8\"; foo=bar",
+    ],
+    fn(ct) {
+      let assert Ok(Json(_)) = lib.decode_output(profile, ct, valid_profile)
+      let assert Ok(typed) =
+        lib.decode_output_typed(
+          profile,
+          ct,
+          valid_profile,
+          lexicon.from_value_appbskyactorgetprofiledefsmainoutputschema,
+        )
+      let assert Ok(json_from_typed) =
+        lexicon.to_value_appbskyactorgetprofiledefsmainoutputschema(
+          wire.codec_context(context),
+          typed,
+        )
+      let assert Ok(Json(json_from_generic)) =
+        lib.decode_output(profile, ct, valid_profile)
+      let assert True = json_from_typed == json_from_generic
+    },
+  )
+
+  list.each(
+    [
+      "",
+      "text/html",
+      "application/json; charset=latin1",
+      "application/json; charset",
+    ],
+    fn(bad_ct) {
+      let assert Error(err) = lib.decode_output(profile, bad_ct, valid_profile)
+      let assert Some(wire.ContentType) = lib.wire_response_kind(err)
+      let assert Error(typed_err) =
+        lib.decode_output_typed(
+          profile,
+          bad_ct,
+          valid_profile,
+          lexicon.from_value_appbskyactorgetprofiledefsmainoutputschema,
+        )
+      let assert Some(wire.ContentType) = lib.wire_response_kind(typed_err)
+    },
+  )
+
+  // Invalid UTF-8
+  let assert Error(utf8_err) =
+    lib.decode_output(profile, "application/json", <<255, 254, 0>>)
+  let assert Some(wire.Utf8) = lib.wire_response_kind(utf8_err)
+
+  // Malformed JSON, empty body, and duplicate keys map to Syntax
+  list.each(
+    [
+      <<>>,
+      bit_array.from_string("{\"did\":"),
+      bit_array.from_string(
+        "{\"did\":\"did:plc:a\",\"did\":\"did:plc:b\",\"handle\":\"alice.test\"}",
+      ),
+    ],
+    fn(bad_json) {
+      let assert Error(
+        CodecFailure("app.bsky.actor.getProfile", "output", _) as err,
+      ) = lib.decode_output(profile, "application/json", bad_json)
+      let assert Some(wire.Syntax) = lib.wire_response_kind(err)
+    },
+  )
+
+  // Schema failure retains MissingRequired path
+  let assert Error(
+    ValueFailure(
+      "app.bsky.actor.getProfile",
+      "output",
+      runtime.Constraint(validation.Rejected(cause)),
+    ) as schema_err,
+  ) =
+    lib.decode_output(
+      profile,
+      "application/json",
+      bit_array.from_string("{\"handle\":\"alice.test\"}"),
+    )
+  let assert Some(wire.Schema) = lib.wire_response_kind(schema_err)
+  let assert types.MissingRequiredCondition = cause.condition
+  let assert "/did" = wire.value_path(cause.value_path)
+
+  // Unit non-empty body fails with Schema
+  let assert Ok(delete_session) =
+    lib.wire_operation(context, "com.atproto.server.deleteSession")
+  let assert Ok(Empty) =
+    lib.decode_output(delete_session, "application/json", <<>>)
+  let assert Error(
+    InvalidWire("com.atproto.server.deleteSession", "output", _) as unit_err,
+  ) =
+    lib.decode_output(
+      delete_session,
+      "application/json",
+      bit_array.from_string("{}"),
+    )
+  let assert Some(wire.Schema) = lib.wire_response_kind(unit_err)
+
+  // RawBody checks content-type and preserves bytes
+  let assert Ok(get_repo) =
+    lib.wire_operation(context, "com.atproto.sync.getRepo")
+  let assert Ok(Bytes(<<1, 2, 3>>)) =
+    lib.decode_output(get_repo, "Application/Vnd.Ipld.Car", <<1, 2, 3>>)
+  let assert Error(repo_err) =
+    lib.decode_output(get_repo, "application/json", <<1, 2, 3>>)
+  let assert Some(wire.ContentType) = lib.wire_response_kind(repo_err)
+
+  // getPreferences output defaults are not materialized
+  let assert Ok(preferences) =
+    lib.wire_operation(context, "app.bsky.actor.getPreferences")
+  let assert Error(pref_adult_err) =
+    lib.decode_output(
+      preferences,
+      "application/json",
+      bit_array.from_string(
+        "{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#adultContentPref\"}]}",
+      ),
+    )
+  let assert Some(wire.Schema) = lib.wire_response_kind(pref_adult_err)
+  let assert Error(pref_nux_err) =
+    lib.decode_output(
+      preferences,
+      "application/json",
+      bit_array.from_string(
+        "{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#bskyAppStatePref\",\"nuxs\":[{\"id\":\"n1\"}]}]}",
+      ),
+    )
+  let assert Some(wire.Schema) = lib.wire_response_kind(pref_nux_err)
+  let assert Ok(Json(json.JsonValueObj(pref_root))) =
+    lib.decode_output(
+      preferences,
+      "application/json",
+      bit_array.from_string(
+        "{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#feedViewPref\",\"feed\":\"home\"},{\"$type\":\"app.bsky.actor.defs#verificationPrefs\"},{\"$type\":\"app.bsky.actor.defs#liveEventPreferences\"}]}",
+      ),
+    )
+  let assert Ok(json.JsonValueArr([
+    json.JsonValueObj(feed_pref),
+    json.JsonValueObj(ver_pref),
+    json.JsonValueObj(live_pref),
+  ])) = list.key_find(pref_root, "preferences")
+  let assert Error(Nil) = list.key_find(feed_pref, "hideRepliesByUnfollowed")
+  let assert Error(Nil) = list.key_find(ver_pref, "hideBadges")
+  let assert Error(Nil) = list.key_find(live_pref, "hideAllFeeds")
 }

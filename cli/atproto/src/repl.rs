@@ -46,9 +46,9 @@ pub fn execute() -> Result<String, CliFailure> {
 }
 
 fn dispatch_line(words: &[String], context: &mut ReplContext) -> Result<String, CliFailure> {
-    match command::parse_with_terminal(words, false)? {
+    match command::parse_with_terminal(words, false).map_err(CliFailure::Usage)? {
         Invocation::Help(name) => {
-            let mut text = output::help(name.as_deref())?;
+            let mut text = output::help(name.as_deref()).map_err(CliFailure::Usage)?;
             if name.is_none() {
                 text.push_str("  exit\n    Exit the interactive session\n");
             }
@@ -74,10 +74,11 @@ fn emit_output(text: &str) -> Result<(), String> {
     stdout
         .write_all(text.as_bytes())
         .and_then(|()| stdout.flush())
-        .map_err(|_| "interactive output cannot be written".into())
+        .map_err(|error| format!("interactive output cannot be written: {error}"))
 }
 
 fn emit_error(text: &str) -> Result<(), String> {
     let mut stderr = io::stderr().lock();
-    writeln!(stderr, "{text}").map_err(|_| "interactive error cannot be written".into())
+    writeln!(stderr, "{text}")
+        .map_err(|error| format!("interactive error cannot be written: {error}"))
 }

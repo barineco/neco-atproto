@@ -1,6 +1,7 @@
 use crate::{
     adapter::{Context, Origin},
-    client::{query_value, Client},
+    client::Client,
+    http_url::{HttpUrl, HttpUrlFailure},
     stream::{self, StreamMessage},
 };
 use neco_atproto_sync::{
@@ -20,7 +21,7 @@ pub type SubscribeReposMessage =
     crate::lexicon::com_atproto_sync_subscribeRepos__defs_main_message_schema;
 #[derive(Clone)]
 pub struct SubscriptionEndpoint {
-    url: url::Url,
+    url: HttpUrl,
 }
 impl SubscriptionEndpoint {
     pub fn new(value: &str) -> Result<Self, SubscriptionFailure> {
@@ -37,7 +38,11 @@ impl SubscriptionEndpoint {
                 SubscriptionCondition::Endpoint(condition),
             )
         };
-        let url = url::Url::parse(value).map_err(|_| fail(EndpointCondition::Scheme))?;
+        let url = url::Url::parse(value).map_err(|cause| {
+            fail(EndpointCondition::Scheme).caused(SubscriptionCause::EndpointParse(
+                HttpUrlFailure::from_parse(cause),
+            ))
+        })?;
         if !matches!(url.scheme(), "ws" | "wss")
             || (!development && (url.scheme() != "wss" || url.port().is_some_and(|p| p != 443)))
         {
@@ -63,9 +68,11 @@ impl SubscriptionEndpoint {
         if url.path() != "/" {
             return Err(fail(EndpointCondition::SubscriptionPath));
         }
-        Ok(Self { url })
+        Ok(Self {
+            url: HttpUrl::from_url(url),
+        })
     }
-    pub fn as_url(&self) -> &url::Url {
+    pub fn as_url(&self) -> &HttpUrl {
         &self.url
     }
 }
@@ -114,6 +121,7 @@ pub struct SubscriptionRequest {
     cursor: Option<SubscriptionCursor>,
     descriptor: &'static crate::adapter::Subscription,
     context: &'static Context,
+    message_origins: Vec<Origin>,
 }
 impl SubscriptionRequest {
     pub(crate) fn new(
@@ -130,6 +138,26 @@ impl SubscriptionRequest {
                 SubscriptionCondition::Descriptor,
             )
         })?;
+        let origins_load_failure = |cause| {
+            SubscriptionFailure::local(
+                endpoint.url.as_str(),
+                SubscriptionPhase::Parameters,
+                SubscriptionCondition::Descriptor,
+            )
+            .caused(SubscriptionCause::Sdk(crate::client::SdkFailure::new(
+                OPERATION,
+                crate::client::ExecutionPhase::Codec,
+                crate::client::SdkFailureKind::Runtime,
+                crate::client::SdkCause::Runtime(crate::adapter::AdapterRuntimeFailure::Load(
+                    cause,
+                )),
+            )))
+        };
+        let param_origins =
+            crate::adapter::origins_for(&descriptor.params).map_err(origins_load_failure)?;
+        let mut message_origins = crate::adapter::origins_for(&descriptor.message.type_id)
+            .map_err(origins_load_failure)?;
+        message_origins.push(descriptor.source.clone());
         let result = (|| {
             if !parameters.extras.is_empty() {
                 let condition = if parameters
@@ -151,7 +179,7 @@ impl SubscriptionRequest {
             if let Some(cursor_val) = parameters.cursor {
                 fields.push((
                     "cursor".to_owned(),
-                    JsonValue::Num(cursor_val.as_i64().into()),
+                    JsonValue::Int(cursor_val.as_i64().into()),
                 ));
             }
             let raw_params = JsonValue::Obj(fields);
@@ -177,10 +205,11 @@ impl SubscriptionRequest {
                 cursor: parameters.cursor,
                 descriptor,
                 context,
+                message_origins,
             })
         })();
         result.map_err(|mut failure: SubscriptionFailure| {
-            failure.origins = crate::adapter::origins_for(&descriptor.params);
+            failure.origins = param_origins;
             failure.origins.push(descriptor.source.clone());
             failure
         })
@@ -191,14 +220,14 @@ impl SubscriptionRequest {
     pub fn cursor(&self) -> Option<SubscriptionCursor> {
         self.cursor
     }
-    pub fn upgrade_url(&self) -> url::Url {
-        let mut url = self.endpoint.url.clone();
+    pub fn upgrade_url(&self) -> HttpUrl {
+        let mut url = self.endpoint.url.as_url().clone();
         url.set_path(&self.descriptor.path);
         if let Some(cursor) = self.cursor {
             url.query_pairs_mut()
                 .append_pair("cursor", &cursor.0.to_string());
         }
-        url
+        HttpUrl::from_url(url)
     }
     pub fn resume(
         &self,
@@ -309,8 +338,7 @@ impl Subscription {
         failure.requested = self.request.cursor;
         failure.last_received = self.last_received;
         failure.raw_bytes = Some(bytes);
-        failure.origins = crate::adapter::origins_for(&self.request.descriptor.message.type_id);
-        failure.origins.push(self.request.descriptor.source.clone());
+        failure.origins = self.request.message_origins.clone();
         failure
     }
     pub fn receive(&mut self) -> Result<SubscriptionReceive, SubscriptionFailure> {
@@ -417,63 +445,59 @@ impl Subscription {
                             ));
                         }
                         StreamMessage::Message {
+                            variant,
                             value,
-                            sequence,
                             mut origins,
                             ..
                         } => {
-                            let sequence = match sequence {
-                                Some(value) => {
-                                    let observed = match query_value(OPERATION, &value) {
-                                        Ok(neco_atproto_xrpc::QueryValue::Integer(value)) => value,
-                                        _ => {
-                                            return Err(self.fail(
-                                                SubscriptionFailure::local(
-                                                    self.request.endpoint.url.as_str(),
-                                                    SubscriptionPhase::Sequence,
-                                                    SubscriptionCondition::Sequence(
-                                                        SequenceCondition::Range,
-                                                    ),
-                                                ),
-                                                bytes,
-                                            ))
-                                        }
-                                    };
-                                    if observed <= 0 {
-                                        return Err(self.fail(
-                                            SubscriptionFailure::local(
-                                                self.request.endpoint.url.as_str(),
-                                                SubscriptionPhase::Sequence,
-                                                SubscriptionCondition::Sequence(
-                                                    SequenceCondition::Range,
-                                                ),
-                                            )
-                                            .sequence(observed),
-                                            bytes,
-                                        ));
-                                    }
-                                    let invalid = self.last_received.map_or(
-                                        self.request
-                                            .cursor
-                                            .is_some_and(|requested| observed < requested.0),
-                                        |previous| observed <= previous.0,
-                                    );
-                                    if invalid {
-                                        return Err(self.fail(
-                                            SubscriptionFailure::local(
-                                                self.request.endpoint.url.as_str(),
-                                                SubscriptionPhase::Sequence,
-                                                SubscriptionCondition::Sequence(
-                                                    SequenceCondition::NonIncreasing,
-                                                ),
-                                            )
-                                            .sequence(observed),
-                                            bytes,
-                                        ));
-                                    }
-                                    Some(SubscriptionCursor(observed))
+                            let sequence = if variant == "#info" {
+                                None
+                            } else {
+                                let Some(observed) = crate::stream::message_seq(&value) else {
+                                    return Err(self.fail(
+                                        SubscriptionFailure::local(
+                                            self.request.endpoint.url.as_str(),
+                                            SubscriptionPhase::Sequence,
+                                            SubscriptionCondition::Sequence(
+                                                SequenceCondition::Range,
+                                            ),
+                                        ),
+                                        bytes,
+                                    ));
+                                };
+                                if observed <= 0 {
+                                    return Err(self.fail(
+                                        SubscriptionFailure::local(
+                                            self.request.endpoint.url.as_str(),
+                                            SubscriptionPhase::Sequence,
+                                            SubscriptionCondition::Sequence(
+                                                SequenceCondition::Range,
+                                            ),
+                                        )
+                                        .sequence(observed),
+                                        bytes,
+                                    ));
                                 }
-                                None => None,
+                                let invalid = self.last_received.map_or(
+                                    self.request
+                                        .cursor
+                                        .is_some_and(|requested| observed < requested.0),
+                                    |previous| observed <= previous.0,
+                                );
+                                if invalid {
+                                    return Err(self.fail(
+                                        SubscriptionFailure::local(
+                                            self.request.endpoint.url.as_str(),
+                                            SubscriptionPhase::Sequence,
+                                            SubscriptionCondition::Sequence(
+                                                SequenceCondition::NonIncreasing,
+                                            ),
+                                        )
+                                        .sequence(observed),
+                                        bytes,
+                                    ));
+                                }
+                                Some(SubscriptionCursor(observed))
                             };
                             origins.push(self.request.descriptor.source.clone());
                             let delivery = SubscriptionDelivery {
@@ -563,6 +587,7 @@ impl fmt::Display for RemoteSubscriptionError {
 }
 impl std::error::Error for RemoteSubscriptionError {}
 pub enum SubscriptionCause {
+    EndpointParse(HttpUrlFailure),
     Sdk(crate::SdkFailure),
     Transport(WebSocketFailure),
     Frame(crate::drisl::DecodeFailure),
@@ -572,6 +597,7 @@ pub enum SubscriptionCause {
 impl fmt::Debug for SubscriptionCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::EndpointParse(_) => "EndpointParse",
             Self::Sdk(_) => "Sdk",
             Self::Transport(_) => "Transport",
             Self::Frame(_) => "Frame",
@@ -588,6 +614,7 @@ impl fmt::Display for SubscriptionCause {
 impl std::error::Error for SubscriptionCause {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::EndpointParse(cause) => Some(cause),
             Self::Sdk(cause) => Some(cause),
             Self::Transport(cause) => Some(cause),
             Self::Frame(cause) => Some(cause),
@@ -786,7 +813,7 @@ mod tests {
                 .unwrap();
             assert_eq!(resumed.cursor(), Some(SubscriptionCursor(number)));
             assert_eq!(
-                resumed.upgrade_url().query(),
+                resumed.upgrade_url().as_url().query(),
                 Some(format!("cursor={number}").as_str())
             );
             assert_eq!(request.cursor(), None);
@@ -872,9 +899,9 @@ mod tests {
         let hop2 = hop1.source().expect("SdkFailure");
         let hop3 = hop2.source().expect("SdkCause");
         let hop4 = hop3.source().expect("PolicyFailure");
-        assert_eq!(
+        assert!(matches!(
             hop4.downcast_ref::<crate::execution_policy::PolicyFailure>(),
-            Some(&crate::execution_policy::PolicyFailure::Origin)
-        );
+            Some(crate::execution_policy::PolicyFailure::Origin)
+        ));
     }
 }

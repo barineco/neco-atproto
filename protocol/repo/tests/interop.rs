@@ -56,61 +56,85 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
 
 #[test]
 fn interop_ecdsa_p256_valid_low_s() {
-    let pubkey_bytes =
-        hex_to_bytes("033a8273eece6b0d82e95c3506617db5000e14ff0023325d0bb0274918bc6a6cdc");
+    let pubkey_bytes: [u8; 33] =
+        hex_to_bytes("033a8273eece6b0d82e95c3506617db5000e14ff0023325d0bb0274918bc6a6cdc")
+            .try_into()
+            .unwrap();
     let sig_bytes = hex_to_bytes("daf64db06dd42afbcefc20e5addbf2651212385ca58a7061d09ba973a29c5a82561311e9b427ddb8f95e0db1b7ae4a376199e7f4bc34223a62c5599ec490de82");
     let msg = hex_to_bytes("a16568656c6c6f65776f726c64");
 
-    let pubkey = neco_p256::PublicKey::from_sec1_bytes(&pubkey_bytes).expect("valid P-256 pubkey");
+    let pubkey = neco_atproto_identity::ParsedDidKey::new(
+        neco_atproto_identity::KeyAlgorithm::P256,
+        &pubkey_bytes,
+    )
+    .expect("valid P-256 pubkey");
     let digest: [u8; 32] = Sha256::digest(&msg).expect("SHA-256");
-    let sig = neco_p256::EcdsaSignature::from_bytes(sig_bytes.try_into().unwrap());
+    let sig = neco_atproto_identity::EcdsaSignature::from_bytes(&sig_bytes).unwrap();
     pubkey
-        .verify_ecdsa_prehash(digest, &sig)
+        .verify_prehash(&digest, &sig, neco_atproto_identity::SRule::LowSRequired)
         .expect("valid P-256 signature should verify");
 }
 
 #[test]
 fn interop_ecdsa_k256_valid_low_s() {
-    let pubkey_bytes =
-        hex_to_bytes("03a7d7fbf04846fa1fcff728ba594f3c5819345e88908e874b537ba5a65d1fc3bb");
+    let pubkey_bytes: [u8; 33] =
+        hex_to_bytes("03a7d7fbf04846fa1fcff728ba594f3c5819345e88908e874b537ba5a65d1fc3bb")
+            .try_into()
+            .unwrap();
     let sig_bytes = hex_to_bytes("e56a5d22e11451f55461aa33b22f06d01ddc58ed3d72065b208c20d6dd9829d527fc51339ce9ddb33fea82261bf3dcf0c5809b07bd5fef240ae4bafb35ab1fa0");
     let msg = hex_to_bytes("a16568656c6c6f65776f726c64");
 
-    let pubkey = neco_secp::PublicKey::from_sec1_bytes(&pubkey_bytes).expect("valid K-256 pubkey");
+    let pubkey = neco_atproto_identity::ParsedDidKey::new(
+        neco_atproto_identity::KeyAlgorithm::Secp256k1,
+        &pubkey_bytes,
+    )
+    .expect("valid K-256 pubkey");
     let digest: [u8; 32] = Sha256::digest(&msg).expect("SHA-256");
-    let sig = neco_secp::EcdsaSignature::from_bytes(sig_bytes.try_into().unwrap());
+    let sig = neco_atproto_identity::EcdsaSignature::from_bytes(&sig_bytes).unwrap();
     pubkey
-        .verify_ecdsa_prehash(digest, &sig)
+        .verify_prehash(&digest, &sig, neco_atproto_identity::SRule::LowSRequired)
         .expect("valid K-256 signature should verify");
 }
 
 #[test]
 fn interop_ecdsa_p256_rejects_high_s() {
-    let pubkey_bytes =
-        hex_to_bytes("033a8273eece6b0d82e95c3506617db5000e14ff0023325d0bb0274918bc6a6cdc");
+    let pubkey_bytes: [u8; 33] =
+        hex_to_bytes("033a8273eece6b0d82e95c3506617db5000e14ff0023325d0bb0274918bc6a6cdc")
+            .try_into()
+            .unwrap();
     let sig_bytes = hex_to_bytes("daf64db06dd42afbcefc20e5addbf2651212385ca58a7061d09ba973a29c5a82a9ecee154bd8224806a1f24e4851b5c85b4d12b8eae37c4a90f4712437d246cf");
     let msg = hex_to_bytes("a16568656c6c6f65776f726c64");
 
-    let pubkey = neco_p256::PublicKey::from_sec1_bytes(&pubkey_bytes).expect("valid P-256 pubkey");
+    let pubkey = neco_atproto_identity::ParsedDidKey::new(
+        neco_atproto_identity::KeyAlgorithm::P256,
+        &pubkey_bytes,
+    )
+    .expect("valid P-256 pubkey");
     let digest: [u8; 32] = Sha256::digest(&msg).expect("SHA-256");
-    let sig = neco_p256::EcdsaSignature::from_bytes(sig_bytes.try_into().unwrap());
+    let sig = neco_atproto_identity::EcdsaSignature::from_bytes(&sig_bytes).unwrap();
     pubkey
-        .verify_ecdsa_prehash(digest, &sig)
+        .verify_prehash(&digest, &sig, neco_atproto_identity::SRule::LowSRequired)
         .expect_err("high-S P-256 signature must be rejected");
 }
 
 #[test]
 fn interop_ecdsa_k256_rejects_high_s() {
-    let pubkey_bytes =
-        hex_to_bytes("03a7d7fbf04846fa1fcff728ba594f3c5819345e88908e874b537ba5a65d1fc3bb");
+    let pubkey_bytes: [u8; 33] =
+        hex_to_bytes("03a7d7fbf04846fa1fcff728ba594f3c5819345e88908e874b537ba5a65d1fc3bb")
+            .try_into()
+            .unwrap();
     let sig_bytes = hex_to_bytes("e56a5d22e11451f55461aa33b22f06d01ddc58ed3d72065b208c20d6dd9829d5d803aecc6316224cc0157dd9e40c230df52e41def1e8b117b4eda3919a8b21a1");
     let msg = hex_to_bytes("a16568656c6c6f65776f726c64");
 
-    let pubkey = neco_secp::PublicKey::from_sec1_bytes(&pubkey_bytes).expect("valid K-256 pubkey");
+    let pubkey = neco_atproto_identity::ParsedDidKey::new(
+        neco_atproto_identity::KeyAlgorithm::Secp256k1,
+        &pubkey_bytes,
+    )
+    .expect("valid K-256 pubkey");
     let digest: [u8; 32] = Sha256::digest(&msg).expect("SHA-256");
-    let sig = neco_secp::EcdsaSignature::from_bytes(sig_bytes.try_into().unwrap());
+    let sig = neco_atproto_identity::EcdsaSignature::from_bytes(&sig_bytes).unwrap();
     pubkey
-        .verify_ecdsa_prehash(digest, &sig)
+        .verify_prehash(&digest, &sig, neco_atproto_identity::SRule::LowSRequired)
         .expect_err("high-S K-256 signature must be rejected");
 }
 

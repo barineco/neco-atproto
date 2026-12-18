@@ -1,18 +1,19 @@
 use neco_atproto_core::{Cid, Tid};
+use neco_atproto_identity::KeyAlgorithm;
 use neco_atproto_repo::blockstore::{BlockStore, MemoryBlockStore};
 use neco_atproto_repo::commit_data::{CommitDecodeError, CommitInitError};
 use neco_atproto_repo::commit_sign::P256CommitSigner;
 use neco_atproto_repo::{
     sign_commit, verify_commit_signature, CommitData, CommitSigner, MstWriter, SecpCommitSigner,
-    SigningKey,
+    SigningKey, UnsignedCommitData,
 };
 use neco_cbor::{decode_dag, encode_dag, CborValue};
 use neco_cid::{Base, Codec};
-fn unsigned(store: &mut MemoryBlockStore) -> CommitData {
+fn unsigned(store: &mut MemoryBlockStore) -> UnsignedCommitData {
     let data = MstWriter::new(store)
         .build_map(&Default::default())
         .unwrap();
-    CommitData::new(
+    UnsignedCommitData::new(
         "did:plc:alice123".into(),
         Tid::next(None, 1, 0).unwrap().as_str().into(),
         data,
@@ -25,8 +26,12 @@ fn k256_and_p256_sign_canonical_unsigned_prehash_and_raw64_envelopes() {
     let k = SecpCommitSigner::new(neco_secp::SecretKey::from_bytes([7; 32]).unwrap());
     let p = P256CommitSigner::new(neco_p256::SecretKey::from_bytes([8; 32]).unwrap());
     let keys = [
-        SigningKey::K256(k.public_key().unwrap()),
-        SigningKey::P256(p.public_key().unwrap()),
+        SigningKey::new(
+            KeyAlgorithm::Secp256k1,
+            &k.public_key().unwrap().to_sec1_bytes(),
+        )
+        .unwrap(),
+        SigningKey::new(KeyAlgorithm::P256, &p.public_key().unwrap().to_sec1_bytes()).unwrap(),
     ];
     let signers: [&dyn CommitSigner; 2] = [&k, &p];
     for (signer, key) in signers.into_iter().zip(keys.iter()) {
@@ -42,7 +47,6 @@ fn k256_and_p256_sign_canonical_unsigned_prehash_and_raw64_envelopes() {
             expected
         );
         let (signed, cid) = sign_commit(signer, &commit, &mut store).unwrap();
-        assert_eq!(signed.sig().len(), 64);
         assert_eq!(signed.version(), 3);
         assert_eq!(signed.prev(), None);
         let bytes = store.read_block(&cid).unwrap().unwrap();
@@ -61,7 +65,7 @@ fn commit_metadata_links_require_repository_roles() {
     let mut store = MemoryBlockStore::new();
     let commit = unsigned(&mut store);
     assert!(matches!(
-        CommitData::new(
+        UnsignedCommitData::new(
             commit.did().as_str().into(),
             commit.rev().as_str().into(),
             raw.clone(),
@@ -70,7 +74,7 @@ fn commit_metadata_links_require_repository_roles() {
         Err(CommitInitError::InvalidCid(_))
     ));
     assert!(matches!(
-        CommitData::new(
+        UnsignedCommitData::new(
             commit.did().as_str().into(),
             commit.rev().as_str().into(),
             commit.data().clone(),

@@ -2,7 +2,7 @@
 
 [English](README.md) | [プロジェクトの概要](../../README-ja.md)
 
-AT Protocol 向けの Java 21 ライブラリです。薄い HTTP クライアント入口、生成型とコーデック、CAR・DRISL・購読フレームの純粋復号、ワイヤー変換、権限集合の評価、および複数手順実行を提供します。ビルドには Gradle 9.8.1 を用います。依存先として Maven Central の `necoherence` 0.4.0 と `necoherence-http-adapter` 0.4.0 を利用します。
+AT Protocol 向けの Java 21 ライブラリです。薄い HTTP クライアント入口、生成型とコーデック、CAR・DRISL・購読フレームの純粋復号、ワイヤー変換、権限集合の評価、および複数手順実行を提供します。ビルドには Gradle 9.8.1 を用います。依存先として Maven Central の `necoherence` 0.5.0 と `necoherence-http-adapter` 0.5.0 を利用します。
 
 ## クイックスタート
 
@@ -33,7 +33,7 @@ var req = ((Wire.Success<Wire.Request>) op.request(params, Unit.VALUE, null)).va
 
 | クラス | 役割 |
 |---|---|
-| `neco.atproto.client.AtprotoClient` | 薄い HTTP クライアント入口 ( 不変セッション、汎用操作呼び出し、レシピ実行、クイックスタート補助メソッド ) |
+| `neco.atproto.client.AtprotoClient` | 薄い HTTP クライアント入口 ( 原子的なセッション保持、汎用操作呼び出し、レシピ実行、補助メソッド ) |
 | `neco.atproto.lexicon.Lexicon` | Lexicon 由来の生成型と値コーデック |
 | `neco.atproto.adapter.Adapter` | 型記述子、既定値付き復号、書記素数・レコードキー検証、需要部分集合での `NotMaterialized` 判定 |
 | `neco.atproto.stream.Drisl` | 決定論的 CBOR の純粋復号 |
@@ -45,6 +45,15 @@ var req = ((Wire.Success<Wire.Request>) op.request(params, Unit.VALUE, null)).va
 | `neco.atproto.network.NetworkBinding` | 単一操作の HTTP 実行 ( `JavaNetworkExecutor` ) と再試行規則 |
 
 五言語間の対応は [docs/languages.md](../../docs/languages.md)、用語定義は [docs/terminology.md](../../docs/terminology.md) を参照してください。
+
+各クライアントはセッション状態を原子的に保持します。
+
+- `restoreSession`: 保存済みセッションから新しいクライアントを生成
+- `withBearer`: ベアラー資格情報で新しいクライアントを生成
+- `withoutSession`: 未認証の新しいクライアントを生成
+- `login`: 認証を実行して保持セッションを更新
+- `refreshSessionExchange`: 一回限りの更新交換でセッションを更新
+- `deleteSessionExchange`: 一回限りの削除交換でセッションを消去
 
 ## ビルドと検証
 

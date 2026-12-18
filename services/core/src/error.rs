@@ -23,11 +23,8 @@ mod tests {
 
     #[test]
     fn error_response_with_all_fields() {
-        let err = XrpcErrorResponse {
-            status: 400,
-            error: Some("InvalidRequest".into()),
-            message: Some("bad input".into()),
-        };
+        let err =
+            XrpcErrorResponse::new(400, Some("InvalidRequest".into()), Some("bad input".into()));
         let (status, json) = xrpc_error_json(err);
         assert_eq!(status, 400);
         assert_eq!(
@@ -42,11 +39,7 @@ mod tests {
 
     #[test]
     fn error_response_omits_none_fields() {
-        let err = XrpcErrorResponse {
-            status: 500,
-            error: None,
-            message: None,
-        };
+        let err = XrpcErrorResponse::new(500, None, None);
         let (status, json) = xrpc_error_json(err);
         assert_eq!(status, 500);
         assert_eq!(json, JsonValue::Obj(vec![]));

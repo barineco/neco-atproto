@@ -137,7 +137,7 @@ export function siteError(errorName: string, body: unknown): SiteOutcome {
 export type GoalResult =
   | { readonly tag: "Success"; readonly recipeId: string; readonly goalId: string; readonly value: V.ExactJson | null }
   | { readonly tag: "DeclaredFailure"; readonly recipeId: string; readonly goalId: string; readonly embedding: string; readonly value: V.ExactJson | null }
-  | { readonly tag: "ExecutionFailure"; readonly recipeId: string; readonly goalId: string; readonly cause: unknown };
+  | { readonly tag: "ExecutionFailure"; readonly recipeId: string; readonly goalId: string; readonly cause: unknown; readonly detail?: unknown };
 
 export type SiteDispatcher = (call: SiteCall) => SiteOutcome;
 export type AsyncSiteDispatcher = (call: SiteCall) => SiteOutcome | Promise<SiteOutcome>;
@@ -215,6 +215,7 @@ interface PreparedRecipeRun {
   readonly sitesById: ReadonlyMap<string, RecipeSiteDescriptor>;
   readonly pendingArgs: Map<string, readonly [V.ExactJson | null, V.ExactJson | null]>;
   readonly pendingOutcomes: Map<string, SiteOutcome>;
+  readonly completedResults: GoalResult[];
   stepResult: ReturnType<typeof E.start>;
   handleStep: number;
 }
@@ -305,6 +306,7 @@ function prepareRecipeRun(
     sitesById,
     pendingArgs,
     pendingOutcomes,
+    completedResults: [],
     stepResult: E.start(composition, providers, initialValues, N.emptyNetworkState()),
     handleStep: 0,
   };
@@ -399,11 +401,103 @@ function advanceRecipeRun(recipeId: string, run: PreparedRecipeRun): StepEvent {
   }
 }
 
+function sanitizeExactJson(value: V.ExactJson): V.ExactJson {
+  if (value.tag === "Array") {
+    return {
+      tag: "Array",
+      items: value.items.map(sanitizeExactJson),
+    };
+  }
+  if (value.tag !== "Object") {
+    return value;
+  }
+  return {
+    tag: "Object",
+    members: value.members.map((member) =>
+      member.key === "accessJwt" || member.key === "refreshJwt"
+        ? { key: member.key, value: { tag: "String", value: "<redacted>" } }
+        : { key: member.key, value: sanitizeExactJson(member.value) },
+    ),
+  };
+}
+
+function recordCompletedSiteResult(
+  run: PreparedRecipeRun,
+  event: Extract<StepEvent, { readonly kind: "send" }>,
+  outcome: SiteOutcome,
+): void {
+  const sanitized = sanitizeExactJson(outcome.value);
+  if (outcome.outcomeId === "success") {
+    run.completedResults.push({
+      tag: "Success",
+      recipeId: event.call.recipeId,
+      goalId: event.call.siteId,
+      value: sanitized,
+    });
+  } else {
+    run.completedResults.push({
+      tag: "DeclaredFailure",
+      recipeId: event.call.recipeId,
+      goalId: event.call.siteId,
+      embedding: outcome.outcomeId,
+      value: sanitized,
+    });
+  }
+}
+
+function enrichSupersededFailure(
+  recipeId: string,
+  run: PreparedRecipeRun,
+  event: Extract<StepEvent, { readonly kind: "send" }>,
+  error: unknown,
+): GoalResult {
+  if (
+    error !== null
+    && typeof error === "object"
+    && (error as { kind?: unknown }).kind === "session_superseded"
+  ) {
+    const existing = (error as { detail?: unknown }).detail;
+    const baseDetail =
+      existing !== null && typeof existing === "object" && !Array.isArray(existing)
+        ? (existing as Record<string, unknown>)
+        : {};
+    const detail: Record<string, unknown> = {
+      ...baseDetail,
+      operation: typeof baseDetail.operation === "string" ? baseDetail.operation : event.call.operation,
+      completedResults: [...run.completedResults],
+    };
+    let cause: unknown = error;
+    if (error instanceof Error && error.constructor !== Error) {
+      const Ctor = error.constructor as new (
+        kind: string,
+        message: string,
+        detail: unknown,
+        options?: ErrorOptions,
+      ) => Error;
+      cause = new Ctor("session_superseded", error.message, detail, { cause: error });
+    } else if (error instanceof Error) {
+      cause = Object.assign(new Error(error.message, { cause: error }), {
+        kind: "session_superseded",
+        detail,
+      });
+    }
+    return {
+      tag: "ExecutionFailure",
+      recipeId,
+      goalId: run.goalId,
+      cause,
+      detail,
+    };
+  }
+  return { tag: "ExecutionFailure", recipeId, goalId: run.goalId, cause: error };
+}
+
 function resumeAfterDispatch(
   run: PreparedRecipeRun,
   event: Extract<StepEvent, { readonly kind: "send" }>,
   outcome: SiteOutcome,
 ): void {
+  recordCompletedSiteResult(run, event, outcome);
   run.pendingOutcomes.set(event.siteId, outcome);
   const handle = { value: `goal-${run.handleStep++}` };
   run.stepResult = E.resume(event.execution, {
@@ -426,7 +520,7 @@ export function executeRecipe(
     try {
       outcome = dispatch(event.call);
     } catch (error) {
-      return { tag: "ExecutionFailure", recipeId, goalId: prepared.goalId, cause: error };
+      return enrichSupersededFailure(recipeId, prepared, event, error);
     }
     resumeAfterDispatch(prepared, event, outcome);
   }
@@ -446,7 +540,7 @@ export async function executeRecipeAsync(
     try {
       outcome = await dispatch(event.call);
     } catch (error) {
-      return { tag: "ExecutionFailure", recipeId, goalId: prepared.goalId, cause: error };
+      return enrichSupersededFailure(recipeId, prepared, event, error);
     }
     resumeAfterDispatch(prepared, event, outcome);
   }

@@ -21,8 +21,41 @@ impl serde::Serialize for ExactJson {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        serde::Serialize::serialize(&self.signature_value(), serializer)
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(v) => serializer.serialize_bool(*v),
+            Self::Integer(v) => {
+                let number = v
+                    .to_string()
+                    .parse::<serde_json::Number>()
+                    .map_err(serde::ser::Error::custom)?;
+                number.serialize(serializer)
+            }
+            Self::Decimal(v) => {
+                let spelling = necoherence::exact_json::decimal_spelling(v)
+                    .ok_or_else(|| serde::ser::Error::custom("invalid decimal number"))?;
+                let number = spelling
+                    .parse::<serde_json::Number>()
+                    .map_err(serde::ser::Error::custom)?;
+                number.serialize(serializer)
+            }
+            Self::String(v) => serializer.serialize_str(v),
+            Self::Array(v) => v.serialize(serializer),
+            Self::Object(v) => {
+                let mut map = serializer.serialize_map(Some(v.len()))?;
+                for (k, val) in v {
+                    map.serialize_entry(k, val)?;
+                }
+                map.end()
+            }
+        }
     }
+}
+
+pub(crate) fn to_neco_integer(value: &BigInt) -> necoherence::Integer {
+    let (sign, digits) = value.to_bytes_be();
+    necoherence::Integer::from_signed_bytes_be(sign == num_bigint::Sign::Minus, &digits)
 }
 impl ExactJson {
     pub fn get(&self, key: &str) -> Option<&Self> {
@@ -71,7 +104,7 @@ impl ExactJson {
         match self {
             Self::Null => J::Null,
             Self::Bool(v) => J::Bool(*v),
-            Self::Integer(v) => J::Num(v.clone()),
+            Self::Integer(v) => J::Int(to_neco_integer(v)),
             Self::Decimal(v) => J::Dec(v.clone()),
             Self::String(v) => J::Str(v.clone()),
             Self::Array(v) => J::Arr(v.iter().map(Self::signature_value).collect()),
@@ -108,7 +141,10 @@ impl Parser<'_> {
         }
     }
     fn failure(&self, path: &str, condition: Condition, detail: &str) -> AdapterFailure {
-        let prefix = &self.bytes[..self.offset.min(self.bytes.len())];
+        let prefix = match self.bytes.get(..self.offset) {
+            Some(prefix) => prefix,
+            None => self.bytes,
+        };
         let line = 1 + prefix.iter().filter(|&&b| b == b'\n').count();
         let column = 1 + prefix.iter().rev().take_while(|&&b| b != b'\n').count();
         AdapterFailure::new(
@@ -149,10 +185,12 @@ impl Parser<'_> {
                 Some(_) => self.offset += 1,
             }
         }
-        match serde_json::from_slice(&self.bytes[start..self.offset]) {
+        let Some(token) = self.bytes.get(start..self.offset) else {
+            return Err(self.failure(path, Condition::JsonSyntax, "unterminated string"));
+        };
+        match serde_json::from_slice(token) {
             Ok(value) => Ok(value),
             Err(error) => {
-                let token = &self.bytes[start..self.offset];
                 let mut line = 1;
                 let mut line_start = 0;
                 for (index, &byte) in token.iter().enumerate() {
@@ -222,14 +260,20 @@ impl Parser<'_> {
         ) {
             return Err(self.failure(path, Condition::JsonSyntax, "invalid number continuation"));
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.offset])
-            .map_err(|e| self.failure(path, Condition::JsonSyntax, &e.to_string()))?;
+        let Some(number_bytes) = self.bytes.get(start..self.offset) else {
+            return Err(self.failure(path, Condition::JsonSyntax, "invalid number continuation"));
+        };
+        let text = std::str::from_utf8(number_bytes).map_err(|e| {
+            self.failure(path, Condition::JsonSyntax, &e.to_string())
+                .with_source(e)
+        })?;
         if decimal {
             return Ok(ExactJson::Decimal(text.to_owned()));
         }
-        let number: BigInt = text
-            .parse()
-            .map_err(|e| self.failure(path, Condition::JsonSyntax, &format!("{e}")))?;
+        let number: BigInt = text.parse().map_err(|e| {
+            self.failure(path, Condition::JsonSyntax, &format!("{e}"))
+                .with_source(e)
+        })?;
         if number < BigInt::from(i64::MIN) || number > BigInt::from(i64::MAX) {
             return Err(self.failure(
                 path,
@@ -322,5 +366,23 @@ impl Parser<'_> {
             }
             None => Err(self.failure(path, Condition::JsonSyntax, "expected JSON value")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Parser;
+    use crate::failure::Condition;
+    use std::error::Error;
+
+    #[test]
+    fn json_value_failure_names_condition() {
+        let mut parser = Parser {
+            bytes: b"x",
+            offset: 0,
+        };
+        let error = parser.take(b'{', "").unwrap_err();
+        assert!(error.source().is_none());
+        assert_eq!(error.condition, Condition::JsonSyntax);
     }
 }

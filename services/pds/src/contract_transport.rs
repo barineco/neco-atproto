@@ -6,11 +6,7 @@ use necoherence::semantic_validation::integer_condition;
 use crate::contracts::PdsContracts;
 
 fn invalid(message: impl Into<String>) -> XrpcErrorResponse {
-    XrpcErrorResponse {
-        status: 400,
-        error: Some("InvalidRequest".to_owned()),
-        message: Some(message.into()),
-    }
+    XrpcErrorResponse::new(400, Some("InvalidRequest".to_owned()), Some(message.into()))
 }
 
 fn resolved_shape<'a>(
@@ -56,12 +52,13 @@ fn scalar(
                     .or_else(|| text.strip_prefix('-'))
                     .unwrap_or(text);
                 if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                    text.parse()
-                        .map(JsonValue::Num)
-                        .map_err(|_| invalid("query integer has invalid syntax"))?
+                    text.parse().map(JsonValue::Int).map_err(|err| {
+                        invalid("query integer has invalid syntax").with_source(err)
+                    })?
                 } else {
-                    crate::contracts::parse_exact_json_str(text)
-                        .map_err(|_| invalid("query integer has invalid syntax"))?
+                    crate::contracts::parse_exact_json_str(text).map_err(|err| {
+                        invalid("query integer has invalid syntax").with_source(err)
+                    })?
                 }
             };
             if matches!(
@@ -184,7 +181,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(value.get("includePins"), Some(&JsonValue::Bool(expected)));
-            assert_eq!(value.get("limit"), Some(&JsonValue::Num(25.into())));
+            assert_eq!(value.get("limit"), Some(&JsonValue::Int(25.into())));
             assert_eq!(
                 value.get("actor"),
                 Some(&JsonValue::Str("did:plc:alice".to_owned()))
@@ -196,7 +193,7 @@ mod tests {
             Some("limit=2.5e1"),
         )
         .unwrap();
-        assert_eq!(value.get("limit"), Some(&JsonValue::Num(25.into())));
+        assert_eq!(value.get("limit"), Some(&JsonValue::Int(25.into())));
     }
 
     #[test]
@@ -325,7 +322,7 @@ mod tests {
                 Some(&format!("limit={text}")),
             )
             .unwrap();
-            assert_eq!(value.get("limit"), Some(&JsonValue::Num(expected.into())));
+            assert_eq!(value.get("limit"), Some(&JsonValue::Int(expected.into())));
         }
     }
 

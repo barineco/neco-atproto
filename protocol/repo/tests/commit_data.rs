@@ -1,5 +1,5 @@
 use neco_atproto_core::{Cid, Did, Tid};
-use neco_atproto_repo::commit_data::{CommitData, CommitDecodeError};
+use neco_atproto_repo::commit_data::{CommitData, CommitDecodeError, UnsignedCommitData};
 use neco_cbor::{encode_dag, CborValue};
 use neco_cid::{Base, Codec};
 
@@ -52,7 +52,7 @@ fn commit_data_decode_accepts_version_3() {
         commit.prev(),
         Some(&Cid::new(valid_cid(b"commit-prev")).unwrap())
     );
-    assert_eq!(commit.sig(), &[1; 64]);
+    assert_eq!(commit.sig().as_bytes(), &[1; 64]);
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn commit_data_new_sets_expected_defaults() {
     let data = Cid::new(valid_cid(b"commit-data-new")).unwrap();
     let prev = Cid::new(valid_cid(b"commit-prev-new")).unwrap();
 
-    let commit = CommitData::new(
+    let commit = UnsignedCommitData::new(
         "did:plc:alice123".into(),
         "3k7c4o5j7z2ab".into(),
         data.clone(),
@@ -101,5 +101,4 @@ fn commit_data_new_sets_expected_defaults() {
     assert_eq!(commit.rev(), &Tid::new("3k7c4o5j7z2ab").unwrap());
     assert_eq!(commit.data(), &data);
     assert_eq!(commit.prev(), Some(&prev));
-    assert!(commit.sig().is_empty());
 }

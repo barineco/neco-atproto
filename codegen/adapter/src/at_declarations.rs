@@ -549,17 +549,15 @@ pub fn load_product_constraints(
             let identity = crate::identity::definition_id(&document, definition_name);
             let type_id = crate::identity::type_id(&identity, &pointer);
             require_type(library, &type_id)?;
-            let lines = value
-                .get("source_lines")
-                .and_then(ExactJson::array)
-                .filter(|v| v.len() == 2)
-                .ok_or_else(|| {
-                    failure(
-                        "/source_lines",
-                        Condition::AttributeType,
-                        "constraint requires start/end lines",
-                    )
-                })?;
+            let Some([first_line, second_line]) =
+                value.get("source_lines").and_then(ExactJson::array)
+            else {
+                return Err(failure(
+                    "/source_lines",
+                    Condition::AttributeType,
+                    "constraint requires start/end lines",
+                ));
+            };
             let line = |value: &ExactJson| {
                 value.integer().map(ToString::to_string).ok_or_else(|| {
                     failure(
@@ -575,8 +573,8 @@ pub fn load_product_constraints(
                     "section".into(),
                     "Error Responses".into(),
                     "lines".into(),
-                    line(&lines[0])?,
-                    line(&lines[1])?,
+                    line(first_line)?,
+                    line(second_line)?,
                 ],
             };
             external::validate_origin(&origin, &library.sources, true)?;
@@ -750,13 +748,15 @@ impl AtAdapterLibrary {
         self.validate(library)?;
         let mut normalized = self.clone();
         normalized.canonicalize();
-        serde_json::to_vec_pretty(&normalized)
-            .map_err(|e| failure("/adapter", Condition::AttributeType, e.to_string()))
+        serde_json::to_vec_pretty(&normalized).map_err(|e| {
+            failure("/adapter", Condition::AttributeType, e.to_string()).with_source(e)
+        })
     }
     pub fn decode(bytes: &[u8], library: &TypeSignatureLibrary) -> Result<Self> {
         crate::parse_json(bytes)?;
-        let mut adapter: Self = serde_json::from_slice(bytes)
-            .map_err(|e| failure("/adapter", Condition::AttributeType, e.to_string()))?;
+        let mut adapter: Self = serde_json::from_slice(bytes).map_err(|e| {
+            failure("/adapter", Condition::AttributeType, e.to_string()).with_source(e)
+        })?;
         adapter.validate(library)?;
         adapter.canonicalize();
         Ok(adapter)
@@ -1396,5 +1396,39 @@ impl AtAdapterLibrary {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_product_constraints;
+    use crate::failure::Condition;
+    use necoherence::type_signatures::TypeSignatureLibrary;
+    use std::error::Error;
+
+    #[test]
+    fn at_declarations_constraints_failure_names_condition() {
+        let profile = necoherence::semantic_exchange::decode_value_profile(include_str!(
+            "../../inputs/profile/atproto-data-model/profile.json"
+        ))
+        .unwrap();
+        let library = TypeSignatureLibrary {
+            schema: "ncoh-type-signatures@1".to_owned(),
+            identity: "example.library".to_owned(),
+            revision: "1".to_owned(),
+            profile,
+            sources: Vec::new(),
+            provenance: Default::default(),
+            groups: Default::default(),
+            annotations: Default::default(),
+            nodes: Vec::new(),
+            definitions: Vec::new(),
+        };
+        let error =
+            load_product_constraints(br#"{"schema":"lexicon-product-declarations@1"}"#, &library)
+                .unwrap_err();
+        assert!(error.source().is_none());
+        assert_eq!(error.condition, Condition::MissingAttribute);
+        assert_eq!(error.path, "/files");
     }
 }

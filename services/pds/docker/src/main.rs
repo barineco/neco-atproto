@@ -61,7 +61,7 @@ impl PlcDirectoryTransport for HttpPlcDirectoryTransport {
                 "response",
                 "PLC directory request failed",
             )
-            .with_witness(error.to_string())
+            .with_source(error)
         };
         let agent = ureq::Agent::config_builder()
             .tls_config(
@@ -76,7 +76,7 @@ impl PlcDirectoryTransport for HttpPlcDirectoryTransport {
             .post(request.url())
             .header("content-type", request.content_type())
             .send(request.body())
-            .map_err(&fail)?;
+            .map_err(fail)?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -96,134 +96,339 @@ impl PlcDirectoryTransport for HttpPlcDirectoryTransport {
     }
 }
 
-fn env_required(key: &str) -> Result<String, String> {
-    std::env::var(key).map_err(|_| format!("environment variable {key} is not set"))
+#[derive(Debug)]
+struct EnvFailure {
+    key: &'static str,
+    source: std::env::VarError,
 }
 
-fn env_optional(key: &str, default: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| default.to_owned())
+impl std::fmt::Display for EnvFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.source {
+            std::env::VarError::NotPresent => {
+                write!(formatter, "environment variable {} is not set", self.key)
+            }
+            std::env::VarError::NotUnicode(_) => {
+                write!(
+                    formatter,
+                    "environment variable {} is not valid unicode",
+                    self.key
+                )
+            }
+        }
+    }
 }
 
-fn env_optional_nonempty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
+impl std::error::Error for EnvFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug)]
+enum DockerFailure {
+    Env(EnvFailure),
+    EmptyEnv {
+        key: &'static str,
+    },
+    HexLength {
+        key: &'static str,
+        actual: usize,
+    },
+    HexSecret {
+        key: &'static str,
+        index: usize,
+        source: std::num::ParseIntError,
+    },
+    Run {
+        context: &'static str,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+impl std::fmt::Display for DockerFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Env(failure) => failure.fmt(formatter),
+            Self::EmptyEnv { key } => write!(formatter, "{key} must not be empty"),
+            Self::HexLength { key, actual } => {
+                write!(formatter, "{key} must be 64 hex characters (got {actual})")
+            }
+            Self::HexSecret { key, index, source } => {
+                write!(formatter, "failed to parse {key} at byte {index}: {source}")
+            }
+            Self::Run { context, source } => write!(formatter, "{context}: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for DockerFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Env(failure) => Some(failure),
+            Self::HexSecret { source, .. } => Some(source),
+            Self::Run { source, .. } => Some(source.as_ref()),
+            Self::EmptyEnv { .. } | Self::HexLength { .. } => None,
+        }
+    }
+}
+
+fn env_required(
+    key: &'static str,
+    lookup: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<String, EnvFailure> {
+    lookup(key).map_err(|source| EnvFailure { key, source })
+}
+
+fn env_optional(
+    key: &'static str,
+    default: &str,
+    lookup: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<String, EnvFailure> {
+    match lookup(key) {
+        Ok(value) => Ok(value),
+        Err(std::env::VarError::NotPresent) => Ok(default.to_owned()),
+        Err(source @ std::env::VarError::NotUnicode(_)) => Err(EnvFailure { key, source }),
+    }
+}
+
+fn env_optional_present_from(
+    key: &'static str,
+    lookup: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<String>, EnvFailure> {
+    match lookup(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(source @ std::env::VarError::NotUnicode(_)) => Err(EnvFailure { key, source }),
+    }
+}
+
+fn env_optional_nonempty_from(
+    key: &'static str,
+    lookup: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<Option<String>, EnvFailure> {
+    Ok(env_optional_present_from(key, lookup)?
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty()))
 }
 
 fn parse_admin_password(raw: Option<&str>) -> Option<String> {
-    raw.map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    raw.filter(|value| !value.is_empty()).map(str::to_owned)
 }
 
 fn parse_invite_code_required(raw: Option<&str>) -> bool {
-    raw.map(str::trim)
-        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
+    matches!(raw, Some("true") | Some("1"))
+}
+
+struct DockerSettings {
+    port: u16,
+    server_did: Did,
+    jwt_secret: [u8; 32],
+    endpoint: String,
+    data_dir: String,
+    plc_secret: [u8; 32],
+    identity_resolver_endpoint: String,
+    plc_directory_endpoint: String,
+    did_plc_url: String,
+    available_user_domains: Vec<String>,
+    contact_email: Option<String>,
+    admin_password: Option<String>,
+    invite_code_required: bool,
+}
+
+fn settings_from_lookup(
+    lookup: &impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<DockerSettings, DockerFailure> {
+    let port: u16 = env_optional("PDS_PORT", "2583", lookup)
+        .map_err(DockerFailure::Env)?
+        .parse()
+        .map_err(|source| DockerFailure::Run {
+            context: "failed to parse PDS_PORT",
+            source: Box::new(source),
+        })?;
+    let server_did_str = env_required("PDS_SERVER_DID", lookup).map_err(DockerFailure::Env)?;
+    let jwt_secret_hex = env_required("PDS_JWT_SECRET", lookup).map_err(DockerFailure::Env)?;
+    let endpoint = env_optional("PDS_ENDPOINT", "http://localhost:2583", lookup)
+        .map_err(DockerFailure::Env)?;
+    let data_dir = env_required("PDS_DATA_DIR", lookup).map_err(DockerFailure::Env)?;
+    let plc_secret_hex = env_required("PDS_PLC_SIGNING_KEY", lookup).map_err(DockerFailure::Env)?;
+    let identity_resolver_endpoint =
+        env_required("PDS_IDENTITY_RESOLVER_ENDPOINT", lookup).map_err(DockerFailure::Env)?;
+    let plc_directory_endpoint =
+        env_required("PDS_PLC_DIRECTORY_ENDPOINT", lookup).map_err(DockerFailure::Env)?;
+    let did_plc_url = env_optional("PDS_DID_PLC_URL", "https://plc.directory", lookup)
+        .map_err(DockerFailure::Env)?;
+    let available_user_domains = parse_available_user_domains(
+        env_optional_present_from("PDS_AVAILABLE_USER_DOMAINS", lookup)
+            .map_err(DockerFailure::Env)?
+            .as_deref(),
+    );
+    let contact_email =
+        env_optional_nonempty_from("PDS_CONTACT_EMAIL", lookup).map_err(DockerFailure::Env)?;
+    let admin_password = parse_admin_password(
+        env_optional_present_from("PDS_ADMIN_PASSWORD", lookup)
+            .map_err(DockerFailure::Env)?
+            .as_deref(),
+    );
+    let invite_code_required = parse_invite_code_required(
+        env_optional_present_from("PDS_INVITE_CODE_REQUIRED", lookup)
+            .map_err(DockerFailure::Env)?
+            .as_deref(),
+    );
+    if identity_resolver_endpoint.trim().is_empty() {
+        return Err(DockerFailure::EmptyEnv {
+            key: "PDS_IDENTITY_RESOLVER_ENDPOINT",
+        });
+    }
+    if plc_directory_endpoint.trim().is_empty() {
+        return Err(DockerFailure::EmptyEnv {
+            key: "PDS_PLC_DIRECTORY_ENDPOINT",
+        });
+    }
+
+    let server_did = Did::new(server_did_str).map_err(|source| DockerFailure::Run {
+        context: "invalid PDS_SERVER_DID",
+        source: Box::new(source),
+    })?;
+    let jwt_secret = parse_hex_secret("PDS_JWT_SECRET", &jwt_secret_hex)?;
+    let plc_secret = parse_hex_secret("PDS_PLC_SIGNING_KEY", &plc_secret_hex)?;
+
+    Ok(DockerSettings {
+        port,
+        server_did,
+        jwt_secret,
+        endpoint,
+        data_dir,
+        plc_secret,
+        identity_resolver_endpoint,
+        plc_directory_endpoint,
+        did_plc_url,
+        available_user_domains,
+        contact_email,
+        admin_password,
+        invite_code_required,
+    })
+}
+
+fn apply_settings(settings: DockerSettings, mut builder: PdsBuilder) -> PdsBuilder {
+    builder = builder
+        .jwt_secret(settings.jwt_secret)
+        .pds_endpoint(settings.endpoint)
+        .available_user_domains(settings.available_user_domains)
+        .data_dir(&settings.data_dir)
+        .invite_code_required(settings.invite_code_required);
+    if let Some(email) = settings.contact_email {
+        builder = builder.contact_email(email);
+    }
+    if let Some(password) = settings.admin_password {
+        builder = builder.admin_password(password);
+    }
+    builder
 }
 
 fn parse_available_user_domains(raw: Option<&str>) -> Vec<String> {
-    raw.map(|value| {
-        value
+    match raw {
+        Some(value) => value
             .split(',')
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
             .map(str::to_owned)
-            .collect()
-    })
-    .unwrap_or_default()
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
-fn parse_hex_secret(key: &str, hex: &str) -> Result<[u8; 32], String> {
+fn parse_hex_secret(key: &'static str, hex: &str) -> Result<[u8; 32], DockerFailure> {
     if hex.len() != 64 {
-        return Err(format!(
-            "{key} must be 64 hex characters (got {})",
-            hex.len()
-        ));
+        return Err(DockerFailure::HexLength {
+            key,
+            actual: hex.len(),
+        });
     }
     let mut secret = [0u8; 32];
-    for (i, byte) in secret.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|e| format!("failed to parse {key}: {e}"))?;
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    for (index, (byte, pair)) in secret.iter_mut().zip(pairs).enumerate() {
+        let pair_text = std::str::from_utf8(pair).map_err(|source| DockerFailure::Run {
+            context: "non-UTF-8 hex secret",
+            source: Box::new(source),
+        })?;
+        *byte = u8::from_str_radix(pair_text, 16).map_err(|source| DockerFailure::HexSecret {
+            key,
+            index,
+            source,
+        })?;
     }
     Ok(secret)
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let port: u16 = env_optional("PDS_PORT", "2583")
-        .parse()
-        .map_err(|e| format!("failed to parse PDS_PORT: {e}"))?;
-    let server_did_str = env_required("PDS_SERVER_DID")?;
-    let jwt_secret_hex = env_required("PDS_JWT_SECRET")?;
-    let endpoint = env_optional("PDS_ENDPOINT", "http://localhost:2583");
-    let data_dir = env_required("PDS_DATA_DIR")?;
-    let plc_secret_hex = env_required("PDS_PLC_SIGNING_KEY")?;
-    let identity_resolver_endpoint = env_required("PDS_IDENTITY_RESOLVER_ENDPOINT")?;
-    let plc_directory_endpoint = env_required("PDS_PLC_DIRECTORY_ENDPOINT")?;
-    let available_user_domains =
-        parse_available_user_domains(std::env::var("PDS_AVAILABLE_USER_DOMAINS").ok().as_deref());
-    let contact_email = env_optional_nonempty("PDS_CONTACT_EMAIL");
-    let admin_password = parse_admin_password(std::env::var("PDS_ADMIN_PASSWORD").ok().as_deref());
-    let invite_code_required =
-        parse_invite_code_required(std::env::var("PDS_INVITE_CODE_REQUIRED").ok().as_deref());
-    if identity_resolver_endpoint.trim().is_empty() {
-        return Err("PDS_IDENTITY_RESOLVER_ENDPOINT must not be empty".into());
-    }
-    if plc_directory_endpoint.trim().is_empty() {
-        return Err("PDS_PLC_DIRECTORY_ENDPOINT must not be empty".into());
-    }
-
-    let server_did =
-        Did::new(server_did_str).map_err(|e| format!("invalid PDS_SERVER_DID: {e:?}"))?;
-    let jwt_secret = parse_hex_secret("PDS_JWT_SECRET", &jwt_secret_hex)?;
-    let plc_secret = parse_hex_secret("PDS_PLC_SIGNING_KEY", &plc_secret_hex)?;
-    let repository_keys =
-        FileRepositoryKeyPort::open(std::path::Path::new(&data_dir).join("repository-keys"))?;
+fn run_with(
+    lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Result<(), DockerFailure> {
+    let settings = settings_from_lookup(&lookup)?;
+    let repository_keys = FileRepositoryKeyPort::open(
+        std::path::Path::new(&settings.data_dir).join("repository-keys"),
+    )
+    .map_err(|source| DockerFailure::Run {
+        context: "failed to open repository key port",
+        source: Box::new(source),
+    })?;
     let identity_resolver = ResolvingIdentity::new(
         StandardIdentityTransport::new(
-            identity_executor(&identity_resolver_endpoint),
-            identity_executor(&env_optional("PDS_DID_PLC_URL", "https://plc.directory")),
+            identity_executor(&settings.identity_resolver_endpoint),
+            identity_executor(&settings.did_plc_url),
             web_executor,
         ),
         ResolutionEnvironment::Public,
     );
     let plc_directory = TransportPlcDirectoryPort::new(
-        plc_directory_endpoint,
+        settings.plc_directory_endpoint.clone(),
         Arc::new(Mutex::new(HttpPlcDirectoryTransport)),
     )
-    .map_err(|error| format!("invalid PLC directory configuration: {error:?}"))?;
+    .map_err(|source| DockerFailure::Run {
+        context: "invalid PLC directory configuration",
+        source: Box::new(source),
+    })?;
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], settings.port));
 
-    let mut builder = PdsBuilder::new(server_did)
-        .jwt_secret(jwt_secret)
-        .pds_endpoint(endpoint)
-        .available_user_domains(available_user_domains)
-        .data_dir(&data_dir)
-        .plc_signer(Arc::new(PdsSigningKey::from_bytes(plc_secret)?))
+    let signing_key =
+        PdsSigningKey::from_bytes(settings.plc_secret).map_err(|source| DockerFailure::Run {
+            context: "invalid PDS_PLC_SIGNING_KEY",
+            source: Box::new(source),
+        })?;
+    let builder = PdsBuilder::new(settings.server_did.clone())
+        .plc_signer(Arc::new(signing_key))
         .repository_key_port(Arc::new(repository_keys))
         .identity_resolver(Arc::new(Mutex::new(identity_resolver)))
         .plc_directory(Arc::new(plc_directory))
         .enable_firehose();
-    if let Some(email) = contact_email {
-        builder = builder.contact_email(email);
-    }
-    if let Some(password) = admin_password {
-        builder = builder.admin_password(password);
-    }
-    builder = builder.invite_code_required(invite_code_required);
-    let app = builder.build_file()?;
+    let builder = apply_settings(settings, builder);
+    let app = builder.build_file().map_err(|source| DockerFailure::Run {
+        context: "failed to build PDS",
+        source: Box::new(source),
+    })?;
 
     let _ = writeln!(std::io::stderr().lock(), "PDS listening on {addr}");
-    app.serve(addr)
-        .map_err(|e: PdsError| format!("failed to start PDS: {e:?}"))?;
+    app.serve(addr, neco_atproto_pds::stderr_connection_failure_sink())
+        .map_err(|source: PdsError| DockerFailure::Run {
+            context: "failed to start PDS",
+            source: Box::new(source),
+        })?;
 
     Ok(())
 }
 
-fn main() {
-    if let Err(e) = run() {
-        let _ = writeln!(std::io::stderr().lock(), "error: {e}");
-        std::process::exit(1);
+fn run() -> Result<(), DockerFailure> {
+    run_with(|key| std::env::var(key))
+}
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr().lock(), "error: {error}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
@@ -232,27 +437,132 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_admin_password_trims_and_rejects_empty() {
+    fn parse_admin_password_preserves_whitespace_and_rejects_only_empty() {
         assert_eq!(parse_admin_password(None), None);
         assert_eq!(parse_admin_password(Some("")), None);
-        assert_eq!(parse_admin_password(Some("   ")), None);
+        assert_eq!(parse_admin_password(Some("   ")), Some("   ".to_owned()));
         assert_eq!(
             parse_admin_password(Some("  secret-pass  ")),
-            Some("secret-pass".to_owned())
+            Some("  secret-pass  ".to_owned())
         );
     }
 
     #[test]
-    fn parse_invite_code_required_accepts_true_and_one() {
+    fn parse_invite_code_required_accepts_only_exact_true_and_one() {
         assert!(!parse_invite_code_required(None));
         assert!(!parse_invite_code_required(Some("")));
         assert!(!parse_invite_code_required(Some("false")));
         assert!(!parse_invite_code_required(Some("0")));
         assert!(!parse_invite_code_required(Some("yes")));
         assert!(parse_invite_code_required(Some("true")));
-        assert!(parse_invite_code_required(Some("TRUE")));
-        assert!(parse_invite_code_required(Some(" True ")));
+        assert!(!parse_invite_code_required(Some("TRUE")));
+        assert!(!parse_invite_code_required(Some(" True ")));
         assert!(parse_invite_code_required(Some("1")));
-        assert!(parse_invite_code_required(Some(" 1 ")));
+        assert!(!parse_invite_code_required(Some(" 1 ")));
+    }
+
+    #[test]
+    fn settings_from_lookup_preserves_password_and_handles_missing_and_empty() {
+        let base_lookup =
+            |extra: &[(&str, &str)], key: &str| -> Result<String, std::env::VarError> {
+                if let Some((_, value)) = extra.iter().find(|(k, _)| *k == key) {
+                    return Ok((*value).to_owned());
+                }
+                match key {
+                    "PDS_SERVER_DID" => Ok("did:web:pds.example.com".to_owned()),
+                    "PDS_JWT_SECRET" => Ok("42".repeat(32)),
+                    "PDS_DATA_DIR" => Ok("/tmp/pds".to_owned()),
+                    "PDS_PLC_SIGNING_KEY" => Ok("43".repeat(32)),
+                    "PDS_IDENTITY_RESOLVER_ENDPOINT" => Ok("http://127.0.0.1:4000".to_owned()),
+                    "PDS_PLC_DIRECTORY_ENDPOINT" => Ok("http://127.0.0.1:4001".to_owned()),
+                    _ => Err(std::env::VarError::NotPresent),
+                }
+            };
+
+        let unset = settings_from_lookup(&|key| base_lookup(&[], key)).expect("unset settings");
+        assert_eq!(unset.admin_password, None);
+        assert!(!unset.invite_code_required);
+
+        let empty_password = settings_from_lookup(&|key| {
+            base_lookup(
+                &[
+                    ("PDS_ADMIN_PASSWORD", ""),
+                    ("PDS_INVITE_CODE_REQUIRED", "TRUE"),
+                ],
+                key,
+            )
+        })
+        .expect("empty password settings");
+        assert_eq!(empty_password.admin_password, None);
+        assert!(!empty_password.invite_code_required);
+
+        let raw_password = settings_from_lookup(&|key| {
+            base_lookup(
+                &[
+                    ("PDS_ADMIN_PASSWORD", "  secret-pass  "),
+                    ("PDS_INVITE_CODE_REQUIRED", "1"),
+                ],
+                key,
+            )
+        })
+        .expect("raw password settings");
+        assert_eq!(
+            raw_password.admin_password.as_deref(),
+            Some("  secret-pass  ")
+        );
+        assert!(raw_password.invite_code_required);
+    }
+
+    #[test]
+    fn docker_env_failure_keeps_var_source() {
+        let failure =
+            env_required("PDS_SERVER_DID", &|_| Err(std::env::VarError::NotPresent)).unwrap_err();
+        assert_eq!(failure.key, "PDS_SERVER_DID");
+        assert!(failure.to_string().contains("PDS_SERVER_DID"));
+        let source = std::error::Error::source(&failure)
+            .and_then(|err| err.downcast_ref::<std::env::VarError>());
+        assert!(matches!(source, Some(std::env::VarError::NotPresent)));
+    }
+
+    #[test]
+    fn docker_run_failure_keeps_parse_int_source() {
+        let failure = run_with(|key| {
+            if key == "PDS_PORT" {
+                Ok("abc".to_owned())
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(
+            failure,
+            DockerFailure::Run {
+                context: "failed to parse PDS_PORT",
+                ..
+            }
+        ));
+        let source = std::error::Error::source(&failure)
+            .and_then(|err| err.downcast_ref::<std::num::ParseIntError>());
+        assert!(source.is_some());
+    }
+
+    #[test]
+    fn docker_hex_failure_keeps_parse_int_source() {
+        let hex = format!("g0{}", "00".repeat(31));
+        let failure = parse_hex_secret("PDS_JWT_SECRET", &hex).unwrap_err();
+        assert!(matches!(
+            failure,
+            DockerFailure::HexSecret {
+                key: "PDS_JWT_SECRET",
+                index: 0,
+                ..
+            }
+        ));
+        assert!(failure
+            .to_string()
+            .contains("failed to parse PDS_JWT_SECRET"));
+        let source = std::error::Error::source(&failure)
+            .and_then(|err| err.downcast_ref::<std::num::ParseIntError>());
+        assert!(source.is_some());
     }
 }

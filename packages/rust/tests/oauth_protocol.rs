@@ -1,18 +1,84 @@
 #![allow(clippy::result_large_err)]
-use neco_atproto::{credentials::StoredSession, oauth::*};
+use neco_atproto::{
+    credentials::StoredSession,
+    oauth::{
+        slot::{Occupant, RefreshLockGuard, SessionRevision, Versioned},
+        store::{NonceKey, PendingKey},
+        DpopNonce, *,
+    },
+};
 use std::{collections::BTreeMap, time::Duration};
-#[derive(Default)]
-struct CustomStore(BTreeMap<OAuthStoreKey, OAuthStoredBytes>);
-impl OAuthSessionStore for CustomStore {
-    fn load(&mut self, k: &OAuthStoreKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
-        Ok(self.0.get(k).cloned())
+struct CustomStore {
+    pending: BTreeMap<PendingKey, OAuthStoredBytes>,
+    active: Versioned<Occupant>,
+    nonces: BTreeMap<NonceKey, DpopNonce>,
+}
+impl Default for CustomStore {
+    fn default() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            active: Versioned::new(SessionRevision::new(1, 1), Occupant::Vacant),
+            nonces: BTreeMap::new(),
+        }
     }
-    fn save(&mut self, k: &OAuthStoreKey, b: &OAuthStoredBytes) -> Result<(), OAuthStoreFailure> {
-        self.0.insert(k.clone(), b.clone());
+}
+impl OAuthSessionStore for CustomStore {
+    fn load(&mut self, k: &PendingKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
+        Ok(self.pending.get(k).cloned())
+    }
+    fn save(&mut self, k: &PendingKey, b: &OAuthStoredBytes) -> Result<(), OAuthStoreFailure> {
+        self.pending.insert(k.clone(), b.clone());
         Ok(())
     }
-    fn remove(&mut self, k: &OAuthStoreKey) -> Result<(), OAuthStoreFailure> {
-        self.0.remove(k);
+    fn remove(&mut self, k: &PendingKey) -> Result<(), OAuthStoreFailure> {
+        self.pending.remove(k);
+        Ok(())
+    }
+    fn read_active(&mut self) -> Result<Versioned<Occupant>, OAuthStoreFailure> {
+        Ok(self.active.clone())
+    }
+    fn replace_active(
+        &mut self,
+        expected: SessionRevision,
+        next: Occupant,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        let next_rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+        self.active = Versioned::new(next_rev, next);
+        Ok(next_rev)
+    }
+    fn clear_active(
+        &mut self,
+        expected: SessionRevision,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        match self.active.value {
+            Occupant::Vacant => Ok(expected),
+            Occupant::Session(_) => {
+                let next_rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+                self.active = Versioned::new(next_rev, Occupant::Vacant);
+                Ok(next_rev)
+            }
+        }
+    }
+    fn lock_refresh(&mut self, _: Duration) -> Result<RefreshLockGuard, OAuthStoreFailure> {
+        Ok(RefreshLockGuard::new(|| {}))
+    }
+    fn read_nonce(&mut self, key: &NonceKey) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+        Ok(self.nonces.get(key).cloned())
+    }
+    fn write_nonce(&mut self, key: &NonceKey, nonce: &DpopNonce) -> Result<(), OAuthStoreFailure> {
+        self.nonces.insert(key.clone(), nonce.clone());
         Ok(())
     }
 }
@@ -24,7 +90,7 @@ fn public_journey_signature_linkage(
     callback: &str,
 ) -> Result<(), OAuthFailure> {
     let client = OAuthClient::loopback(
-        url::Url::parse("http://127.0.0.1:5555/callback").unwrap(),
+        neco_atproto::HttpUrl::parse("http://127.0.0.1:5555/callback").unwrap(),
         vec!["atproto".into()],
     )?;
     let a = oauth_begin(
@@ -41,11 +107,11 @@ fn public_journey_signature_linkage(
         callback,
         OAuthExecutionControl::default(),
     )?;
-    let resource = s
-        .binding()
-        .resource()
-        .join("xrpc/com.atproto.server.getSession")
-        .unwrap();
+    let resource = neco_atproto::HttpUrl::parse(&format!(
+        "{}xrpc/com.atproto.server.getSession",
+        s.binding().resource().as_str()
+    ))
+    .unwrap();
     let _ = oauth_resource(
         http,
         store,
@@ -60,24 +126,18 @@ fn public_journey_signature_linkage(
 fn external_consumer_stores_canonical_credential_and_cancels_dispatch() {
     let s = StoredSession::bearer(
         neco_atproto_core::Did::new("did:plc:abcdefghijklmnopqrstuvwx").unwrap(),
-        url::Url::parse("https://pds.example").unwrap(),
+        neco_atproto::HttpUrl::parse("https://pds.example").unwrap(),
         "secret-access".into(),
         None,
     )
     .unwrap();
-    let b = s.encode().unwrap();
     let mut store = CustomStore::default();
-    store.save(&s.store_key(), &b).unwrap();
-    assert_eq!(
-        StoredSession::decode(
-            OAuthNetwork::Public,
-            &store.load(&s.store_key()).unwrap().unwrap()
-        )
-        .unwrap()
-        .credential()
-        .auth_scheme(),
-        "Bearer"
-    );
+    let rev = store.read_active().unwrap().revision;
+    store.replace_active(rev, Occupant::Session(s)).unwrap();
+    let Occupant::Session(loaded) = store.read_active().unwrap().value else {
+        panic!("expected session");
+    };
+    assert_eq!(loaded.credential().auth_scheme(), "Bearer");
     let configuration = necoherence::network_effect::HostConfiguration {
         request_body_limit: 1024u64.into(),
         response_body_limit: 1024u64.into(),
@@ -94,7 +154,7 @@ fn external_consumer_stores_canonical_credential_and_cancels_dispatch() {
         OAuthResourceRequest::new(
             OAuthNetwork::Public,
             "GET",
-            url::Url::parse("https://pds.example/xrpc/test?secret-query=1").unwrap(),
+            neco_atproto::HttpUrl::parse("https://pds.example/xrpc/test?secret-query=1").unwrap(),
             vec![],
             vec![],
         )
@@ -164,7 +224,7 @@ fn external_consumer_executes_begin_cancellation_and_refresh_missing_session() {
     let signal = OAuthCancellationSignal::default();
     signal.cancel();
     let client = OAuthClient::loopback(
-        url::Url::parse("http://127.0.0.1:5555/callback").unwrap(),
+        neco_atproto::HttpUrl::parse("http://127.0.0.1:5555/callback").unwrap(),
         vec!["atproto".into()],
     )
     .unwrap();

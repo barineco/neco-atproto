@@ -7,6 +7,7 @@ import threading
 from necoherence import network_effect as ne
 from necoherence_http_adapter import HttpHostAdapter
 
+from neco_atproto import wire
 from neco_atproto.network_binding import (
     DirectAuth,
     HttpNetworkExecutor,
@@ -72,7 +73,13 @@ def _execute_first_attempt(endpoint: str):
 def test_public_operation_denied_by_empty_production_rule_set_and_peer_sees_one_request() -> None:
     thread, received, endpoint = _peer(1)
     descriptor, result = _execute_first_attempt(endpoint)
-    assert result.value["did"] == "did:plc:alice"
+    op = wire.operation_value(descriptor["descriptor_id"])
+    assert isinstance(op, wire.OperationValue)
+    decoded = wire.decode_output(op, result.content_type, result.body)
+    assert isinstance(decoded, wire.DecodedOutput)
+    assert isinstance(decoded.json_value, dict)
+    assert decoded.json_value["did"] == "did:plc:alice"
+    assert decoded.value.did == "did:plc:alice"
     record = ne.network_attempts(result.execution.state)[0]
 
     # (b) the operation has no owner rule in the empty production rule set: denied,

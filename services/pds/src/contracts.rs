@@ -279,7 +279,12 @@ impl PdsContracts {
             return Err(declaration("operation roots", format!("compiled routes {route_roots:?}, adapter {operation_roots:?}, manifest {manifest_roots:?}, eligible {eligible:?}")));
         }
         for route in routes {
-            let operation = &context.operations[route.nsid];
+            let Some(operation) = context.operations.get(route.nsid) else {
+                return Err(declaration(
+                    route.nsid,
+                    format!("operation {} missing from adapter", route.nsid),
+                ));
+            };
             let method = match route.method {
                 XrpcRouteMethod::Get => "GET",
                 XrpcRouteMethod::Post => "POST",
@@ -367,6 +372,31 @@ pub(crate) enum ContractValueFailure {
     Defaults(necoherence::semantic_validation::DefaultFailure),
     Value(necoherence::semantic_types::ValueDecision),
     Runtime(necoherence::semantic_codegen_runtime::RuntimeFailure),
+    Number(necoherence::exact_json::NumberFailure),
+}
+
+#[derive(Debug)]
+pub(crate) enum ExactJsonBytesFailure {
+    Utf8(std::str::Utf8Error),
+    Runtime(necoherence::semantic_codegen_runtime::RuntimeFailure),
+}
+
+impl std::fmt::Display for ExactJsonBytesFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Utf8(cause) => write!(f, "{cause}"),
+            Self::Runtime(cause) => write!(f, "{cause}"),
+        }
+    }
+}
+
+impl std::error::Error for ExactJsonBytesFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Utf8(cause) => Some(cause),
+            Self::Runtime(cause) => Some(cause),
+        }
+    }
 }
 
 fn value_message(failure: &necoherence::semantic_types::ValueFailure) -> String {
@@ -413,13 +443,49 @@ pub(crate) fn parse_exact_json_str(
     necoherence::semantic_codegen_runtime::decode_json(text)
 }
 
+pub(crate) fn encode_exact_json_bytes(
+    value: &necoherence::exact_json::JsonValue,
+) -> Result<Vec<u8>, necoherence::exact_json::NumberFailure> {
+    necoherence::semantic_codegen_runtime::encode_json(value).map(String::into_bytes)
+}
+
+#[derive(Debug)]
+pub(crate) enum ExactJsonSerdeFailure {
+    Number(necoherence::exact_json::NumberFailure),
+    Serde(serde_json::Error),
+}
+
+impl std::fmt::Display for ExactJsonSerdeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(cause) => write!(f, "{cause}"),
+            Self::Serde(cause) => write!(f, "{cause}"),
+        }
+    }
+}
+
+impl std::error::Error for ExactJsonSerdeFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Number(cause) => Some(cause),
+            Self::Serde(cause) => Some(cause),
+        }
+    }
+}
+
+pub(crate) fn encode_exact_to_serde_value(
+    value: &necoherence::exact_json::JsonValue,
+) -> Result<serde_json::Value, ExactJsonSerdeFailure> {
+    let text = necoherence::semantic_codegen_runtime::encode_json(value)
+        .map_err(ExactJsonSerdeFailure::Number)?;
+    serde_json::from_str(&text).map_err(ExactJsonSerdeFailure::Serde)
+}
+
 pub(crate) fn parse_exact_json_bytes(
     bytes: &[u8],
-) -> Result<necoherence::exact_json::JsonValue, necoherence::semantic_codegen_runtime::RuntimeFailure>
-{
-    let text = std::str::from_utf8(bytes)
-        .map_err(|err| necoherence::semantic_codegen_runtime::representation(err.to_string()))?;
-    parse_exact_json_str(text)
+) -> Result<necoherence::exact_json::JsonValue, ExactJsonBytesFailure> {
+    let text = std::str::from_utf8(bytes).map_err(ExactJsonBytesFailure::Utf8)?;
+    parse_exact_json_str(text).map_err(ExactJsonBytesFailure::Runtime)
 }
 
 impl std::fmt::Display for ContractValueFailure {
@@ -432,7 +498,7 @@ impl std::fmt::Display for ContractValueFailure {
             | Self::Value(ValueDecision::Rejected(value)) => f.write_str(&value_message(value)),
             Self::Defaults(_) => f.write_str("$: parameters cannot be decoded with defaults"),
             Self::Value(_) => f.write_str("$: value contract is unresolved"),
-            Self::Runtime(_) => {
+            Self::Runtime(_) | Self::Number(_) => {
                 f.write_str("$: value cannot be encoded or interpreted as an integer")
             }
         }
@@ -443,6 +509,7 @@ impl std::error::Error for ContractValueFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Runtime(cause) => Some(cause),
+            Self::Number(cause) => Some(cause),
             _ => None,
         }
     }
@@ -517,7 +584,7 @@ impl PdsContracts {
             value
         };
         let text = necoherence::semantic_codegen_runtime::encode_json(&value)
-            .map_err(ContractValueFailure::Runtime)?;
+            .map_err(ContractValueFailure::Number)?;
         let validator = necoherence::semantic_validation::PreparedValidator::new(
             &self.graph,
             necoherence::semantic_validation::FormatWorkspace::empty(),
@@ -539,7 +606,7 @@ impl PdsContracts {
         match &value {
             JsonValue::Dec(_) => {
                 necoherence::semantic_codegen_runtime::integer_decode(self.profile(), None, value)
-                    .map(JsonValue::Num)
+                    .map(JsonValue::Int)
                     .map_err(ContractValueFailure::Runtime)
             }
             JsonValue::Arr(items) => items
@@ -582,7 +649,7 @@ mod tests {
         let number = contracts
             .decode_params(
                 nsid,
-                JsonValue::Obj(vec![("limit".into(), JsonValue::Num(50.into()))]),
+                JsonValue::Obj(vec![("limit".into(), JsonValue::Int(50.into()))]),
             )
             .unwrap();
         let decimal = contracts

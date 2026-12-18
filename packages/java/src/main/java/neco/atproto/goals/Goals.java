@@ -183,7 +183,11 @@ public final class Goals {
 
     public record GoalDeclaredFailure(String embedding, JsonValue value) implements GoalResult {}
 
-    public record GoalExecutionFailure(String stage, String message) implements GoalResult {}
+    public record GoalExecutionFailure(String stage, String message, Object detail) implements GoalResult {
+        public GoalExecutionFailure(String stage, String message) {
+            this(stage, message, null);
+        }
+    }
 
     private record RecipeEntry(
             RecipeDescriptor descriptor,
@@ -344,6 +348,8 @@ public final class Goals {
 
         long[] revision = {0L};
         long[] handleSeq = {0L};
+        Map<String, JsonValue> completedOutputs = new LinkedHashMap<>();
+        JsonValue[] lastCompletedValue = {null};
         NetworkEffect.HostConfiguration config = new NetworkEffect.HostConfiguration(
                 Nat.fromLong(BODY_LIMIT), Nat.fromLong(BODY_LIMIT), Optional.empty(), Optional.empty());
 
@@ -359,6 +365,7 @@ public final class Goals {
                             SiteOutcome out = dispatch.dispatch(new SiteCall(
                                     recipeId, opId, opId, "PURE",
                                     callInputs.get("params"), callInputs.get("input")));
+                            recordCompletedSite(completedOutputs, lastCompletedValue, opId, out);
                             return toCallResult(signature, out);
                         })));
             } else {
@@ -401,11 +408,19 @@ public final class Goals {
             }
         }
 
-        SemanticExecution.RunResult step = SemanticExecution.start(
-                admitted, providers, args, NetworkEffect.NetworkState.empty());
+        SemanticExecution.RunResult step;
+        try {
+            step = SemanticExecution.start(
+                    admitted, providers, args, NetworkEffect.NetworkState.empty());
+        } catch (RuntimeException error) {
+            return new GoalExecutionFailure("dispatch", String.valueOf(error.getMessage()), completedResult(completedOutputs, lastCompletedValue[0]));
+        }
         while (true) {
             if (step instanceof SemanticExecution.RunRejected rejected) {
-                return new GoalExecutionFailure("execution", String.valueOf(rejected.failure().cause()));
+                return new GoalExecutionFailure(
+                        "execution",
+                        String.valueOf(rejected.failure().cause()),
+                        completedResult(completedOutputs, lastCompletedValue[0]));
             }
             SemanticExecution.Progress progress = ((SemanticExecution.Progressed) step).progress();
             if (progress instanceof SemanticExecution.Completed completed) {
@@ -428,9 +443,13 @@ public final class Goals {
             if (instruction instanceof SemanticExecution.Send send) {
                 NetworkEffect.AttemptIdentity attempt = send.command().prepared().input().attempt();
                 ExecutionHandle handle = new ExecutionHandle("goal-exec-" + (++handleSeq[0]));
-                step = SemanticExecution.resume(
-                        pending.execution(),
-                        new SemanticExecution.Start(new NetworkEffect.StartObservation.Started(attempt, handle)));
+                try {
+                    step = SemanticExecution.resume(
+                            pending.execution(),
+                            new SemanticExecution.Start(new NetworkEffect.StartObservation.Started(attempt, handle)));
+                } catch (RuntimeException error) {
+                    return new GoalExecutionFailure("dispatch", String.valueOf(error.getMessage()), completedResult(completedOutputs, lastCompletedValue[0]));
+                }
             } else {
                 SemanticExecution.Observe observe = (SemanticExecution.Observe) instruction;
                 NetworkEffect.StartedAttempt started = observe.started();
@@ -451,8 +470,12 @@ public final class Goals {
                     siteOut = dispatch.dispatch(new SiteCall(
                             recipeId, siteId, opId, effect,
                             inMap.get("params"), inMap.get("input")));
+                    recordCompletedSite(completedOutputs, lastCompletedValue, siteId, siteOut);
                 } catch (IOException | RuntimeException error) {
-                    return new GoalExecutionFailure("dispatch", String.valueOf(error.getMessage()));
+                    return new GoalExecutionFailure(
+                            "dispatch",
+                            String.valueOf(error.getMessage()),
+                            completedResult(completedOutputs, lastCompletedValue[0]));
                 }
                 JsonObj responseObj = encodeSiteOutcome(siteOut);
                 byte[] respBytes = ExactJson.encode(responseObj).getBytes(StandardCharsets.UTF_8);
@@ -469,11 +492,72 @@ public final class Goals {
                                         attempt,
                                         NetworkEffect.EffectWitnessSource.Adapter,
                                         new NetworkEffect.OpaqueEvidence("goal-dispatch"))));
-                step = SemanticExecution.resume(
-                        pending.execution(),
-                        new SemanticExecution.Host(new NetworkEffect.HostObservation.Delivered(Nat.zero(), obs)));
+                try {
+                    step = SemanticExecution.resume(
+                            pending.execution(),
+                            new SemanticExecution.Host(new NetworkEffect.HostObservation.Delivered(Nat.zero(), obs)));
+                } catch (RuntimeException error) {
+                    return new GoalExecutionFailure(
+                            "dispatch",
+                            String.valueOf(error.getMessage()),
+                            completedResult(completedOutputs, lastCompletedValue[0]));
+                }
             }
         }
+    }
+
+    private static void recordCompletedSite(
+            Map<String, JsonValue> completedOutputs,
+            JsonValue[] lastCompletedValue,
+            String siteId,
+            SiteOutcome siteOut) {
+        if (!siteOut.outcomeId().equals("success")) {
+            return;
+        }
+        JsonValue rawVal;
+        if (siteOut.outputs().containsKey("output")) {
+            rawVal = siteOut.outputs().get("output");
+        } else if (siteOut.outputs().isEmpty()) {
+            rawVal = new JsonNull();
+        } else {
+            List<JsonMember> members = new ArrayList<>();
+            for (Map.Entry<String, JsonValue> entry : siteOut.outputs().entrySet()) {
+                members.add(new JsonMember(entry.getKey(), entry.getValue()));
+            }
+            rawVal = new JsonObj(members);
+        }
+        JsonValue safe = redactSensitiveFields(rawVal);
+        completedOutputs.put(siteId, safe);
+        lastCompletedValue[0] = safe;
+    }
+
+    private static GoalResult completedResult(Map<String, JsonValue> completedOutputs, JsonValue lastValue) {
+        if (completedOutputs.isEmpty()) {
+            return null;
+        }
+        return new GoalSuccess(lastValue, completedOutputs);
+    }
+
+    private static JsonValue redactSensitiveFields(JsonValue value) {
+        if (value instanceof JsonObj obj) {
+            List<JsonMember> members = new ArrayList<>(obj.members().size());
+            for (JsonMember member : obj.members()) {
+                if (member.key().equals("accessJwt") || member.key().equals("refreshJwt")) {
+                    members.add(new JsonMember(member.key(), ExactJson.str("<redacted>")));
+                } else {
+                    members.add(new JsonMember(member.key(), redactSensitiveFields(member.value())));
+                }
+            }
+            return new JsonObj(members);
+        }
+        if (value instanceof ExactJson.JsonArr arr) {
+            List<JsonValue> items = new ArrayList<>(arr.items().size());
+            for (JsonValue item : arr.items()) {
+                items.add(redactSensitiveFields(item));
+            }
+            return new ExactJson.JsonArr(items);
+        }
+        return value;
     }
 
     private static String activeSiteId(SemanticComposition.PlanTree tree, String fallback) {

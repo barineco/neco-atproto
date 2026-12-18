@@ -94,7 +94,7 @@ fn traverse(
             let resolved = input
                 .documents
                 .get(target)
-                .and_then(|doc| doc.value["defs"].get(definition))
+                .and_then(|doc| doc.value.get("defs")?.get(definition))
                 .is_some();
             if !resolved {
                 unresolved.push(dependency);
@@ -126,7 +126,7 @@ pub fn closure(input: &VerifiedInput) -> Result<Closure> {
         if input
             .documents
             .get(identity)
-            .and_then(|doc| doc.value["defs"].get("main"))
+            .and_then(|doc| doc.value.get("defs")?.get("main"))
             .is_none()
         {
             return Err(Failure::new(

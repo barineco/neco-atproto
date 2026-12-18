@@ -185,10 +185,13 @@ pub fn encode_car_parity(car_bytes: &[u8], config: &ParityConfig) -> Result<Vec<
 
     let mut groups = Vec::new();
     for (group_index, chunk) in blocks.chunks(config.group_size()).enumerate() {
+        let Ok(group_id) = u32::try_from(group_index) else {
+            return Err(DatumError::InvalidArgument(
+                "too many parity groups for u32 group ids".to_owned(),
+            ));
+        };
         groups.push(encode_group(
-            u32::try_from(group_index).map_err(|_| {
-                DatumError::InvalidArgument("too many parity groups for u32 group ids".to_owned())
-            })?,
+            group_id,
             &chunk
                 .iter()
                 .map(|block| (block.cid.clone(), block.data.clone()))
@@ -240,17 +243,22 @@ struct BlockPayload {
 
 fn push_cid(bytes: &mut Vec<u8>, cid: &Cid) -> Result<(), DatumError> {
     let encoded = cid.as_str().as_bytes();
-    let len = u16::try_from(encoded.len()).map_err(|_| {
-        DatumError::InvalidArgument("cid string exceeds u16 length prefix capacity".to_owned())
-    })?;
+    let Ok(len) = u16::try_from(encoded.len()) else {
+        return Err(DatumError::InvalidArgument(
+            "cid string exceeds u16 length prefix capacity".to_owned(),
+        ));
+    };
     bytes.extend_from_slice(&len.to_le_bytes());
     bytes.extend_from_slice(encoded);
     Ok(())
 }
 
 fn push_usize_as_u32(bytes: &mut Vec<u8>, value: usize) -> Result<(), DatumError> {
-    let value = u32::try_from(value)
-        .map_err(|_| DatumError::InvalidArgument("value exceeds u32 capacity".to_owned()))?;
+    let Ok(value) = u32::try_from(value) else {
+        return Err(DatumError::InvalidArgument(
+            "value exceeds u32 capacity".to_owned(),
+        ));
+    };
     bytes.extend_from_slice(&value.to_le_bytes());
     Ok(())
 }
@@ -260,7 +268,7 @@ fn binary_cid_to_core(cid: &neco_cid::Cid) -> Result<Cid, DatumError> {
 }
 
 fn core_cid_to_binary(cid: &Cid) -> Result<neco_cid::Cid, DatumError> {
-    neco_cid::Cid::from_multibase(cid.as_str()).map_err(Into::into)
+    neco_atproto_repo::cid_bridge::core_cid_to_binary(cid).map_err(DatumError::CidBridge)
 }
 
 struct Cursor<'a> {
@@ -284,18 +292,30 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_u8(&mut self) -> Result<u8, DatumError> {
-        let bytes = self.read_vec(1)?;
-        Ok(bytes[0])
+        let &[b0] = self.read_vec(1)? else {
+            return Err(DatumError::InvalidArgument(
+                "unexpected end of car parity sidecar".to_owned(),
+            ));
+        };
+        Ok(b0)
     }
 
     fn read_u16(&mut self) -> Result<u16, DatumError> {
-        let bytes = self.read_vec(2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+        let &[b0, b1] = self.read_vec(2)? else {
+            return Err(DatumError::InvalidArgument(
+                "unexpected end of car parity sidecar".to_owned(),
+            ));
+        };
+        Ok(u16::from_le_bytes([b0, b1]))
     }
 
     fn read_u32(&mut self) -> Result<u32, DatumError> {
-        let bytes = self.read_vec(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        let &[b0, b1, b2, b3] = self.read_vec(4)? else {
+            return Err(DatumError::InvalidArgument(
+                "unexpected end of car parity sidecar".to_owned(),
+            ));
+        };
+        Ok(u32::from_le_bytes([b0, b1, b2, b3]))
     }
 
     fn read_cid(&mut self) -> Result<Cid, DatumError> {
@@ -326,5 +346,35 @@ impl<'a> Cursor<'a> {
         Err(DatumError::InvalidArgument(
             "trailing bytes in car parity sidecar".to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{push_usize_as_u32, CarParity};
+    use crate::error::DatumError;
+    use std::error::Error;
+
+    #[test]
+    fn car_parity_encode_failure_names_condition() {
+        let mut bytes = Vec::new();
+        let error = push_usize_as_u32(&mut bytes, u32::MAX as usize + 1).unwrap_err();
+        assert!(error.source().is_none());
+        assert!(matches!(
+            error,
+            DatumError::InvalidArgument(ref condition) if condition == "value exceeds u32 capacity"
+        ));
+    }
+
+    #[test]
+    fn car_parity_read_failure_names_condition() {
+        let truncated = [b'R', b'S', b'P', b'C', 1, 0, 1];
+        let error = CarParity::deserialize(&truncated).unwrap_err();
+        assert!(error.source().is_none());
+        assert!(matches!(
+            error,
+            DatumError::InvalidArgument(ref condition)
+                if condition == "unexpected end of car parity sidecar"
+        ));
     }
 }

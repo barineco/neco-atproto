@@ -59,7 +59,7 @@ java_bin="${JAVA_HOME:+${JAVA_HOME}/bin/}java"
 cd "${root}"
 "${python_bin}" "${root}/codegen/scripts/fetch-sources.py" --group car-fixture
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
+python3 -I verification/clippy_gate.py
 cargo test --workspace
 "${python_bin}" packages/rust/tests/verify_sdk_library_only.py
 
@@ -80,7 +80,9 @@ for smoke in \
   neco.atproto.permission.PermissionSmoke \
   neco.atproto.network.RetryRuleSetSmoke \
   neco.atproto.goals.GoalsSmoke \
-  neco.atproto.client.ClientSmoke; do
+  neco.atproto.client.ClientSmoke \
+  neco.atproto.stream.CodecSmoke \
+  neco.atproto.stream.BytesEntriesTest; do
   "${java_bin}" -cp "${java_classpath}" "${smoke}"
 done
-"${java_bin}" -cp "${java_classpath}" neco.atproto.stream.CodecSmoke "${car_fixture}"
+"${java_bin}" -cp "${java_classpath}" neco.atproto.stream.CodecCarVectorSmoke "${car_fixture}"

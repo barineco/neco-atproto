@@ -36,3 +36,16 @@ default-members = [
     "cli/pds",
 ]
 resolver = "2"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+exit = "deny"
+map_err_ignore = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+disallowed_macros = "deny"

@@ -14,27 +14,30 @@ impl Nsid {
                 return Err(NsidCondition::TooLong);
             }
 
-            let segments: Vec<&str> = value.split('.').collect();
-            if segments.len() < 3 {
+            let Some((authority, name)) = value.rsplit_once('.') else {
                 return Err(NsidCondition::NotEnoughSegments);
-            }
-            let authority = segments[..segments.len() - 1].join(".");
+            };
+            let Some((first_label, _)) = authority.split_once('.') else {
+                return Err(NsidCondition::NotEnoughSegments);
+            };
             if authority.len() > 253 {
                 return Err(NsidCondition::AuthorityTooLong);
             }
 
-            for label in &segments[..segments.len() - 1] {
+            for label in authority.split('.') {
                 if !is_valid_domain_label(label) {
                     return Err(NsidCondition::InvalidAuthorityLabel);
                 }
             }
 
-            let first_label = segments[0];
-            if !first_label.as_bytes()[0].is_ascii_alphabetic() {
+            if !first_label
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            {
                 return Err(NsidCondition::AuthorityStartsWithDigit);
             }
 
-            let name = segments.last().expect("segments is never empty");
             if !is_valid_nsid_name(name) {
                 return Err(NsidCondition::InvalidName);
             }

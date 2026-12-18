@@ -82,12 +82,15 @@ fn collect_all_block_cids(
 ) -> Result<(), DatumError> {
     block_cids.push(root_cid.clone());
 
-    let bytes = block_store.read_block(root_cid)?.ok_or_else(|| {
-        DatumError::Mst(neco_atproto_repo::mst::MstError::MissingBlock(
-            root_cid.clone(),
-        ))
-    })?;
-    let node = decoder.decode_node(&bytes)?;
+    let bytes = block_store
+        .read_block(root_cid)
+        .map_err(DatumError::block_store_cause)?
+        .ok_or_else(|| {
+            DatumError::Mst(neco_atproto_repo::mst::MstError::MissingBlock(
+                root_cid.clone(),
+            ))
+        })?;
+    let node = decoder.decode_node(&bytes).map_err(DatumError::Mst)?;
 
     if let Some(left) = node.left() {
         collect_all_block_cids(block_store, decoder, left, block_cids)?;
@@ -113,23 +116,62 @@ fn build_groups(
     for (group_index, chunk) in block_cids.chunks(config.group_size()).enumerate() {
         let mut payloads = Vec::with_capacity(chunk.len());
         for cid in chunk {
-            let bytes = block_store.read_block(cid)?.ok_or_else(|| {
-                DatumError::BlockStore(format!(
-                    "missing block while building parity: {}",
-                    cid.as_str()
-                ))
-            })?;
+            let bytes = block_store
+                .read_block(cid)
+                .map_err(DatumError::block_store_cause)?
+                .ok_or_else(|| {
+                    DatumError::BlockStore(format!(
+                        "missing block while building parity: {}",
+                        cid.as_str()
+                    ))
+                })?;
             payloads.push(bytes);
         }
 
+        let Ok(group_id) = u32::try_from(group_index) else {
+            return Err(DatumError::InvalidArgument(
+                "too many parity groups for u32 group ids".to_owned(),
+            ));
+        };
         groups.push(encode_group(
-            u32::try_from(group_index).map_err(|_| {
-                DatumError::InvalidArgument("too many parity groups for u32 group ids".to_owned())
-            })?,
+            group_id,
             &chunk.iter().cloned().zip(payloads).collect::<Vec<_>>(),
             config.parity_shards(),
         )?);
     }
 
     Ok(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_groups;
+    use crate::error::DatumError;
+    use crate::parity::ParityConfig;
+    use neco_atproto_repo::blockstore::MemoryBlockStore;
+    use neco_atproto_repo::cid_bridge::{binary_cid_to_core, compute_cid};
+    use neco_cid::Codec;
+    use std::error::Error;
+
+    #[test]
+    fn parity_hook_groups_failure_names_condition() {
+        let missing_cid =
+            binary_cid_to_core(&compute_cid(Codec::Raw, b"missing-parity-block").unwrap()).unwrap();
+        let store = MemoryBlockStore::new();
+        let error = build_groups(
+            &store,
+            &ParityConfig::default(),
+            std::slice::from_ref(&missing_cid),
+        )
+        .unwrap_err();
+        assert!(error.source().is_none());
+        let expected = format!(
+            "missing block while building parity: {}",
+            missing_cid.as_str()
+        );
+        assert!(matches!(
+            error,
+            DatumError::BlockStore(ref condition) if condition == &expected
+        ));
+    }
 }

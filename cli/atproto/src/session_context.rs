@@ -5,11 +5,18 @@ use crate::{
 };
 use neco_atproto::{
     client::{ExecutionEvidence, SdkCause},
-    credentials::{SessionCredential, StoredSession},
+    credentials::{RefreshState, SessionCredential, StoredSession},
     oauth::{
-        oauth_refresh, OAuthExecutionControl, OAuthHttpClient, OAuthNetwork, OAuthSessionStore,
+        oauth_refresh,
+        slot::{
+            plan_pre_consume, plan_refresh_post, ConsumeOutcome, ConsumePurpose, ConsumeRejection,
+            ExchangeDisposition, NoncePutOutcome, Occupant, RefreshConsumer, RefreshTokenState,
+            RereadOccupant, SessionRevision, StoreWriteOutcome,
+        },
+        OAuthExecutionControl, OAuthHttpClient, OAuthNetwork, OAuthStoreFailure,
     },
-    sdk, Client, ExecutionContext, RouteRole, RouteSelection, SessionTokenPurpose,
+    refresh_exchange::{ExchangeReport, RefreshExchange},
+    Client, ExecutionContext, RouteRole, RouteSelection,
 };
 use std::time::Duration;
 
@@ -20,51 +27,56 @@ pub fn with_session_context<T>(
     role: RouteRole,
     mut execute: impl FnMut(&mut ExecutionContext<'_>, &str) -> Result<T, CliFailure>,
 ) -> Result<T, CliFailure> {
+    let mut state = (store, None::<SessionRevision>);
     execute_with_refresh(
-        store,
-        |store| {
-            let session = store.active_session(command, network)?;
+        &mut state,
+        |(store, last_revision)| {
+            let record = store
+                .active_session(command, network)
+                .map_err(CliFailure::Session)?;
+            *last_revision = Some(record.revision);
+            let session = record.value;
             let endpoint = session.binding().resource().as_str();
             let did = session.binding().did().as_str();
-            let route = RouteSelection::new(endpoint, role).map_err(SessionFailure::Route)?;
+            let route = RouteSelection::new(endpoint, role)
+                .map_err(|failure| CliFailure::Session(SessionFailure::Route(failure)))?;
             match session.credential() {
                 SessionCredential::Bearer(_) => {
                     let mut executor = identity::xrpc_executor(endpoint);
-                    let mut context = ExecutionContext::bearer(
-                        route,
-                        &mut executor,
-                        &session,
-                        SessionTokenPurpose::Access,
-                    )?;
+                    let mut context = ExecutionContext::bearer(route, &mut executor, &session)
+                        .map_err(CliFailure::Sdk)?;
                     execute(&mut context, did)
                 }
                 SessionCredential::OAuthDpop(_) => {
-                    let mut http = oauth_http(network)?;
+                    let mut http = oauth_http(network).map_err(CliFailure::Session)?;
                     let mut context = ExecutionContext::oauth(
                         route,
                         &mut http,
-                        store,
+                        *store,
                         OAuthExecutionControl::default(),
-                    )?;
+                    )
+                    .map_err(CliFailure::Sdk)?;
                     execute(&mut context, did)
                 }
             }
         },
-        |store| refresh(store, command, network),
+        |(store, last_revision)| refresh_at(store, command, network, *last_revision),
+        CliFailure::Session,
         access_token_expired,
     )
 }
 
-fn execute_with_refresh<S, T, E: From<SessionFailure>>(
+fn execute_with_refresh<S, T, E>(
     state: &mut S,
     mut execute: impl FnMut(&mut S) -> Result<T, E>,
     refresh: impl FnOnce(&mut S) -> Result<(), SessionFailure>,
+    map_session: impl FnOnce(SessionFailure) -> E,
     expired: impl FnOnce(&E) -> bool,
 ) -> Result<T, E> {
     match execute(state) {
         Err(failure) => {
             if expired(&failure) {
-                refresh(state).map_err(E::from)?;
+                refresh(state).map_err(map_session)?;
                 execute(state)
             } else {
                 Err(failure)
@@ -83,53 +95,248 @@ fn oauth_http(network: OAuthNetwork) -> Result<OAuthHttpClient, SessionFailure> 
     .map_err(SessionFailure::Credential)
 }
 
+#[cfg(test)]
+pub(crate) fn refresh_exchange(
+    store: &mut FileSessionStore,
+    command: &'static str,
+    network: OAuthNetwork,
+) -> Result<ExchangeReport<StoredSession>, SessionFailure> {
+    refresh_exchange_at(store, command, network, None)
+}
+
+pub(crate) fn refresh_exchange_at(
+    store: &mut FileSessionStore,
+    command: &'static str,
+    network: OAuthNetwork,
+    expected_revision: Option<SessionRevision>,
+) -> Result<ExchangeReport<StoredSession>, SessionFailure> {
+    refresh_exchange_with_executor(
+        store,
+        command,
+        network,
+        expected_revision,
+        identity::xrpc_executor,
+    )
+}
+
+pub(crate) fn refresh_exchange_with_executor<E: neco_atproto_xrpc::OperationExecutor>(
+    store: &mut FileSessionStore,
+    command: &'static str,
+    network: OAuthNetwork,
+    expected_revision: Option<SessionRevision>,
+    make_executor: impl FnOnce(&str) -> E,
+) -> Result<ExchangeReport<StoredSession>, SessionFailure> {
+    let before = store.active_session(command, network)?;
+    if let Some(expected) = expected_revision {
+        if before.revision != expected {
+            return match before.value.refresh_state() {
+                RefreshState::Available(_) => Ok(ExchangeReport::NotChallenged(
+                    RefreshExchange::Accepted(before.value),
+                )),
+                RefreshState::Consumed => Err(SessionFailure::RefreshConsumed {
+                    command,
+                    path: store.active_path(),
+                }),
+                RefreshState::Unavailable => Err(SessionFailure::MissingRefreshToken {
+                    command,
+                    path: store.active_path(),
+                }),
+            };
+        }
+    }
+    let r_before = before.revision;
+    let s_before = before.value;
+    match s_before.credential() {
+        SessionCredential::Bearer(_) => {
+            let endpoint = s_before.binding().resource();
+            let route = RouteSelection::new(endpoint.as_str(), RouteRole::PdsAccount)
+                .map_err(SessionFailure::Route)?;
+            let mut executor = make_executor(endpoint.as_str());
+            let client = Client::new().map_err(SessionFailure::Refresh)?;
+
+            let wait = store.lock_wait();
+            let consume_result = store.consume(r_before, ConsumePurpose::Refresh, wait);
+            let outcome = match consume_result {
+                Ok(outcome) => outcome,
+                Err(store_err) => {
+                    let _decision = plan_pre_consume(
+                        ConsumePurpose::Refresh,
+                        RereadOccupant::Session {
+                            same_revision: true,
+                            refresh: RefreshTokenState::Available,
+                        },
+                        StoreWriteOutcome::from_result(&Err::<(), _>(store_err.clone())),
+                    );
+                    return Err(SessionFailure::Store(store_err));
+                }
+            };
+
+            let grant = match outcome {
+                ConsumeOutcome::Grant(grant) => {
+                    let _decision = plan_pre_consume(
+                        ConsumePurpose::Refresh,
+                        RereadOccupant::Session {
+                            same_revision: true,
+                            refresh: RefreshTokenState::Available,
+                        },
+                        StoreWriteOutcome::Succeeded,
+                    );
+                    grant
+                }
+                ConsumeOutcome::AlreadyRefreshed(reread) => {
+                    let _decision = plan_pre_consume(
+                        ConsumePurpose::Refresh,
+                        RereadOccupant::Session {
+                            same_revision: false,
+                            refresh: RefreshTokenState::Available,
+                        },
+                        StoreWriteOutcome::NotNeeded,
+                    );
+                    return Ok(ExchangeReport::NotChallenged(RefreshExchange::Accepted(
+                        reread.value,
+                    )));
+                }
+                ConsumeOutcome::Rejected(ConsumeRejection::MissingSession) => {
+                    let _decision = plan_pre_consume(
+                        ConsumePurpose::Refresh,
+                        RereadOccupant::Vacant,
+                        StoreWriteOutcome::NotNeeded,
+                    );
+                    return Err(SessionFailure::NotLoggedIn {
+                        command,
+                        path: store.active_path(),
+                    });
+                }
+                ConsumeOutcome::Rejected(ConsumeRejection::RefreshConsumed) => {
+                    let _decision = plan_pre_consume(
+                        ConsumePurpose::Refresh,
+                        RereadOccupant::Session {
+                            same_revision: true,
+                            refresh: RefreshTokenState::Consumed,
+                        },
+                        StoreWriteOutcome::NotNeeded,
+                    );
+                    return Err(SessionFailure::RefreshConsumed {
+                        command,
+                        path: store.active_path(),
+                    });
+                }
+                ConsumeOutcome::Rejected(ConsumeRejection::MissingRefreshToken) => {
+                    let _decision = plan_pre_consume(
+                        ConsumePurpose::Refresh,
+                        RereadOccupant::Session {
+                            same_revision: true,
+                            refresh: RefreshTokenState::Unavailable,
+                        },
+                        StoreWriteOutcome::NotNeeded,
+                    );
+                    return Err(SessionFailure::MissingRefreshToken {
+                        command,
+                        path: store.active_path(),
+                    });
+                }
+                ConsumeOutcome::Rejected(ConsumeRejection::Superseded { expected, found }) => {
+                    return Err(SessionFailure::Store(OAuthStoreFailure::superseded(
+                        expected, found,
+                    )));
+                }
+                ConsumeOutcome::Cleared(rev) => {
+                    return Err(SessionFailure::Store(OAuthStoreFailure::superseded(
+                        r_before, rev,
+                    )));
+                }
+            };
+
+            let mut transport = neco_atproto::refresh_exchange::ExecutorTransport(&mut executor);
+            let exchange = client.refresh_session_exchange(route, &mut transport, &s_before);
+            let disposition = ExchangeDisposition::from_exchange(&exchange);
+            match disposition {
+                ExchangeDisposition::NotSent => {
+                    let write_res = grant.restore(store);
+                    let _decision = plan_refresh_post(
+                        disposition,
+                        StoreWriteOutcome::from_result(&write_res),
+                        NoncePutOutcome::NoneOrOk,
+                    );
+                    write_res.map_err(SessionFailure::Store)?;
+                    Ok(ExchangeReport::NotChallenged(exchange))
+                }
+                ExchangeDisposition::Accepted => {
+                    if let RefreshExchange::Accepted(replacement) = &exchange {
+                        let write_res =
+                            grant.complete(store, Occupant::Session(replacement.clone()));
+                        let _decision = plan_refresh_post(
+                            disposition,
+                            StoreWriteOutcome::from_result(&write_res),
+                            NoncePutOutcome::NoneOrOk,
+                        );
+                        write_res.map_err(SessionFailure::Store)?;
+                    }
+                    Ok(ExchangeReport::NotChallenged(exchange))
+                }
+                ExchangeDisposition::Rejected | ExchangeDisposition::Unknown(_) => {
+                    drop(grant);
+                    let _decision = plan_refresh_post(
+                        disposition,
+                        StoreWriteOutcome::NotNeeded,
+                        NoncePutOutcome::NoneOrOk,
+                    );
+                    Ok(ExchangeReport::NotChallenged(exchange))
+                }
+            }
+        }
+        SessionCredential::OAuthDpop(_) => oauth_refresh(
+            &mut oauth_http(network)?,
+            store,
+            OAuthExecutionControl::default(),
+        )
+        .map_err(SessionFailure::OAuthRefresh),
+    }
+}
+
+pub(crate) fn refresh_outcome(report: ExchangeReport<StoredSession>) -> Result<(), SessionFailure> {
+    match report {
+        ExchangeReport::NotChallenged(RefreshExchange::Accepted(_))
+        | ExchangeReport::Retried(RefreshExchange::Accepted(_)) => Ok(()),
+        ExchangeReport::NotChallenged(RefreshExchange::NotSent(failure))
+        | ExchangeReport::Retried(RefreshExchange::NotSent(failure)) => {
+            Err(SessionFailure::RefreshNotSent(failure))
+        }
+        ExchangeReport::NotChallenged(RefreshExchange::Rejected(rejection))
+        | ExchangeReport::Retried(RefreshExchange::Rejected(rejection)) => {
+            Err(SessionFailure::RefreshRejected(rejection))
+        }
+        ExchangeReport::NotChallenged(RefreshExchange::Unknown(failure))
+        | ExchangeReport::Retried(RefreshExchange::Unknown(failure)) => {
+            Err(SessionFailure::RefreshUnknown(failure))
+        }
+        ExchangeReport::ChallengedAgain(observation) => {
+            Err(SessionFailure::RefreshChallenged(observation))
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn refresh(
     store: &mut FileSessionStore,
     command: &'static str,
     network: OAuthNetwork,
 ) -> Result<(), SessionFailure> {
-    let session = store.active_session(command, network)?;
-    match session.credential() {
-        SessionCredential::Bearer(_) => {
-            let endpoint = session.binding().resource();
-            let route = RouteSelection::new(endpoint.as_str(), RouteRole::PdsAccount)
-                .map_err(SessionFailure::Route)?;
-            let mut executor = identity::xrpc_executor(endpoint.as_str());
-            let mut context = ExecutionContext::bearer(
-                route,
-                &mut executor,
-                &session,
-                SessionTokenPurpose::Refresh,
-            )
-            .map_err(SessionFailure::Refresh)?;
-            let response = sdk::refresh_session(
-                &Client::new().map_err(SessionFailure::Refresh)?,
-                &mut context,
-            )
-            .map_err(SessionFailure::Refresh)?
-            .output;
-            let replacement = StoredSession::bearer(
-                session.binding().did().clone(),
-                endpoint.clone(),
-                response.accessJwt,
-                Some(response.refreshJwt),
-            )
-            .map_err(SessionFailure::Credential)?;
-            let bytes = replacement.encode().map_err(SessionFailure::Credential)?;
-            store
-                .save(&replacement.store_key(), &bytes)
-                .map_err(SessionFailure::Store)?;
-        }
-        SessionCredential::OAuthDpop(_) => {
-            oauth_refresh(
-                &mut oauth_http(network)?,
-                store,
-                OAuthExecutionControl::default(),
-            )
-            .map_err(SessionFailure::OAuthRefresh)?;
-        }
-    }
-    Ok(())
+    refresh_outcome(refresh_exchange(store, command, network)?)
+}
+
+pub(crate) fn refresh_at(
+    store: &mut FileSessionStore,
+    command: &'static str,
+    network: OAuthNetwork,
+    expected_revision: Option<SessionRevision>,
+) -> Result<(), SessionFailure> {
+    refresh_outcome(refresh_exchange_at(
+        store,
+        command,
+        network,
+        expected_revision,
+    )?)
 }
 
 fn access_token_expired(failure: &CliFailure) -> bool {
@@ -175,14 +382,20 @@ fn dpop_invalid_token(value: &[u8]) -> bool {
         } else if *byte == b'"' {
             quoted = !quoted;
         } else if !quoted && *byte == b',' {
-            parts.push(&value[start..index]);
+            let Some(part) = value.get(start..index) else {
+                return false;
+            };
+            parts.push(part);
             start = index + 1;
         }
     }
     if quoted || escaped {
         return false;
     }
-    parts.push(&value[start..]);
+    let Some(part) = value.get(start..) else {
+        return false;
+    };
+    parts.push(part);
     let mut dpop = false;
     let mut found = false;
     for part in parts {
@@ -194,8 +407,10 @@ fn dpop_invalid_token(value: &[u8]) -> bool {
         if token_end == 0 {
             return false;
         }
-        let token = &part[..token_end];
-        let rest = part[token_end..].trim_ascii_start();
+        let Some((token, rest)) = part.split_at_checked(token_end) else {
+            return false;
+        };
+        let rest = rest.trim_ascii_start();
         let parameter = if rest.starts_with(b"=") {
             part
         } else {
@@ -208,15 +423,24 @@ fn dpop_invalid_token(value: &[u8]) -> bool {
         let Some(equal) = parameter.iter().position(|byte| *byte == b'=') else {
             continue;
         };
-        let name = parameter[..equal].trim_ascii();
-        let value = parameter[equal + 1..].trim_ascii();
+        let Some((name_raw, after_eq)) = parameter.split_at_checked(equal) else {
+            return false;
+        };
+        let name = name_raw.trim_ascii();
+        let Some((_, value_raw)) = after_eq.split_first() else {
+            return false;
+        };
+        let value = value_raw.trim_ascii();
         if name.is_empty() || !name.iter().all(|byte| auth_token(*byte)) {
             return false;
         }
-        let decoded = if value.starts_with(b"\"") && value.ends_with(b"\"") && value.len() >= 2 {
+        let decoded = if let Some(inner) = value
+            .strip_prefix(b"\"")
+            .and_then(|rest| rest.strip_suffix(b"\""))
+        {
             let mut decoded = Vec::new();
             let mut escaped = false;
-            for byte in &value[1..value.len() - 1] {
+            for byte in inner {
                 if escaped {
                     decoded.push(*byte);
                     escaped = false;
@@ -249,9 +473,19 @@ fn auth_token(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::failure::CliSessionFailureKind;
+    use neco_atproto::{
+        credentials::RefreshState,
+        oauth::{slot::SessionRevision, OAuthSessionStore},
+        sdk,
+    };
     use std::{
         io::{Read, Write},
         net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
         thread,
     };
 
@@ -295,10 +529,8 @@ mod tests {
         Session(CliFailure),
     }
 
-    impl From<SessionFailure> for OAuthTestFailure {
-        fn from(failure: SessionFailure) -> Self {
-            Self::Session(failure.into())
-        }
+    fn map_session_failure(failure: SessionFailure) -> OAuthTestFailure {
+        OAuthTestFailure::Session(CliFailure::Session(failure))
     }
 
     fn oauth_test_expired(failure: &OAuthTestFailure) -> bool {
@@ -329,6 +561,7 @@ mod tests {
                     state.1 += 1;
                     Ok(())
                 },
+                map_session_failure,
                 oauth_test_expired,
             );
             assert_eq!(state, (2, 1));
@@ -356,13 +589,14 @@ mod tests {
                 Err(SessionFailure::OAuthRefresh(
                     StoredSession::bearer(
                         neco_atproto_core::Did::new("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-                        url::Url::parse("http://localhost").unwrap(),
+                        neco_atproto::HttpUrl::parse("http://localhost").unwrap(),
                         "".into(),
                         None,
                     )
                     .unwrap_err(),
                 ))
             },
+            map_session_failure,
             oauth_test_expired,
         );
         assert_eq!(state, (1, 1));
@@ -386,6 +620,7 @@ mod tests {
                 *calls += 1;
                 Ok(())
             },
+            CliFailure::Session,
             |_| true,
         );
         assert!(matches!(result, Ok(7)));
@@ -401,6 +636,7 @@ mod tests {
                 *calls += 1;
                 Ok(())
             },
+            CliFailure::Session,
             |_| false,
         );
         assert!(matches!(
@@ -455,20 +691,26 @@ mod tests {
             let mut store = FileSessionStore::new(directory.path().to_owned());
             let session = StoredSession::bearer(
                 neco_atproto_core::Did::new("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-                url::Url::parse(&endpoint).unwrap(),
+                neco_atproto::HttpUrl::parse(&endpoint).unwrap(),
                 "old-access".into(),
                 Some("old-refresh".into()),
             )
             .unwrap();
             store
-                .save(&session.store_key(), &session.encode().unwrap())
+                .replace_active(SessionRevision::ABSENT, Occupant::Session(session))
                 .unwrap();
             let result = with_session_context(
                 &mut store,
                 "session-context-test",
                 OAuthNetwork::Development,
                 RouteRole::PdsAccount,
-                |context, _| Ok(sdk::get_session(&Client::new()?, context)?.output),
+                |context, _| {
+                    Ok(
+                        sdk::get_session(&Client::new().map_err(CliFailure::Sdk)?, context)
+                            .map_err(CliFailure::Sdk)?
+                            .output,
+                    )
+                },
             );
             assert_eq!(result.is_ok(), retry_succeeds, "{result:?}");
             if let Err(failure) = result {
@@ -487,10 +729,104 @@ mod tests {
             assert!(requests[2]
                 .to_ascii_lowercase()
                 .contains("authorization: bearer new-access\r\n"));
-            let bytes = store.load_active().unwrap().unwrap();
-            let saved: serde_json::Value = serde_json::from_slice(bytes.as_bytes()).unwrap();
-            assert_eq!(saved["credential"]["access"], "new-access");
-            assert_eq!(saved["credential"]["refresh"], "new-refresh");
+            let raw = std::fs::read(store.active_path()).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(saved["session"]["credential"]["access"], "new-access");
+            assert_eq!(
+                saved["session"]["credential"]["refresh"]["token"],
+                "new-refresh"
+            );
         }
+    }
+
+    #[test]
+    fn consumed_before_send() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = FileSessionStore::new(directory.path().to_owned());
+        let active_path = store.active_path();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let session = StoredSession::bearer(
+            neco_atproto_core::Did::new("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+            neco_atproto::HttpUrl::parse(&endpoint).unwrap(),
+            "old-access".into(),
+            Some("old-refresh".into()),
+        )
+        .unwrap();
+        store
+            .replace_active(SessionRevision::ABSENT, Occupant::Session(session))
+            .unwrap();
+
+        let observed_state = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _req = read_request(&mut stream);
+            let on_disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&active_path).unwrap()).unwrap();
+            let state = on_disk["session"]["credential"]["refresh"]["state"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let body = r#"{"did":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa","handle":"account.test","accessJwt":"new-access","refreshJwt":"new-refresh"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            state
+        });
+
+        refresh(&mut store, "test", OAuthNetwork::Development).unwrap();
+        assert_eq!(observed_state.join().unwrap(), "Consumed");
+        let after = store
+            .active_session("test", OAuthNetwork::Development)
+            .unwrap();
+        assert!(matches!(
+            after.value.refresh_state(),
+            RefreshState::Available(_)
+        ));
+    }
+
+    #[test]
+    fn failed_send_after_consume_keeps_consumed() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = FileSessionStore::new(directory.path().to_owned());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let session = StoredSession::bearer(
+            neco_atproto_core::Did::new("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+            neco_atproto::HttpUrl::parse(&endpoint).unwrap(),
+            "old-access".into(),
+            Some("old-refresh".into()),
+        )
+        .unwrap();
+        let r0 = store
+            .replace_active(SessionRevision::ABSENT, Occupant::Session(session))
+            .unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _req = read_request(&mut stream);
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        });
+
+        let err = refresh(&mut store, "test", OAuthNetwork::Development).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.kind(), Some(CliSessionFailureKind::Transport));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let after = store
+            .active_session("test", OAuthNetwork::Development)
+            .unwrap();
+        assert_eq!(after.revision, r0.next().unwrap());
+        assert_eq!(after.value.refresh_state(), &RefreshState::Consumed);
+
+        let err2 = refresh(&mut store, "test", OAuthNetwork::Development).unwrap_err();
+        assert_eq!(err2.kind(), Some(CliSessionFailureKind::RefreshConsumed));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

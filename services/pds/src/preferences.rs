@@ -4,150 +4,140 @@ use neco_atproto_server_core::context::ServerFailure;
 use neco_atproto_server_core::json::JsonValueExt;
 use necoherence::exact_json::JsonValue;
 
-use crate::repository_store::RepositoryStore;
+use crate::persistent_state::PersistenceFailure;
+use crate::storage_ports::TABLE_ACCOUNT_PREFERENCES;
+use crate::store_adapter::PdsStoreAdapter;
+use crate::write_transaction::session::decide_put_preferences;
+use crate::write_transaction::{Operation, TransactionTarget, TransactionView};
 
-pub(crate) struct PreferenceStore {
-    repository: RepositoryStore,
-}
-
-fn internal(message: &'static str) -> PdsContextError {
-    PdsContextError::Internal(ServerFailure::new(message))
-}
-
-fn in_namespace(value: &JsonValue) -> bool {
+pub(crate) fn in_namespace(value: &JsonValue) -> bool {
     value
         .get("$type")
         .and_then(JsonValue::as_str)
         .is_some_and(|name| name == "app.bsky" || name.starts_with("app.bsky."))
 }
 
-impl PreferenceStore {
-    pub(crate) fn new(repository: RepositoryStore) -> Self {
-        Self { repository }
-    }
+pub(crate) fn is_declared_age_pref(value: &JsonValue) -> bool {
+    value.get("$type").and_then(JsonValue::as_str) == Some("app.bsky.actor.defs#declaredAgePref")
+}
 
-    fn load(&self, did: &Did) -> Result<Vec<JsonValue>, PdsContextError> {
-        let persistent = self.repository.persistent().map_err(|cause| {
-            PdsContextError::Internal(
-                ServerFailure::new("preferences state lock failed").with_source(cause),
+pub(crate) fn load_from_view(
+    view: &TransactionView<'_>,
+    did: &str,
+) -> Result<Vec<JsonValue>, PersistenceFailure> {
+    let Some(bytes) = view.get_kv(TABLE_ACCOUNT_PREFERENCES, did)? else {
+        return Ok(Vec::new());
+    };
+    let value: JsonValue = crate::contracts::parse_exact_json_bytes(&bytes)
+        .map_err(|err| PersistenceFailure::decode_with_source("decode preferences", did, err))?;
+    value
+        .get("preferences")
+        .and_then(JsonValue::as_array)
+        .map(<[JsonValue]>::to_vec)
+        .ok_or_else(|| {
+            PersistenceFailure::decode(
+                "decode preferences",
+                did,
+                "stored preferences must be an array",
             )
-        })?;
-        let Some(bytes) = persistent.get_preferences(did.as_str()).map_err(|cause| {
-            PdsContextError::Internal(
-                ServerFailure::new("preferences loading failed").with_source(cause),
-            )
-        })?
-        else {
-            return Ok(Vec::new());
-        };
-        let value: JsonValue =
-            crate::contracts::parse_exact_json_bytes(&bytes).map_err(|cause| {
-                PdsContextError::Internal(
-                    ServerFailure::new("preferences decoding failed").with_source(cause),
-                )
-            })?;
-        value
-            .get("preferences")
-            .and_then(JsonValue::as_array)
-            .map(<[JsonValue]>::to_vec)
-            .ok_or_else(|| internal("stored preferences must be an array"))
-    }
+        })
+}
 
-    pub(crate) fn put(&mut self, did: &Did, preferences: JsonValue) -> Result<(), PdsContextError> {
-        let values = preferences.as_array().ok_or_else(|| {
-            PdsContextError::InvalidRequest(ServerFailure::new("preferences must be an array"))
-        })?;
-        for value in values {
-            if value.get("$type").and_then(JsonValue::as_str).is_none() {
-                return Err(PdsContextError::InvalidRequest(ServerFailure::new(
-                    "Preference is missing a $type",
-                )));
-            }
-            if !in_namespace(value) {
-                return Err(PdsContextError::InvalidRequest(ServerFailure::new(
-                    "Some preferences are not in the app.bsky namespace",
-                )));
-            }
-        }
-        let mut next = self.load(did)?;
-        next.retain(|value| !in_namespace(value));
-        next.extend(
-            values
-                .iter()
-                .filter(|value| {
-                    value.get("$type").and_then(JsonValue::as_str)
-                        != Some("app.bsky.actor.defs#declaredAgePref")
-                })
-                .cloned(),
-        );
-        let bytes = serde_json::to_vec(&JsonValue::Obj(vec![(
-            "preferences".into(),
-            JsonValue::Arr(next),
-        )]))
+fn load(store: &PdsStoreAdapter, did: &Did) -> Result<Vec<JsonValue>, PdsContextError> {
+    store
+        .read(|view| load_from_view(view, did.as_str()))
         .map_err(|cause| {
             PdsContextError::Internal(
-                ServerFailure::new("preferences encoding failed").with_source(cause),
+                ServerFailure::new("load", "preferences state lock failed").with_source(cause),
             )
-        })?;
-        let persistent = self.repository.persistent().map_err(|cause| {
+        })?
+        .map_err(|cause| {
             PdsContextError::Internal(
-                ServerFailure::new("preferences state lock failed").with_source(cause),
+                ServerFailure::new("load", "preferences loading failed").with_source(cause),
+            )
+        })
+}
+
+pub(crate) fn put(
+    store: &PdsStoreAdapter,
+    did: &Did,
+    preferences: JsonValue,
+) -> Result<(), PdsContextError> {
+    let values = preferences.as_array().ok_or_else(|| {
+        PdsContextError::InvalidRequest(ServerFailure::new("put", "preferences must be an array"))
+    })?;
+    for value in values {
+        if value.get("$type").and_then(JsonValue::as_str).is_none() {
+            return Err(PdsContextError::InvalidRequest(ServerFailure::new(
+                "put",
+                "Preference is missing a $type",
+            )));
+        }
+        if !in_namespace(value) {
+            return Err(PdsContextError::InvalidRequest(ServerFailure::new(
+                "put",
+                "Some preferences are not in the app.bsky namespace",
+            )));
+        }
+    }
+    store
+        .transact(
+            Operation::Preferences,
+            TransactionTarget::Account(did.clone()),
+            |view| decide_put_preferences(view, did.as_str(), values),
+        )
+        .map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("put", "preferences persistence failed").with_source(cause),
             )
         })?;
-        persistent
-            .put_preferences(did.as_str(), &bytes)
-            .map_err(|cause| {
-                PdsContextError::Internal(
-                    ServerFailure::new("preferences persistence failed").with_source(cause),
-                )
-            })
-    }
+    Ok(())
+}
 
-    pub(crate) fn get(&self, did: &Did) -> Result<JsonValue, PdsContextError> {
-        let mut values: Vec<_> = self.load(did)?.into_iter().filter(in_namespace).collect();
-        let birth_date = values
-            .iter()
-            .find(|value| {
-                value.get("$type").and_then(JsonValue::as_str)
-                    == Some("app.bsky.actor.defs#personalDetailsPref")
-            })
-            .and_then(|value| value.get("birthDate"))
-            .and_then(JsonValue::as_str);
-        if let Some(birth_date) = birth_date.filter(|date| !date.is_empty()) {
-            let today = neco_atproto_sync::producer::sequence_time().map_err(|cause| {
-                PdsContextError::Internal(
-                    ServerFailure::new("preferences age clock failed").with_source(cause),
-                )
-            })?;
-            let age = calendar_date(birth_date)
-                .zip(calendar_date(&today))
-                .map(|(birth, today)| {
-                    today.0 - birth.0 - i32::from((today.1, today.2) < (birth.1, birth.2))
-                });
-            values.push(JsonValue::Obj(vec![
-                (
-                    "$type".into(),
-                    JsonValue::Str("app.bsky.actor.defs#declaredAgePref".into()),
-                ),
-                (
-                    "isOverAge13".into(),
-                    JsonValue::Bool(age.is_some_and(|age| age >= 13)),
-                ),
-                (
-                    "isOverAge16".into(),
-                    JsonValue::Bool(age.is_some_and(|age| age >= 16)),
-                ),
-                (
-                    "isOverAge18".into(),
-                    JsonValue::Bool(age.is_some_and(|age| age >= 18)),
-                ),
-            ]));
-        }
-        Ok(JsonValue::Obj(vec![(
-            "preferences".into(),
-            JsonValue::Arr(values),
-        )]))
+pub(crate) fn get(store: &PdsStoreAdapter, did: &Did) -> Result<JsonValue, PdsContextError> {
+    let mut values: Vec<_> = load(store, did)?.into_iter().filter(in_namespace).collect();
+    let birth_date = values
+        .iter()
+        .find(|value| {
+            value.get("$type").and_then(JsonValue::as_str)
+                == Some("app.bsky.actor.defs#personalDetailsPref")
+        })
+        .and_then(|value| value.get("birthDate"))
+        .and_then(JsonValue::as_str);
+    if let Some(birth_date) = birth_date.filter(|date| !date.is_empty()) {
+        let today = neco_atproto_sync::producer::sequence_time().map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("get", "preferences age clock failed").with_source(cause),
+            )
+        })?;
+        let age = calendar_date(birth_date)
+            .zip(calendar_date(&today))
+            .map(|(birth, today)| {
+                today.0 - birth.0 - i32::from((today.1, today.2) < (birth.1, birth.2))
+            });
+        values.push(JsonValue::Obj(vec![
+            (
+                "$type".into(),
+                JsonValue::Str("app.bsky.actor.defs#declaredAgePref".into()),
+            ),
+            (
+                "isOverAge13".into(),
+                JsonValue::Bool(age.is_some_and(|age| age >= 13)),
+            ),
+            (
+                "isOverAge16".into(),
+                JsonValue::Bool(age.is_some_and(|age| age >= 16)),
+            ),
+            (
+                "isOverAge18".into(),
+                JsonValue::Bool(age.is_some_and(|age| age >= 18)),
+            ),
+        ]));
     }
+    Ok(JsonValue::Obj(vec![(
+        "preferences".into(),
+        JsonValue::Arr(values),
+    )]))
 }
 
 fn calendar_date(value: &str) -> Option<(i32, u32, u32)> {
@@ -162,12 +152,12 @@ fn calendar_date(value: &str) -> Option<(i32, u32, u32)> {
         Some(index) => {
             let hours: i32 = value.get(index + 1..index + 3)?.parse().ok()?;
             let minutes: i32 = value.get(index + 4..index + 6)?.parse().ok()?;
-            (hours * 60 + minutes)
-                * if value.as_bytes()[index] == b'+' {
-                    1
-                } else {
-                    -1
-                }
+            let sign = if value.as_bytes().get(index).copied() == Some(b'+') {
+                1
+            } else {
+                -1
+            };
+            (hours * 60 + minutes) * sign
         }
         None => 0,
     };

@@ -2,7 +2,7 @@ mod support;
 
 use neco_atproto::{
     credentials::StoredSession, Client, ExecutionContext, ExecutionEvidence, InputBody,
-    OperationInput, OperationSelection, RouteRole, RouteSelection, SdkCause, SessionTokenPurpose,
+    OperationInput, OperationSelection, RouteRole, RouteSelection, SdkCause,
 };
 use necoherence::network_effect::AttemptDisposition;
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ fn unauthorized_bearer_response_preserves_failure_without_automatic_resend() {
     let client = Client::new().unwrap();
     let credentials = StoredSession::bearer(
         neco_atproto_core::Did::new("did:plc:self").unwrap(),
-        "https://pds.example".parse().unwrap(),
+        neco_atproto::HttpUrl::parse("https://pds.example").unwrap(),
         "stale-access".into(),
         Some("refresh-token".into()),
     )
@@ -30,7 +30,6 @@ fn unauthorized_bearer_response_preserves_failure_without_automatic_resend() {
         RouteSelection::new("https://pds.example", RouteRole::PdsAccountGateway).unwrap(),
         &mut executor,
         &credentials,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let result = client.execute(

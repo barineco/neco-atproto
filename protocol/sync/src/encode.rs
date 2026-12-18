@@ -220,8 +220,7 @@ fn encode_tid(tid: &Tid) -> CborValue {
 /// `Cid` を DAG-CBOR タグ 42 表現に変換する。先頭バイトは multibase
 /// identity の慣例で、`decode_cid_value` がこの prefix を厳密に要求する。
 fn encode_cid(cid: &Cid) -> Result<CborValue, SyncError> {
-    let parsed = neco_cid::Cid::from_multibase(cid.as_str())
-        .map_err(|_| SyncError::Encode("invalid cid multibase string"))?;
+    let parsed = neco_cid::Cid::from_multibase(cid.as_str()).map_err(SyncError::EncodeCid)?;
     let raw = parsed.to_bytes();
     let mut tagged = Vec::with_capacity(1 + raw.len());
     tagged.push(0x00);

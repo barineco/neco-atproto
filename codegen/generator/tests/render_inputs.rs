@@ -150,10 +150,9 @@ fn admission_rejects_individual_embedded_library_and_entrypoint_mutations() {
     altered.entrypoints[0].identity = "different".into();
     assert!(admission::admit_signature_generation(&expected, altered).is_err());
     let mut altered = exchange;
-    altered.composition = Some(serde_json::json!({
-        "problem": {},
-        "derivation": {},
-    }));
+    altered.composition = Some(
+        necoherence::exact_json::parse_json_text(r#"{"problem":{},"derivation":{}}"#).unwrap(),
+    );
     assert!(admission::admit_signature_generation(&expected, altered).is_err());
 }
 

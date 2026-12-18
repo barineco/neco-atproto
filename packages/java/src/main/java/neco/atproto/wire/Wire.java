@@ -10,20 +10,51 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.io.IOException;
 import neco.atproto.adapter.Adapter;
+import neco.atproto.lexicon.Lexicon;
 import necoherence.semantic.SemanticValues;
 import necoherence.semantic.SemanticValues.*;
 
 public final class Wire {
     private Wire() {}
 
+    public sealed interface DecodeCause permits
+            DecodeCause.ContentTypeMismatch,
+            DecodeCause.InvalidUtf8,
+            DecodeCause.JsonSyntax,
+            DecodeCause.SchemaRejection,
+            DecodeCause.WireProtocolFailure,
+            DecodeCause.CodecUnavailable,
+            DecodeCause.UnexpectedBody {
+        record ContentTypeMismatch(String expected, String actual) implements DecodeCause {}
+        record InvalidUtf8(CharacterCodingException cause) implements DecodeCause {}
+        record JsonSyntax(IOException cause) implements DecodeCause {}
+        record SchemaRejection(ValueRejection cause) implements DecodeCause {}
+        record WireProtocolFailure(necoherence.semantic.WireFailure.WireException cause) implements DecodeCause {}
+        record CodecUnavailable(Adapter.CodecLookup lookup) implements DecodeCause {}
+        record UnexpectedBody(int byteLength) implements DecodeCause {}
+    }
+
+    public record ResponseShape(String operation, String kind, DecodeCause source) {}
+
+    @FunctionalInterface
+    public interface WireValueDecoder<T> {
+        T decode(Lexicon.Runtime runtime, WireValue value) throws ValueRejection;
+    }
+
     public sealed interface Result<T> permits Success, Failure {}
     public record Success<T>(T value) implements Result<T> {}
     public record Failure<T>(String operation, String phase, List<String> path, String condition,
-                             ValueRejection generatedFailure, Throwable cause, Adapter.CodecLookup codecLookup) implements Result<T> {
+                             ValueRejection generatedFailure, Throwable cause, Adapter.CodecLookup codecLookup,
+                             ResponseShape responseShape) implements Result<T> {
         public Failure { path = List.copyOf(path); }
+        public Failure(String operation, String phase, List<String> path, String condition,
+                       ValueRejection generatedFailure, Throwable cause, Adapter.CodecLookup codecLookup) {
+            this(operation, phase, path, condition, generatedFailure, cause, codecLookup, null);
+        }
     }
     public sealed interface Body permits EmptyBody, JsonBody, BytesBody {}
     public record EmptyBody() implements Body {}
@@ -51,15 +82,26 @@ public final class Wire {
     public static Result<Operation> operation(String identity) {
         Optional<Adapter.Operation> declaration = Adapter.operation(identity);
         Optional<Adapter.Subscription> subscription = Adapter.subscription(identity);
-        if (declaration.isEmpty() && subscription.isEmpty())
+        OperationKind kind;
+        if (declaration.isPresent()) {
+            kind = new OperationDecl(declaration.get());
+        } else if (subscription.isPresent()) {
+            kind = new SubscriptionDecl(subscription.get());
+        } else {
             return new Failure<>(identity, "operation", List.of(), "unknown_operation", null, null, null);
-        Operation operation = new Operation(identity, declaration, subscription);
+        }
+        Operation operation = new Operation(identity, kind);
         List<String> typeIds = new ArrayList<>(List.of(operation.paramsTypeId()));
         operation.input().ifPresent(body -> typeIds.add(body.typeId()));
         operation.output().ifPresent(body -> typeIds.add(body.typeId()));
-        subscription.ifPresent(body -> typeIds.add(body.message().typeId()));
+        operation.subscription().ifPresent(body -> typeIds.add(body.message().typeId()));
         try {
-            for (String typeId : typeIds) codec(typeId);
+            for (String typeId : typeIds) {
+                codec(typeId);
+                if (Adapter.type_descriptor(typeId).isEmpty()) {
+                    return new Failure<>(identity, "operation", List.of(), "UnknownType", null, null, new Adapter.UnknownType(typeId));
+                }
+            }
             return new Success<>(operation);
         } catch (CodecMissing missing) { return missing.failure(identity, "operation"); }
     }
@@ -77,27 +119,67 @@ public final class Wire {
         catch (ClassCastException rejected) { return new Failure<>(typeId, "encode", List.of(), "type", null, rejected, null); }
     }
 
+    private sealed interface OperationKind permits OperationDecl, SubscriptionDecl {}
+    private record OperationDecl(Adapter.Operation operation) implements OperationKind {}
+    private record SubscriptionDecl(Adapter.Subscription subscription) implements OperationKind {}
+
     public static final class Operation {
         private final String identity;
-        private final Optional<Adapter.Operation> declaration;
-        private final Optional<Adapter.Subscription> subscription;
+        private final OperationKind kind;
 
-        private Operation(String identity, Optional<Adapter.Operation> declaration, Optional<Adapter.Subscription> subscription) {
+        private Operation(String identity, OperationKind kind) {
             this.identity = identity;
-            this.declaration = declaration;
-            this.subscription = subscription;
+            this.kind = kind;
         }
 
-        public Optional<Adapter.Operation> declaration() { return declaration; }
-        public Optional<Adapter.Subscription> subscription() { return subscription; }
-        public String paramsTypeId() { return declaration.map(Adapter.Operation::params).orElseGet(() -> subscription.orElseThrow().params()); }
-        public Optional<Adapter.Body> input() { return declaration.map(Adapter.Operation::input); }
-        public Optional<Adapter.Body> output() { return declaration.map(Adapter.Operation::output); }
-        public Adapter.AuthBasis authBasis() { return declaration.map(Adapter.Operation::authBasis).orElseGet(() -> subscription.orElseThrow().authBasis()); }
-        public WireValue source() { return declaration.map(Adapter.Operation::source).orElseGet(() -> subscription.orElseThrow().source()); }
-        public List<WireValue> declaredErrors() { return declaration.map(Adapter.Operation::declaredErrors).orElseGet(() -> subscription.orElseThrow().declaredErrors()); }
-        public String method() { return declaration.map(Adapter.Operation::method).orElseGet(() -> subscription.orElseThrow().method()); }
-        public String path() { return declaration.map(Adapter.Operation::path).orElseGet(() -> subscription.orElseThrow().path()); }
+        public Optional<Adapter.Operation> declaration() {
+            return kind instanceof OperationDecl decl ? Optional.of(decl.operation()) : Optional.empty();
+        }
+        public Optional<Adapter.Subscription> subscription() {
+            return kind instanceof SubscriptionDecl sub ? Optional.of(sub.subscription()) : Optional.empty();
+        }
+        public String paramsTypeId() {
+            return switch (kind) {
+                case OperationDecl decl -> decl.operation().params();
+                case SubscriptionDecl sub -> sub.subscription().params();
+            };
+        }
+        public Optional<Adapter.Body> input() {
+            return kind instanceof OperationDecl decl ? Optional.of(decl.operation().input()) : Optional.empty();
+        }
+        public Optional<Adapter.Body> output() {
+            return kind instanceof OperationDecl decl ? Optional.of(decl.operation().output()) : Optional.empty();
+        }
+        public Adapter.AuthBasis authBasis() {
+            return switch (kind) {
+                case OperationDecl decl -> decl.operation().authBasis();
+                case SubscriptionDecl sub -> sub.subscription().authBasis();
+            };
+        }
+        public WireValue source() {
+            return switch (kind) {
+                case OperationDecl decl -> decl.operation().source();
+                case SubscriptionDecl sub -> sub.subscription().source();
+            };
+        }
+        public List<WireValue> declaredErrors() {
+            return switch (kind) {
+                case OperationDecl decl -> decl.operation().declaredErrors();
+                case SubscriptionDecl sub -> sub.subscription().declaredErrors();
+            };
+        }
+        public String method() {
+            return switch (kind) {
+                case OperationDecl decl -> decl.operation().method();
+                case SubscriptionDecl sub -> sub.subscription().method();
+            };
+        }
+        public String path() {
+            return switch (kind) {
+                case OperationDecl decl -> decl.operation().path();
+                case SubscriptionDecl sub -> sub.subscription().path();
+            };
+        }
 
         public Result<Object> decodeParameters(String json) {
             try {
@@ -108,8 +190,8 @@ public final class Wire {
         }
 
         public Result<Object> decodeInput(String json) {
-            if (input().isEmpty()) return new Success<>(Unit.VALUE);
-            return decodeBody(input().orElseThrow(), "input", json);
+            if (!(kind instanceof OperationDecl decl)) return new Success<>(Unit.VALUE);
+            return decodeBody(decl.operation().input(), "input", json);
         }
 
         public Result<Request> request(Object parameters, Object input, String contentType) {
@@ -137,19 +219,19 @@ public final class Wire {
         }
 
         private Result<Request> requestBody(String query, Object input, String contentType) {
-            if (input().isEmpty()) return new Success<>(new Request(method(), path(), query, null, null, new EmptyBody()));
-            Adapter.Body spec = input().orElseThrow();
+            if (!(kind instanceof OperationDecl decl)) return new Success<>(new Request(method(), path(), query, null, null, new EmptyBody()));
+            Adapter.Body spec = decl.operation().input();
             try {
                 Adapter.ValueCodec codec = codec(spec.typeId());
-                String kind = codec.descriptor().kind();
-                if (kind.equals("Unit")) return new Success<>(new Request(method(), path(), query, null, null, new EmptyBody()));
+                String bodyKind = codec.descriptor().kind();
+                if (bodyKind.equals("Unit")) return new Success<>(new Request(method(), path(), query, null, null, new EmptyBody()));
                 String encoding = spec.encoding().orElse(null);
                 String chosen = contentType == null && encoding != null && !encoding.contains("*") ? encoding : contentType;
                 if (chosen == null || encoding != null && encoding.contains("*") && chosen.split(";", 2)[0].contains("*"))
                     return failed("input", "content-type-required", null);
                 if (!mimeMatches(encoding, chosen)) return failed("input", "content-type-mismatch", null);
                 String encoded = codec.encode(input);
-                if (kind.equals("RawBody")) {
+                if (bodyKind.equals("RawBody")) {
                     Bytes body = (Bytes) input;
                     return new Success<>(new Request(method(), path(), query, encoding, chosen, new BytesBody(body.value())));
                 }
@@ -159,21 +241,93 @@ public final class Wire {
             catch (ClassCastException rejected) { return failed("input", "type", rejected); }
         }
 
-        public Result<Object> decodeOutput(byte[] bytes) {
-            if (output().isEmpty()) return new Success<>(Unit.VALUE);
-            Adapter.Body body = output().orElseThrow();
+        public Result<Object> decodeOutput(String contentType, byte[] bytes) {
+            return decodeOutputInternal(contentType, bytes, null);
+        }
+
+        public <T> Result<T> decodeOutput(String contentType, byte[] bytes, WireValueDecoder<T> decoder) {
+            return decodeOutputInternal(contentType, bytes, Objects.requireNonNull(decoder, "decoder"));
+        }
+
+        @SuppressWarnings("unchecked")
+        private <T> Result<T> decodeOutputInternal(String contentType, byte[] bytes, WireValueDecoder<T> decoder) {
+            if (!(kind instanceof OperationDecl decl)) {
+                return responseShapeFailure("output", List.of(), "subscription_output",
+                        new ResponseShape(identity, "schema", new DecodeCause.UnexpectedBody(bytes.length)), null, null);
+            }
+            Adapter.Body body = decl.operation().output();
+            Adapter.ValueCodec valueCodec;
             try {
-                Adapter.ValueCodec codec = codec(body.typeId());
-                if (codec.descriptor().kind().equals("Unit")) return new Success<>(codec.decode("null"));
-                if (codec.descriptor().kind().equals("RawBody")) {
-                    Bytes raw = new Bytes(bytes);
-                    codec.encode(raw);
-                    return new Success<>(raw);
+                valueCodec = codec(body.typeId());
+            } catch (CodecMissing missing) {
+                return new Failure<>(identity, "output", List.of(),
+                        missing.lookup instanceof Adapter.NonCodec ? "NonCodec" : "UnknownType",
+                        null, missing, missing.lookup,
+                        new ResponseShape(identity, "schema", new DecodeCause.CodecUnavailable(missing.lookup)));
+            }
+            String outputKind = valueCodec.descriptor().kind();
+            if (outputKind.equals("Unit")) {
+                if (bytes.length != 0) {
+                    return responseShapeFailure("output", List.of(), "unexpected_body",
+                            new ResponseShape(identity, "schema", new DecodeCause.UnexpectedBody(bytes.length)), null, null);
                 }
-                return new Success<>(codec.decode(utf8(bytes)));
-            } catch (CodecMissing missing) { return missing.failure(identity, "output"); }
-            catch (ValueRejection rejected) { return rejected("output", rejected); }
-            catch (CharacterCodingException rejected) { return failed("output", "invalid_utf8", rejected); }
+                if (decoder != null) {
+                    return responseShapeFailure("output", List.of(), "expected_json",
+                            new ResponseShape(identity, "schema", new DecodeCause.UnexpectedBody(0)), null, null);
+                }
+                return new Success<>((T) Unit.VALUE);
+            }
+            if (outputKind.equals("RawBody")) {
+                String expected = body.encoding().orElse("");
+                if (contentType == null || !mimeMatches(expected, contentType)) {
+                    return responseShapeFailure("output", List.of(), "content_type",
+                            new ResponseShape(identity, "content_type", new DecodeCause.ContentTypeMismatch(expected, contentType)), null, null);
+                }
+                if (decoder != null) {
+                    return responseShapeFailure("output", List.of(), "expected_json",
+                            new ResponseShape(identity, "schema", new DecodeCause.UnexpectedBody(bytes.length)), null, null);
+                }
+                return new Success<>((T) new Bytes(bytes));
+            }
+            if (body.encoding().filter("application/json"::equals).isEmpty()) {
+                return responseShapeFailure("output", List.of(), "encoding",
+                        new ResponseShape(identity, "schema", new DecodeCause.UnexpectedBody(bytes.length)), null, null);
+            }
+            if (contentType == null || !jsonContentTypeMatches(contentType)) {
+                return responseShapeFailure("output", List.of(), "content_type",
+                        new ResponseShape(identity, "content_type", new DecodeCause.ContentTypeMismatch("application/json", contentType)), null, null);
+            }
+            String text;
+            try {
+                text = utf8(bytes);
+            } catch (CharacterCodingException rejected) {
+                return responseShapeFailure("output", List.of(), "utf8",
+                        new ResponseShape(identity, "utf8", new DecodeCause.InvalidUtf8(rejected)), null, rejected);
+            }
+            WireValue wireValue;
+            try {
+                wireValue = Json.parse(text);
+            } catch (IOException rejected) {
+                return responseShapeFailure("output", List.of(), "syntax",
+                        new ResponseShape(identity, "syntax", new DecodeCause.JsonSyntax(rejected)), null, rejected);
+            } catch (necoherence.semantic.WireFailure.WireException rejected) {
+                return responseShapeFailure("output", List.of(), "syntax",
+                        new ResponseShape(identity, "syntax", new DecodeCause.WireProtocolFailure(rejected)), null, rejected);
+            }
+            try {
+                if (decoder != null) {
+                    return new Success<>(decoder.decode(Adapter.LEXICON_RUNTIME, wireValue));
+                }
+                Adapter.LEXICON_RUNTIME.validateValue(body.typeId(), wireValue);
+                return new Success<>((T) wireValue);
+            } catch (ValueRejection rejected) {
+                return responseShapeFailure("output", ValuePath.components(rejected.path()),
+                        SemanticValues.valueConditionTag(rejected.condition()),
+                        new ResponseShape(identity, "schema", new DecodeCause.SchemaRejection(rejected)), rejected, rejected);
+            } catch (necoherence.semantic.WireFailure.WireException rejected) {
+                return responseShapeFailure("output", List.of(), "syntax",
+                        new ResponseShape(identity, "syntax", new DecodeCause.WireProtocolFailure(rejected)), null, rejected);
+            }
         }
 
         public ErrorValue decodeError(int status, String contentType, byte[] bytes) {
@@ -221,6 +375,15 @@ public final class Wire {
         private <T> Failure<T> failed(String phase, String condition, Throwable cause) {
             return new Failure<>(identity, phase, List.of(), condition, null, cause, null);
         }
+        private <T> Failure<T> responseShapeFailure(
+                String phase,
+                List<String> path,
+                String condition,
+                ResponseShape shape,
+                ValueRejection generatedFailure,
+                Throwable cause) {
+            return new Failure<>(identity, phase, path, condition, generatedFailure, cause, null, shape);
+        }
 
         public OperationValue value() {
             List<Adapter.Origin> provenance = new ArrayList<>();
@@ -238,19 +401,25 @@ public final class Wire {
             });
             Optional<Adapter.Body> valueOutput = output().filter(body -> !unit(body.typeId()));
             valueOutput.ifPresent(body -> phases.add("output"));
-            subscription.ifPresent(body -> phases.add("message"));
+            subscription().ifPresent(body -> phases.add("message"));
             if (!declaredErrors().isEmpty()) phases.add("errors");
-            String outputIdentity = subscription.map(item -> item.message().typeId()).orElseGet(() -> valueOutput.map(Adapter.Body::typeId).orElse(null));
-            String effect = subscription.isPresent() ? "S-FRAME" : declaration.orElseThrow().kind().equals("query")
-                    ? output().flatMap(Adapter.Body::encoding).orElse("").equals("application/json") ? "Q-JSON" : "Q-BINARY"
-                    : input().flatMap(Adapter.Body::encoding).filter(encoding -> !encoding.equals("application/json")).isPresent() ? "P-BINARY" : "P-JSON";
+            String outputIdentity = switch (kind) {
+                case SubscriptionDecl sub -> sub.subscription().message().typeId();
+                case OperationDecl ignored -> valueOutput.map(Adapter.Body::typeId).orElse(null);
+            };
+            String effect = switch (kind) {
+                case SubscriptionDecl ignored -> "S-FRAME";
+                case OperationDecl decl -> decl.operation().kind().equals("query")
+                        ? output().flatMap(Adapter.Body::encoding).orElse("").equals("application/json") ? "Q-JSON" : "Q-BINARY"
+                        : input().flatMap(Adapter.Body::encoding).filter(encoding -> !encoding.equals("application/json")).isPresent() ? "P-BINARY" : "P-JSON";
+            };
             return new OperationValue(identity, Adapter.string(Adapter.field(source(), "source"), "revision"), effect,
                     provenance, inputs, outputIdentity, phases, authBasis().status());
         }
     }
 
     private static boolean unit(String typeId) {
-        return Adapter.type_descriptor(typeId).orElseThrow().kind().equals("Unit");
+        return Adapter.type_descriptor(typeId).map(descriptor -> descriptor.kind().equals("Unit")).orElse(false);
     }
 
     private static Adapter.ValueCodec codec(String typeId) throws CodecMissing {
@@ -275,12 +444,40 @@ public final class Wire {
         return out.toString();
     }
     private static boolean mimeMatches(String encoding, String contentType) {
-        if (encoding == null) return false;
+        if (encoding == null || contentType == null) return false;
         String[] expected = encoding.toLowerCase(java.util.Locale.ROOT).split("/", -1);
         String[] actual = contentType.split(";", 2)[0].trim().toLowerCase(java.util.Locale.ROOT).split("/", -1);
         return expected.length == 2 && actual.length == 2 && !actual[0].isEmpty() && !actual[1].isEmpty()
+                && !actual[0].contains("*") && !actual[1].contains("*")
                 && (expected[0].equals("*") || expected[0].equals(actual[0]))
                 && (expected[1].equals("*") || expected[1].equals(actual[1]));
+    }
+    private static boolean jsonContentTypeMatches(String contentType) {
+        if (contentType == null) return false;
+        String[] parts = contentType.split(";", -1);
+        if (parts.length == 0 || !parts[0].trim().equalsIgnoreCase("application/json")) {
+            return false;
+        }
+        for (int i = 1; i < parts.length; i++) {
+            String param = parts[i].trim();
+            if (param.isEmpty()) continue;
+            int eq = param.indexOf('=');
+            if (eq >= 0) {
+                String name = param.substring(0, eq).trim();
+                if (name.equalsIgnoreCase("charset")) {
+                    String val = param.substring(eq + 1).trim();
+                    if (val.length() >= 2 && val.startsWith("\"") && val.endsWith("\"")) {
+                        val = val.substring(1, val.length() - 1);
+                    }
+                    if (!val.equalsIgnoreCase("utf-8")) {
+                        return false;
+                    }
+                }
+            } else if (param.equalsIgnoreCase("charset")) {
+                return false;
+            }
+        }
+        return true;
     }
     private static void pair(StringBuilder out, String name, WireValue value) {
         if (out.length() > 0) out.append('&');

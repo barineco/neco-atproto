@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import base64
+from necoherence.signature_values import base64_encode
 import pytest
 
-from neco_atproto import goals
+from neco_atproto import adapter, goals
 
 
 def test_goal_catalog_lists_all_64_goals_and_66_recipes() -> None:
@@ -115,7 +115,12 @@ def test_four_site_video_upload_status_goal_executes_end_to_end() -> None:
                 "lxm": "app.bsky.video.uploadVideo",
                 "exp": 1700000000,
             },
-            "upload.input": {"$bytes": base64.b64encode(b"video-bytes").decode("ascii")},
+            "upload.input": {
+                "$bytes": base64_encode(
+                    adapter._VALUE_CONTEXT.profile["bytes_policy"],
+                    b"video-bytes",
+                )
+            },
         },
         dispatch,
     )

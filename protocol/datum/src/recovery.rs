@@ -37,7 +37,7 @@ impl<P: ParityStore> RecoveringBlockStore<P> {
                 }))
             }
             Ok(_) | Err(BlockStoreError::Content { .. }) => {}
-            Err(cause) => return Err(cause.into()),
+            Err(cause) => return Err(DatumError::block_store_cause(cause)),
         }
         let Some(bytes) = self.recover_block(cid)? else {
             return Ok(None);
@@ -45,7 +45,8 @@ impl<P: ParityStore> RecoveringBlockStore<P> {
         neco_atproto_repo::cid_bridge::verify_block(cid, &bytes).map_err(DatumError::CidBridge)?;
         self.inner
             .borrow_mut()
-            .write_block(cid.clone(), bytes.clone())?;
+            .write_block(cid.clone(), bytes.clone())
+            .map_err(DatumError::block_store_cause)?;
         Ok(Some(RepairOutcome {
             cid: cid.clone(),
             bytes,
@@ -67,7 +68,7 @@ impl<P: ParityStore> RecoveringBlockStore<P> {
                 }
                 Ok(None) => {}
                 Err(BlockStoreError::Content { .. }) => {}
-                Err(cause) => return Err(cause.into()),
+                Err(cause) => return Err(DatumError::block_store_cause(cause)),
             }
         }
         let resolved = crate::parity_codec::recover_group(&group, &blocks)?;

@@ -159,7 +159,7 @@ fn dag_cbor_mst_decoder_rejects_invalid_utf8_key() {
 
     let error = DagCborMstDecoder.decode_node(&bytes).unwrap_err();
 
-    assert_eq!(error, MstError::InvalidUtf8);
+    assert!(matches!(error, MstError::InvalidUtf8(_)));
 }
 
 #[test]

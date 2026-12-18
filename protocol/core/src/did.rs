@@ -1,5 +1,5 @@
 /// A validated wrapper for DIDs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Did(String);
 
 impl Did {
@@ -11,11 +11,9 @@ impl Did {
             if value.len() > 2048 {
                 return Err(DidCondition::TooLong);
             }
-            if !value.starts_with("did:") {
+            let Some(rest) = value.strip_prefix("did:") else {
                 return Err(DidCondition::MissingPrefix);
-            }
-
-            let rest = &value[4..];
+            };
             if rest.is_empty() {
                 return Err(DidCondition::MissingMethod);
             }

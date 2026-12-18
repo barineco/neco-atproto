@@ -41,7 +41,7 @@ fn resolve<T: IdentityTransport>(
 | `fixture::FixtureIdentityTransport` | オフライン試験向けの決定論的フィクスチャ実装 |
 | `ResolutionEnvironment` | 公開環境と、`.test` やローカルホストを許可する開発環境の切替 |
 | `DidDocument`, `HandleStatus` | 任意精度 JSON を保持する検証済み DID 文書とハンドル照合状態 |
-| `did_key::ParsedDidKey` | 曲線点検証付き secp256k1・P-256 圧縮公開鍵の相互変換 |
+| `did_key::ParsedDidKey` | 曲線点検証付き secp256k1・P-256 圧縮公開鍵の相互変換と `verify_prehash` 署名検証 |
 | `plc::PlcOperationBuilder` | PLC 操作の構築と署名検証 |
 | `plc::AuditLog` | 72 時間回復規則を含む監査ログ検証 |
 | `plc_directory::HttpPlcDirectoryTransport` | PLC ディレクトリへの操作送信と受領結果の生成 |

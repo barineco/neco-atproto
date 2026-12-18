@@ -47,13 +47,10 @@ impl RecordLocator {
     }
 
     pub fn at_uri(&self) -> AtUri {
-        AtUri::new(format!(
-            "at://{}/{}/{}",
-            self.repo.as_str(),
-            self.collection.as_str(),
-            self.record_key.as_str()
-        ))
-        .expect("record locator always renders a valid AT URI")
+        AtUri::from_parts(
+            neco_atproto_core::AtIdentifier::Did(self.repo.clone()),
+            Some((self.collection.clone(), Some(self.record_key.clone()))),
+        )
     }
 }
 

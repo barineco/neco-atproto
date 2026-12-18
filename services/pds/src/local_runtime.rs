@@ -18,8 +18,9 @@ use neco_atproto_identity::types::SourceKind;
 use neco_atproto_repo::commit_sign::VerifiedUnsignedCommit;
 use neco_secp::SecretKey;
 
+use crate::admin::AdminConfig;
 use crate::api::{atomic_write, restrict_owner_only, PdsSigningKey};
-use crate::builder::PdsApp;
+use crate::builder::{PdsApp, SharedState};
 use crate::plc_directory::PlcDirectoryPort;
 use crate::signing::{
     ensure_directory_owner_only, ensure_file_owner_only, BoundRepositoryKey, FileRepositoryKeyPort,
@@ -100,6 +101,7 @@ impl StopHandle {
 pub struct RunningLocalPds {
     endpoint: String,
     stop_handle: StopHandle,
+    state: SharedState,
     server: JoinHandle<Result<(), PdsRuntimeFailure>>,
 }
 
@@ -112,6 +114,21 @@ impl RunningLocalPds {
         self.stop_handle.clone()
     }
 
+    pub fn grant_admin_did(&self, did: Did) -> Result<(), PdsRuntimeFailure> {
+        let mut core = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(PdsRuntimeFailure::Pds(ServerFailure::new(
+                    "grant_admin_did",
+                    "PDS state lock is poisoned",
+                )));
+            }
+        };
+        core.admin_config.admin_dids.insert(did);
+        Ok(())
+    }
+
     pub fn listener_thread_is_alive(&self) -> bool {
         !self.server.is_finished()
     }
@@ -119,31 +136,96 @@ impl RunningLocalPds {
     pub fn join(self) -> Result<(), PdsRuntimeFailure> {
         self.server
             .join()
-            .map_err(|_| PdsRuntimeFailure::ServerPanic)??;
+            .map_err(|_panic| PdsRuntimeFailure::ServerPanic)??;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminSettings {
+    password: Option<String>,
+    invite_code_required: bool,
+    admin_dids: std::collections::BTreeSet<Did>,
+}
+
+impl AdminSettings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn password(mut self, password: impl Into<String>) -> Self {
+        let password = password.into();
+        self.password = (!password.is_empty()).then_some(password);
+        self
+    }
+
+    pub fn invite_code_required(mut self, required: bool) -> Self {
+        self.invite_code_required = required;
+        self
+    }
+
+    pub fn admin_dids<I: IntoIterator<Item = Did>>(mut self, dids: I) -> Self {
+        self.admin_dids.extend(dids);
+        self
+    }
+
+    pub(crate) fn to_admin_config(&self) -> AdminConfig {
+        AdminConfig {
+            password: self.password.clone(),
+            invite_code_required: self.invite_code_required,
+            admin_dids: self.admin_dids.clone(),
+        }
+    }
+
+    pub(crate) fn from_admin_config(config: &AdminConfig) -> Self {
+        Self {
+            password: config.password.clone(),
+            invite_code_required: config.invite_code_required,
+            admin_dids: config.admin_dids.clone(),
+        }
     }
 }
 
 pub struct LocalPdsRuntime;
 
 impl LocalPdsRuntime {
-    pub fn start(launch: LocalPdsLaunch) -> Result<RunningLocalPds, PdsRuntimeFailure> {
+    pub fn start(
+        launch: LocalPdsLaunch,
+        sink: crate::ConnectionFailureSink,
+    ) -> Result<RunningLocalPds, PdsRuntimeFailure> {
+        Self::start_with_admin_settings(launch, AdminSettings::new(), sink)
+    }
+
+    pub fn start_with_admin_password(
+        launch: LocalPdsLaunch,
+        admin_password: impl Into<String>,
+        sink: crate::ConnectionFailureSink,
+    ) -> Result<RunningLocalPds, PdsRuntimeFailure> {
+        Self::start_with_admin_settings(launch, AdminSettings::new().password(admin_password), sink)
+    }
+
+    pub fn start_with_admin_settings(
+        launch: LocalPdsLaunch,
+        admin_settings: AdminSettings,
+        sink: crate::ConnectionFailureSink,
+    ) -> Result<RunningLocalPds, PdsRuntimeFailure> {
         let listener = TcpListener::bind(launch.bind).map_err(|error| {
             PdsRuntimeFailure::Io(
-                ServerFailure::new("listener binding failed")
+                ServerFailure::new("start_with_admin_settings", "listener binding failed")
                     .with_subject(launch.bind.to_string())
                     .with_source(error),
             )
         })?;
         let bound = listener.local_addr().map_err(|error| {
             PdsRuntimeFailure::Io(
-                ServerFailure::new("bound address lookup failed")
+                ServerFailure::new("start_with_admin_settings", "bound address lookup failed")
                     .with_subject(launch.bind.to_string())
                     .with_source(error),
             )
         })?;
         let endpoint = canonical_endpoint(bound);
-        let app = build_app(&launch, &endpoint)?;
+        let app = build_app(&launch, &endpoint, admin_settings)?;
+        let state = Arc::clone(&app.state);
         let requested = Arc::new(AtomicBool::new(false));
         let server_stop = requested.clone();
         let server = thread::spawn(move || {
@@ -151,14 +233,19 @@ impl LocalPdsRuntime {
                 listener,
                 app_router(app),
                 server_stop,
+                sink,
             )
             .map_err(|error| {
-                PdsRuntimeFailure::Io(ServerFailure::new("HTTP serving failed").with_source(error))
+                PdsRuntimeFailure::Io(
+                    ServerFailure::new("start_with_admin_settings", "HTTP serving failed")
+                        .with_source(error),
+                )
             })
         });
         Ok(RunningLocalPds {
             endpoint,
             stop_handle: StopHandle { requested },
+            state,
             server,
         })
     }
@@ -170,7 +257,11 @@ fn app_router(
     app.into_router()
 }
 
-fn build_app(launch: &LocalPdsLaunch, endpoint: &str) -> Result<PdsApp, PdsRuntimeFailure> {
+fn build_app(
+    launch: &LocalPdsLaunch,
+    endpoint: &str,
+    admin_settings: AdminSettings,
+) -> Result<PdsApp, PdsRuntimeFailure> {
     let (jwt_secret, plc_signer, directory, repository_keys, data_dir) = match &launch.storage {
         LocalPdsStorage::Memory => {
             let (jwt_secret, plc_secret) = generate_memory_secrets()?;
@@ -211,8 +302,10 @@ fn build_app(launch: &LocalPdsLaunch, endpoint: &str) -> Result<PdsApp, PdsRunti
         ResolvingIdentity::new((*directory).clone(), ResolutionEnvironment::Development),
     ));
     let plc_directory: Arc<dyn PlcDirectoryPort> = directory.clone();
-    let builder = PdsBuilder::new(Did::new("did:web:localhost").map_err(|error| {
-        PdsRuntimeFailure::Pds(ServerFailure::new("local server DID is invalid").with_source(error))
+    let mut builder = PdsBuilder::new(Did::new("did:web:localhost").map_err(|error| {
+        PdsRuntimeFailure::Pds(
+            ServerFailure::new("build_app", "local server DID is invalid").with_source(error),
+        )
     })?)
     .jwt_secret(jwt_secret)
     .pds_endpoint(endpoint)
@@ -221,6 +314,13 @@ fn build_app(launch: &LocalPdsLaunch, endpoint: &str) -> Result<PdsApp, PdsRunti
     .identity_resolver(resolver)
     .plc_directory(plc_directory)
     .enable_firehose();
+    let admin_config = admin_settings.to_admin_config();
+    if let Some(password) = admin_config.password {
+        builder = builder.admin_password(password);
+    }
+    builder = builder
+        .invite_code_required(admin_config.invite_code_required)
+        .admin_dids(admin_config.admin_dids);
     let app = match data_dir {
         Some(path) => builder.data_dir(path).build_file().map_err(pds_failure)?,
         None => builder.build_memory().map_err(pds_failure)?,
@@ -238,14 +338,22 @@ fn generate_memory_secrets() -> Result<([u8; 32], [u8; 32]), PdsRuntimeFailure> 
     let jwt_secret = SecretKey::generate()
         .map_err(|cause| {
             PdsRuntimeFailure::Pds(
-                ServerFailure::new("local JWT secret generation failed").with_source(cause),
+                ServerFailure::new(
+                    "generate_memory_secrets",
+                    "local JWT secret generation failed",
+                )
+                .with_source(cause),
             )
         })?
         .to_bytes();
     let plc_secret = SecretKey::generate()
         .map_err(|cause| {
             PdsRuntimeFailure::Pds(
-                ServerFailure::new("local PLC signing key generation failed").with_source(cause),
+                ServerFailure::new(
+                    "generate_memory_secrets",
+                    "local PLC signing key generation failed",
+                )
+                .with_source(cause),
             )
         })?
         .to_bytes();
@@ -253,16 +361,21 @@ fn generate_memory_secrets() -> Result<([u8; 32], [u8; 32]), PdsRuntimeFailure> 
 }
 
 fn pds_failure(error: PdsError) -> PdsRuntimeFailure {
-    PdsRuntimeFailure::Pds(ServerFailure::new("PDS operation failed").with_source(error))
+    PdsRuntimeFailure::Pds(
+        ServerFailure::new("pds_failure", "PDS operation failed").with_source(error),
+    )
 }
 
-fn io_failure(error: std::io::Error) -> PdsRuntimeFailure {
-    PdsRuntimeFailure::Io(ServerFailure::new("local storage operation failed").with_source(error))
+fn io_failure(error: impl std::error::Error + Send + Sync + 'static) -> PdsRuntimeFailure {
+    PdsRuntimeFailure::Io(
+        ServerFailure::new("io_failure", "local storage operation failed").with_source(error),
+    )
 }
 
 fn repository_failure(error: RepositorySigningFailure) -> PdsRuntimeFailure {
     PdsRuntimeFailure::RepositoryKey(
-        ServerFailure::new("repository key operation failed").with_source(error),
+        ServerFailure::new("repository_failure", "repository key operation failed")
+            .with_source(error),
     )
 }
 
@@ -271,23 +384,29 @@ fn load_or_create_secret(path: &std::path::Path) -> Result<[u8; 32], PdsRuntimeF
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return Err(PdsRuntimeFailure::Io(
-                    ServerFailure::new("must be a regular file")
+                    ServerFailure::new("load_or_create_secret", "must be a regular file")
                         .with_subject(path.display().to_string()),
                 ));
             }
             ensure_file_owner_only(path, &metadata).map_err(repository_failure)?;
-            fs::read(path).map_err(io_failure)?.try_into().map_err(|_| {
-                PdsRuntimeFailure::Decode(
-                    ServerFailure::new("must contain 32 bytes")
+            let bytes = fs::read(path).map_err(io_failure)?;
+            let Ok(secret) = <[u8; 32]>::try_from(bytes) else {
+                return Err(PdsRuntimeFailure::Decode(
+                    ServerFailure::new("load_or_create_secret", "must contain 32 bytes")
                         .with_subject(path.display().to_string()),
-                )
-            })
+                ));
+            };
+            Ok(secret)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let bytes = SecretKey::generate()
                 .map_err(|cause| {
                     PdsRuntimeFailure::Pds(
-                        ServerFailure::new("local secret generation failed").with_source(cause),
+                        ServerFailure::new(
+                            "load_or_create_secret",
+                            "local secret generation failed",
+                        )
+                        .with_source(cause),
                     )
                 })?
                 .to_bytes();
@@ -307,14 +426,15 @@ struct MemoryRepositoryKeyPort {
 
 impl MemoryRepositoryKeyPort {
     fn preparation_identity() -> Result<String, RepositorySigningFailure> {
-        let secret = SecretKey::generate().map_err(|_| RepositorySigningFailure::InvalidKey)?;
+        let secret =
+            SecretKey::generate().map_err(RepositorySigningFailure::invalid_key_with_source)?;
         Ok(neco_base64::encode_url(&secret.to_bytes()))
     }
 
     fn public(secret: &SecretKey) -> Result<RepositoryPublicKey, RepositorySigningFailure> {
         let public = secret
             .public_key()
-            .map_err(|_| RepositorySigningFailure::InvalidKey)?;
+            .map_err(RepositorySigningFailure::invalid_key_with_source)?;
         RepositoryPublicKey::new(
             neco_atproto_identity::did_key::KeyAlgorithm::Secp256k1,
             &public.to_sec1_bytes(),
@@ -323,15 +443,22 @@ impl MemoryRepositoryKeyPort {
     }
 
     fn lock<T>(value: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, RepositorySigningFailure> {
-        value.lock().map_err(|_| {
-            RepositorySigningFailure::ExternalPortFailure("local repository key lock".to_owned())
-        })
+        match value.lock() {
+            Ok(guard) => Ok(guard),
+            Err(poisoned) => {
+                drop(poisoned);
+                Err(RepositorySigningFailure::external_port_failure(
+                    "local repository key lock",
+                ))
+            }
+        }
     }
 }
 
 impl RepositoryKeyPort for MemoryRepositoryKeyPort {
     fn prepare_key(&self) -> Result<PreparedRepositoryKey, RepositorySigningFailure> {
-        let secret = SecretKey::generate().map_err(|_| RepositorySigningFailure::InvalidKey)?;
+        let secret =
+            SecretKey::generate().map_err(RepositorySigningFailure::invalid_key_with_source)?;
         let identity = Self::preparation_identity()?;
         let public = Self::public(&secret)?;
         Self::lock(&self.prepared)?.insert(identity.clone(), secret);
@@ -345,11 +472,14 @@ impl RepositoryKeyPort for MemoryRepositoryKeyPort {
     ) -> Result<BoundRepositoryKey, RepositorySigningFailure> {
         let secret = Self::lock(&self.prepared)?
             .remove(prepared.preparation_identity())
-            .ok_or(RepositorySigningFailure::KeyUnavailable)?;
+            .ok_or_else(RepositorySigningFailure::key_unavailable)?;
         Self::lock(&self.keys)?.insert(did.as_str().to_owned(), secret);
         Ok(BoundRepositoryKey {
             did: did.clone(),
-            key_identity: prepared.public_key().identity()?,
+            key_identity: prepared
+                .public_key()
+                .identity()
+                .map_err(RepositorySigningFailure::Hash)?,
             public_key: prepared.public_key().clone(),
         })
     }
@@ -371,7 +501,7 @@ impl RepositoryKeyPort for MemoryRepositoryKeyPort {
         let keys = Self::lock(&self.keys)?;
         let secret = keys
             .get(did.as_str())
-            .ok_or(RepositorySigningFailure::KeyUnavailable)?;
+            .ok_or_else(RepositorySigningFailure::key_unavailable)?;
         Self::public(secret)
     }
 
@@ -393,10 +523,10 @@ impl RepositoryKeyPort for MemoryRepositoryKeyPort {
     ) -> Result<[u8; 64], RepositorySigningFailure> {
         let keys = Self::lock(&self.keys)?;
         keys.get(did.as_str())
-            .ok_or(RepositorySigningFailure::KeyUnavailable)?
+            .ok_or_else(RepositorySigningFailure::key_unavailable)?
             .sign_ecdsa_prehash(prehash)
             .map(|signature| signature.to_bytes())
-            .map_err(|_| RepositorySigningFailure::InvalidSignature)
+            .map_err(RepositorySigningFailure::invalid_signature_with_source)
     }
 }
 
@@ -450,7 +580,7 @@ impl LocalPlcDirectory {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
                     return Err(PdsRuntimeFailure::Io(
-                        ServerFailure::new("must be a regular file")
+                        ServerFailure::new("from_file", "must be a regular file")
                             .with_subject(path.display().to_string()),
                     ));
                 }
@@ -471,36 +601,59 @@ impl LocalPlcDirectory {
                             }
                         } else {
                             PdsRuntimeFailure::Decode(
-                                ServerFailure::new("signed PLC operation lists required")
-                                    .with_subject(path.display().to_string())
-                                    .with_source(error),
+                                ServerFailure::new(
+                                    "from_file",
+                                    "signed PLC operation lists required",
+                                )
+                                .with_subject(path.display().to_string())
+                                .with_source(error),
                             )
                         }
                     })?;
-                let mut operations = directory.operations.lock().map_err(|_| {
-                    PdsRuntimeFailure::Identity(ServerFailure::new(
-                        "local PLC directory lock is poisoned",
-                    ))
-                })?;
+                let mut operations = match directory.operations.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => {
+                        drop(poisoned);
+                        return Err(PdsRuntimeFailure::Identity(ServerFailure::new(
+                            "from_file",
+                            "local PLC directory lock is poisoned",
+                        )));
+                    }
+                };
                 for (did, entries) in stored {
                     let mut verified = Vec::new();
                     let mut state: Option<VerifiedPlcState> = None;
                     for raw in entries {
+                        let raw_exact = crate::contracts::parse_exact_json_str(&raw.to_string())
+                            .map_err(|error| {
+                                PdsRuntimeFailure::Decode(
+                                    ServerFailure::new(
+                                        "from_file",
+                                        "stored PLC operation JSON failed",
+                                    )
+                                    .with_subject(path.display().to_string())
+                                    .with_source(error),
+                                )
+                            })?;
                         let operation = match &state {
                             Some(previous) => SignedPlcOperation::decode_update(
-                                raw,
+                                raw_exact,
                                 previous,
                                 &path.display().to_string(),
                             ),
-                            None => {
-                                SignedPlcOperation::decode_genesis(raw, &path.display().to_string())
-                            }
+                            None => SignedPlcOperation::decode_genesis(
+                                raw_exact,
+                                &path.display().to_string(),
+                            ),
                         }
                         .map_err(|error| {
                             PdsRuntimeFailure::Decode(
-                                ServerFailure::new("stored PLC operation verification failed")
-                                    .with_subject(path.display().to_string())
-                                    .with_source(error),
+                                ServerFailure::new(
+                                    "from_file",
+                                    "stored PLC operation verification failed",
+                                )
+                                .with_subject(path.display().to_string())
+                                .with_source(error),
                             )
                         })?;
                         state = Some(
@@ -510,8 +663,11 @@ impl LocalPlcDirectory {
                             }
                             .map_err(|error| {
                                 PdsRuntimeFailure::Identity(
-                                    ServerFailure::new("stored PLC state verification failed")
-                                        .with_source(error),
+                                    ServerFailure::new(
+                                        "from_file",
+                                        "stored PLC state verification failed",
+                                    )
+                                    .with_source(error),
                                 )
                             })?,
                         );
@@ -519,8 +675,11 @@ impl LocalPlcDirectory {
                     }
                     if state.as_ref().map(|state| state.did().as_str()) != Some(did.as_str()) {
                         return Err(PdsRuntimeFailure::Decode(
-                            ServerFailure::new("stored DID differs from operation DID")
-                                .with_subject(did),
+                            ServerFailure::new(
+                                "from_file",
+                                "stored DID differs from operation DID",
+                            )
+                            .with_subject(did),
                         ));
                     }
                     operations.insert(did, verified);
@@ -540,18 +699,24 @@ impl LocalPlcDirectory {
         let Some(path) = &self.file else {
             return Ok(());
         };
-        let raw: BTreeMap<_, _> = operations
-            .iter()
-            .map(|(did, operations)| {
-                (
-                    did,
-                    operations
-                        .iter()
-                        .map(SignedPlcOperation::raw)
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
+        let mut raw: BTreeMap<&String, Vec<serde_json::Value>> = BTreeMap::new();
+        for (did, ops) in operations {
+            let mut converted = Vec::with_capacity(ops.len());
+            for op in ops {
+                let value =
+                    crate::contracts::encode_exact_to_serde_value(op.raw()).map_err(|error| {
+                        self.failure(
+                            IdentityFailureKind::MalformedResponse,
+                            "persist_plc_operations",
+                            "operations",
+                            "JSON encoding failed",
+                        )
+                        .with_source(error)
+                    })?;
+                converted.push(value);
+            }
+            raw.insert(did, converted);
+        }
         let bytes = serde_json::to_vec(&raw).map_err(|error| {
             self.failure(
                 IdentityFailureKind::MalformedResponse,
@@ -559,19 +724,26 @@ impl LocalPlcDirectory {
                 "operations",
                 "JSON encoding failed",
             )
-            .with_witness(error.to_string())
+            .with_source(error)
         })?;
-        atomic_write(path, &bytes)
-            .and_then(|()| restrict_owner_only(path))
-            .map_err(|error| {
-                self.failure(
-                    IdentityFailureKind::Network,
-                    "persist_plc_operations",
-                    "operations",
-                    "file write failed",
-                )
-                .with_witness(error.to_string())
-            })
+        atomic_write(path, &bytes).map_err(|error| {
+            self.failure(
+                IdentityFailureKind::Network,
+                "persist_plc_operations",
+                "operations",
+                "file write failed",
+            )
+            .with_source(error)
+        })?;
+        restrict_owner_only(path).map_err(|error| {
+            self.failure(
+                IdentityFailureKind::Network,
+                "persist_plc_operations",
+                "operations",
+                "file write failed",
+            )
+            .with_source(error)
+        })
     }
 
     fn observation(
@@ -586,7 +758,7 @@ impl LocalPlcDirectory {
                 "response",
                 "JSON encoding failed",
             )
-            .with_witness(error.to_string())
+            .with_source(error)
         })?;
         Ok(ResolutionObservation::new(
             operation,
@@ -613,14 +785,18 @@ impl PlcDirectoryPort for LocalPlcDirectory {
             .with_hash(neco_atproto_identity::IdentityHashFailure::Digest(cause))
         })?;
         let digest = crate::core::hex_lower(&digest);
-        let mut operations = self.operations.lock().map_err(|_| {
-            self.failure(
-                IdentityFailureKind::Network,
-                "submit_plc_operation",
-                did.as_str(),
-                "directory mutex poisoned",
-            )
-        })?;
+        let mut operations = match self.operations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(self.failure(
+                    IdentityFailureKind::Network,
+                    "submit_plc_operation",
+                    did.as_str(),
+                    "directory mutex poisoned",
+                ));
+            }
+        };
         if operations
             .get(did.as_str())
             .and_then(|entries| entries.last())
@@ -650,14 +826,18 @@ impl PlcDirectoryPort for LocalPlcDirectory {
     }
 
     fn current_state(&self, did: &Did) -> Result<VerifiedPlcState, IdentityFailure> {
-        let operations = self.operations.lock().map_err(|_| {
-            self.failure(
-                IdentityFailureKind::Network,
-                "read_plc_state",
-                did.as_str(),
-                "directory mutex poisoned",
-            )
-        })?;
+        let operations = match self.operations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(self.failure(
+                    IdentityFailureKind::Network,
+                    "read_plc_state",
+                    did.as_str(),
+                    "directory mutex poisoned",
+                ));
+            }
+        };
         let entries = operations.get(did.as_str()).ok_or_else(|| {
             self.failure(
                 IdentityFailureKind::DidNotFound,
@@ -668,6 +848,30 @@ impl PlcDirectoryPort for LocalPlcDirectory {
         })?;
         Self::replay(entries)
     }
+
+    fn audit_cids(&self, did: &Did) -> Result<Vec<String>, IdentityFailure> {
+        let operations = match self.operations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(self.failure(
+                    IdentityFailureKind::Network,
+                    "read_plc_audit_log",
+                    did.as_str(),
+                    "directory mutex poisoned",
+                ));
+            }
+        };
+        Ok(operations
+            .get(did.as_str())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry.cid().as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
 }
 
 impl IdentityTransport for LocalPlcDirectory {
@@ -675,24 +879,38 @@ impl IdentityTransport for LocalPlcDirectory {
         &mut self,
         handle: &Handle,
     ) -> Result<ResolutionObservation, IdentityFailure> {
-        let operations = self.operations.lock().map_err(|_| {
-            self.failure(
-                IdentityFailureKind::Network,
-                "resolve_handle",
-                handle.as_str(),
-                "directory mutex poisoned",
-            )
-        })?;
+        let operations = match self.operations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(self.failure(
+                    IdentityFailureKind::Network,
+                    "resolve_handle",
+                    handle.as_str(),
+                    "directory mutex poisoned",
+                ));
+            }
+        };
         let alias = format!("at://{}", handle.as_str());
         let did = operations
             .iter()
             .find_map(|(did, entries)| {
-                entries.last()?.raw()["alsoKnownAs"]
-                    .as_array()
-                    .is_some_and(|aliases| {
-                        aliases.iter().any(|known| known.as_str() == Some(&alias))
+                match entries.last()?.raw() {
+                    necoherence::exact_json::JsonValue::Obj(members) => members
+                        .iter()
+                        .find(|(k, _)| k == "alsoKnownAs")
+                        .and_then(|(_, v)| match v {
+                            necoherence::exact_json::JsonValue::Arr(items) => Some(items),
+                            _ => None,
+                        }),
+                    _ => None,
+                }
+                .is_some_and(|aliases| {
+                    aliases.iter().any(|known| {
+                        matches!(known, necoherence::exact_json::JsonValue::Str(s) if s == &alias)
                     })
-                    .then_some(did)
+                })
+                .then_some(did)
             })
             .ok_or_else(|| {
                 self.failure(
@@ -706,14 +924,18 @@ impl IdentityTransport for LocalPlcDirectory {
     }
 
     fn resolve_did(&mut self, did: &Did) -> Result<ResolutionObservation, IdentityFailure> {
-        let operations = self.operations.lock().map_err(|_| {
-            self.failure(
-                IdentityFailureKind::Network,
-                "resolve_did",
-                did.as_str(),
-                "directory mutex poisoned",
-            )
-        })?;
+        let operations = match self.operations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                drop(poisoned);
+                return Err(self.failure(
+                    IdentityFailureKind::Network,
+                    "resolve_did",
+                    did.as_str(),
+                    "directory mutex poisoned",
+                ));
+            }
+        };
         let entries = operations.get(did.as_str()).ok_or_else(|| {
             self.failure(
                 IdentityFailureKind::DidNotFound,
@@ -724,7 +946,23 @@ impl IdentityTransport for LocalPlcDirectory {
         })?;
         let state = Self::replay(entries)?;
         let document = state.document()?;
-        self.observation("resolve_did", document.raw().clone())
+        let raw_bytes = necoherence::semantic_codegen_runtime::encode_json(document.raw())
+            .map(String::into_bytes)
+            .map_err(|error| {
+                self.failure(
+                    IdentityFailureKind::MalformedResponse,
+                    "resolve_did",
+                    "response",
+                    "JSON encoding failed",
+                )
+                .with_source(error)
+            })?;
+        Ok(ResolutionObservation::new(
+            "resolve_did",
+            "local-plc-directory",
+            raw_bytes,
+            SourceKind::Plc,
+        ))
     }
 }
 

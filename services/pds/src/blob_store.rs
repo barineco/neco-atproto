@@ -1,10 +1,8 @@
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::storage_ports::{BlobStore, StorageError, StorageErrorKind};
+use crate::storage_ports::{BlobRead, BlobWrite, StorageError, StorageErrorKind};
 
 #[derive(Debug, Clone)]
 pub struct FsBlobStore {
@@ -27,22 +25,13 @@ impl FsBlobStore {
     }
 
     pub fn blob_path(&self, cid: &str) -> PathBuf {
-        let prefix = &cid[..cid.len().min(2)];
+        let prefix: String = cid.chars().take(2).collect();
         self.root.join(prefix).join(cid)
     }
 
+    #[allow(dead_code)]
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    fn temp_path(&self, cid: &str) -> PathBuf {
-        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-        let prefix = &cid[..cid.len().min(2)];
-        self.root.join(prefix).join(format!(
-            ".{cid}.tmp.{}.{}",
-            process::id(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ))
     }
 
     fn verify_cid(operation: &'static str, cid: &str, data: &[u8]) -> Result<(), StorageError> {
@@ -68,50 +57,7 @@ impl FsBlobStore {
     }
 }
 
-impl BlobStore for FsBlobStore {
-    fn put_blob(&self, cid: &str, data: &[u8]) -> Result<(), StorageError> {
-        Self::verify_cid("put blob", cid, data)?;
-        let path = self.blob_path(cid);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                StorageError::new(
-                    "create blob shard directory",
-                    parent.display().to_string(),
-                    StorageErrorKind::Io,
-                    err.to_string(),
-                )
-                .with_source(err)
-            })?;
-        }
-        let temp_path = self.temp_path(cid);
-        let write_result = (|| -> Result<(), std::io::Error> {
-            let mut file = fs::File::create(&temp_path)?;
-            file.write_all(data)?;
-            file.sync_all()
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(StorageError::new(
-                "write staged blob file",
-                cid,
-                StorageErrorKind::Io,
-                err.to_string(),
-            )
-            .with_source(err));
-        }
-        if let Err(err) = fs::rename(&temp_path, &path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(StorageError::new(
-                "publish blob file",
-                cid,
-                StorageErrorKind::Io,
-                err.to_string(),
-            )
-            .with_source(err));
-        }
-        Ok(())
-    }
-
+impl BlobRead for FsBlobStore {
     fn get_blob(&self, cid: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let path = self.blob_path(cid);
         match fs::read(&path) {
@@ -131,6 +77,22 @@ impl BlobStore for FsBlobStore {
 
     fn has_blob(&self, cid: &str) -> Result<bool, StorageError> {
         Ok(self.blob_path(cid).is_file())
+    }
+}
+
+impl BlobWrite for FsBlobStore {
+    fn put_blob(&self, cid: &str, data: &[u8]) -> Result<(), StorageError> {
+        Self::verify_cid("put blob", cid, data)?;
+        let path = self.blob_path(cid);
+        neco_atproto_repo::durable::write_durably(&path, data).map_err(|err| {
+            StorageError::new(
+                err.step.operation(),
+                cid,
+                StorageErrorKind::Io,
+                err.to_string(),
+            )
+            .with_source(err)
+        })
     }
 
     fn delete_blob(&self, cid: &str) -> Result<(), StorageError> {

@@ -13,10 +13,10 @@ Rust・Python・TypeScript・Java・Gleam の全言語で、共通の薄い HTTP
 ```rust
 use neco_atproto::AtprotoClient;
 
-let client = AtprotoClient::new("https://bsky.social")?;
-let (authed, _session) = client.login("alice.bsky.social", "app-password")?;
-let profile = authed.get_profile("alice.bsky.social")?;
-let post = authed.create_post("Hello from neco-atproto", None)?;
+let mut client = AtprotoClient::new("https://bsky.social")?;
+let _session = client.login("alice.bsky.social", "app-password")?;
+let profile = client.get_profile("alice.bsky.social")?;
+let post = client.create_post("Hello from neco-atproto", None)?;
 ```
 
 各言語の最短例と導入手順はそれぞれのパッケージ文書にまとめています。
@@ -139,7 +139,7 @@ cargo test --manifest-path verification/differential/Cargo.toml
 - TypeScript: Node 22 以降
 - Java: Java 21 および Gradle 9.8.1
 - Gleam: Erlang ターゲット
-- 共通基盤: `necoherence` 0.4.0
+- 共通基盤: `necoherence` 0.5.0
 
 検証範囲とファジングの実行手順は [検証と信頼根拠](docs/verification.md) を参照してください。
 
@@ -152,7 +152,7 @@ cargo test --manifest-path verification/differential/Cargo.toml
 - [ゴール・レシピと基盤構成](docs/goals-and-foundations.md): 複数手順の合成実行の仕組み、および `necoherence`・`neco-quotient` との関係
 - [五言語 SDK の対応](docs/languages.md): モジュール対応表、実行環境要件、および Rust 固有拡張との境界
 - [Lexicon のコード生成](docs/codegen.md): 対象スキーマの範囲、外部 upstream ファイルの取得手順、`--demand` による需要部分集合生成、生成物の一覧
-- [PDS の仕様](docs/pds.md): エンドポイント一覧、永続スキーマ版 6、および PLC 更新と firehose 再送
+- [PDS の仕様](docs/pds.md): エンドポイント一覧、永続スキーマ版 8、および PLC 更新と firehose 再送
 - [検証と信頼根拠](docs/verification.md): 相互運用テスト、暗号・符号化の差分検証、境界ファジングの再現手順
 
 ## セキュリティと貢献

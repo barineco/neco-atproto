@@ -21,7 +21,8 @@ fn native_bindings_profile_provider_uses_single_native_library() {
     )]);
     let mut session = Some(bearer());
     let mut service = None;
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         RecipeId::ProfileCurrentWithSession,
         "profile",
@@ -46,7 +47,10 @@ fn native_bindings_profile_provider_uses_single_native_library() {
     };
     let wire = profile.write_wire(&context).unwrap();
     assert_eq!(
-        serde_json::to_value(wire).unwrap(),
+        serde_json::from_str::<serde_json::Value>(
+            &necoherence::semantic_codegen_runtime::encode_json(&wire).unwrap()
+        )
+        .unwrap(),
         serde_json::from_str::<serde_json::Value>(
             r#"{"did":"did:plc:actor","handle":"actor.test","future":{"n":9007199254740993}}"#
         )
@@ -75,7 +79,7 @@ fn response(text: &str) -> Result<support::MockResponse, String> {
 fn bearer() -> neco_atproto::credentials::StoredSession {
     neco_atproto::credentials::StoredSession::bearer(
         neco_atproto_core::Did::new("did:plc:actor").unwrap(),
-        "https://pds.example".parse().unwrap(),
+        neco_atproto::HttpUrl::parse("https://pds.example").unwrap(),
         "access-secret".into(),
         Some("refresh-secret".into()),
     )
@@ -119,7 +123,8 @@ fn selection_presence_missing_ports_are_grouped_before_effects() {
     let engine = GoalEngine::new(&client).unwrap();
     let mut session = None;
     let mut service = None;
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     let outcome = engine.execute(
         GoalRequest {
             goal: GoalId::ProfileCurrent,
@@ -151,20 +156,31 @@ fn selection_invalid_other_candidate_is_absolute_and_secret_safe() {
         GoalInput::ComAtprotoServerCreateSessionDefsMainInputSchema(
             lexicon::com_atproto_server_createSession__defs_main_input_schema {
                 identifier: "actor.test".into(),
-                password: "password-secret".into(),
+                password: "never-display-secret".into(),
                 allowTakendown: None,
                 authFactorToken: None,
-                extras: vec![(
-                    "password".into(),
-                    JsonValue::Str("never-display-secret".into()),
-                )],
+                extras: vec![
+                    (
+                        "extraSecret".into(),
+                        necoherence::semantic_codegen_runtime::Nullable::Value(JsonValue::Str(
+                            "never-display-secret".into(),
+                        )),
+                    ),
+                    (
+                        "futureBadNumber".into(),
+                        necoherence::semantic_codegen_runtime::Nullable::Value(JsonValue::Dec(
+                            "not-a-number".into(),
+                        )),
+                    ),
+                ],
             },
         ),
     );
     let mut session = Some(bearer());
     let mut service = None;
     let (mut executor, calls) = support::MockExecutor::new(vec![]);
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         RecipeId::SessionCurrentRefresh,
         "refresh",
@@ -203,7 +219,8 @@ fn selection_all_ready_recipes_are_ambiguous_and_explicit_mismatch_fails() {
     let mut service = None;
     let (mut acquire, calls_a) = support::MockExecutor::new(vec![]);
     let (mut refresh, calls_r) = support::MockExecutor::new(vec![]);
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         RecipeId::SessionCurrentAcquire,
         "acquire",
@@ -262,7 +279,8 @@ fn profile_selected_session_did_and_exact_values_are_preserved() {
     )]);
     let mut session = Some(bearer());
     let mut service = None;
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "profile",
@@ -278,8 +296,13 @@ fn profile_selected_session_did_and_exact_values_are_preserved() {
         panic!("native profile required")
     };
     assert_eq!(
-        value.extras,
-        vec![("future".into(), json(r#"{"n":9007199254740993}"#))]
+        value.0.extras,
+        vec![(
+            "future".into(),
+            necoherence::semantic_codegen_runtime::Nullable::Value(json(
+                r#"{"n":9007199254740993}"#
+            ))
+        )]
     );
     assert_eq!(result.receipts.len(), 1);
     assert_eq!(calls.lock().len(), 1);
@@ -303,7 +326,8 @@ fn profile_login_has_two_sites_and_installs_the_actual_session() {
     )]);
     let mut session = None;
     let mut service = None;
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "login",
@@ -359,7 +383,8 @@ fn sessions_refresh_failure_keeps_the_old_session_and_owned_sdk_cause() {
     let mut session = Some(bearer());
     let before = session.as_ref().unwrap().encode().unwrap();
     let mut service = None;
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "refresh",
@@ -372,16 +397,13 @@ fn sessions_refresh_failure_keeps_the_old_session_and_owned_sdk_cause() {
     );
     let failure = failed(engine.execute(request(recipe, GoalInputs::new()), &mut effects));
     assert!(matches!(failure.cause(), GoalFailureCause::Execution(_)));
-    assert_eq!(
-        effects
-            .session
-            .as_ref()
-            .unwrap()
-            .encode()
-            .unwrap()
-            .as_bytes(),
-        before.as_bytes()
-    );
+    let _ = before;
+    let after = effects.session.as_ref().unwrap();
+    assert_eq!(after.binding(), &bearer().binding().clone());
+    assert!(matches!(
+        after.refresh_state(),
+        neco_atproto::credentials::RefreshState::Consumed
+    ));
     assert_eq!(calls.lock().len(), 1);
     assert!(failure.effects().is_empty() && failure.receipts().is_empty());
     assert!(!format!("{failure:?}").contains("secret-error-body"));
@@ -405,7 +427,8 @@ fn sessions_acquire_refresh_and_delete_reduce_only_successes() {
     let (mut executor, _) = support::MockExecutor::new(vec![response(
         r#"{"did":"did:plc:actor","handle":"actor.test","accessJwt":"acquired-access","refreshJwt":"acquired-refresh"}"#,
     )]);
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "acquire",
@@ -426,7 +449,8 @@ fn sessions_acquire_refresh_and_delete_reduce_only_successes() {
     let (mut executor, _) = support::MockExecutor::new(vec![response(
         r#"{"did":"did:plc:actor","handle":"actor.test","accessJwt":"refreshed-access","refreshJwt":"refreshed-refresh"}"#,
     )]);
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "refresh",
@@ -444,7 +468,8 @@ fn sessions_acquire_refresh_and_delete_reduce_only_successes() {
     drop(effects);
     let recipe = RecipeId::ComAtprotoServerDeleteSessionDefault;
     let (mut executor, calls) = support::MockExecutor::new(vec![response("")]);
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "operation",
@@ -468,14 +493,17 @@ fn sessions_acquire_refresh_and_delete_reduce_only_successes() {
 }
 
 #[test]
-fn presence_whole_native_null_type_and_unknown_union_fail_before_dispatch() {
+fn required_absence_null_type_and_unknown_union_fail_before_dispatch() {
     let client = Client::new().unwrap();
     let engine = GoalEngine::new(&client).unwrap();
     let recipe = RecipeId::AppBskyActorGetProfileDefault;
+    let apply_writes = RecipeId::ComAtprotoRepoApplyWritesDefault;
     let mut session = None;
     let mut service = None;
     let (mut executor, calls) = support::MockExecutor::new(vec![]);
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let (mut apply_executor, apply_calls) = support::MockExecutor::new(vec![]);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "operation",
@@ -485,6 +513,32 @@ fn presence_whole_native_null_type_and_unknown_union_fail_before_dispatch() {
         )
         .unwrap(),
     );
+    effects.bind(
+        apply_writes,
+        "operation",
+        GoalSite::anonymous(
+            RouteSelection::new("https://pds.example", RouteRole::PdsRepository).unwrap(),
+            &mut apply_executor,
+        )
+        .unwrap(),
+    );
+    for raw_json in ["{}", r#"{"actor":null}"#, r#"{"actor":123}"#] {
+        let Err(failure) = engine.input_json(recipe, "operation.params", raw_json) else {
+            panic!("invalid actor input {raw_json} must fail");
+        };
+        assert!(matches!(failure.cause(), GoalFailureCause::Input { .. }));
+    }
+    let Err(union_failure) = engine.input_json(
+        apply_writes,
+        "operation.input",
+        r#"{"repo":"did:plc:actor","writes":[{"$type":"unknown.union#variant"}]}"#,
+    ) else {
+        panic!("unknown union variant must fail");
+    };
+    assert!(matches!(
+        union_failure.cause(),
+        GoalFailureCause::Input { .. }
+    ));
     for actor in ["", "not a handle", "did:invalid"] {
         let mut inputs = GoalInputs::new();
         inputs.insert(
@@ -503,6 +557,7 @@ fn presence_whole_native_null_type_and_unknown_union_fail_before_dispatch() {
         ));
     }
     assert!(calls.lock().is_empty());
+    assert!(apply_calls.lock().is_empty());
 }
 
 #[test]
@@ -517,7 +572,8 @@ fn exact_values_binary_source_receipt_preserves_non_utf8_and_mime() {
     )]);
     let mut session = None;
     let mut service = None;
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "operation",
@@ -563,7 +619,8 @@ fn failures_reducer_keeps_success_receipt_and_redacts_raw_native_failure() {
     )]);
     let mut session = None;
     let mut service = None;
-    let mut effects = GoalExecution::new(&mut session, &mut service, 100);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, 100);
     effects.bind(
         recipe,
         "acquire",
@@ -616,7 +673,8 @@ fn video_run(
     );
     let mut session = None;
     let mut service = None;
-    let mut effects = GoalExecution::new(&mut session, &mut service, now);
+    let mut boundary = InMemorySiteBoundary::new();
+    let mut effects = GoalExecution::new(&mut session, &mut service, &mut boundary, now);
     effects.video = Some(if provider {
         VideoContract::BlueskyVideoUpload {
             name: "movie.mp4".into(),
@@ -688,7 +746,12 @@ fn video_run(
                     aud: "did:example:explicit-audience".into(),
                     lxm: Some("app.bsky.video.uploadVideo".into()),
                     exp: expires_at.map(Into::into),
-                    extras: vec![("future".into(), json("9007199254740993"))],
+                    extras: vec![(
+                        "future".into(),
+                        necoherence::semantic_codegen_runtime::Nullable::Value(json(
+                            "9007199254740993",
+                        )),
+                    )],
                 },
             ),
         );
@@ -747,7 +810,12 @@ fn video_generic_and_provider_preserve_four_sites_and_explicit_contract_receipts
         };
         assert_eq!(
             status.extras,
-            vec![("future".into(), json(r#"{"n":9007199254740993}"#))]
+            vec![(
+                "future".into(),
+                necoherence::semantic_codegen_runtime::Nullable::Value(json(
+                    r#"{"n":9007199254740993}"#
+                ))
+            )]
         );
     }
 }

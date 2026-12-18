@@ -29,7 +29,10 @@ pub fn encode_mst_node(node: &MstNode) -> Result<Vec<u8>, MstError> {
         } else {
             shared_prefix_len(&previous_key, key_bytes)
         };
-        let suffix = key_bytes[prefix_len..].to_vec();
+        let suffix = key_bytes
+            .get(prefix_len..)
+            .ok_or(MstError::InvalidPrefixLength)?
+            .to_vec();
         entries.push(CborValue::Map(vec![
             (CborValue::Text("k".into()), CborValue::Bytes(suffix)),
             (
@@ -95,10 +98,13 @@ fn decode_mst_node(value: &CborValue) -> Result<MstNode, MstError> {
             return Err(MstError::InvalidStructure);
         }
 
-        let mut full_key = previous_key[..prefix_len].to_vec();
+        let mut full_key = previous_key
+            .get(..prefix_len)
+            .ok_or(MstError::InvalidPrefixLength)?
+            .to_vec();
         full_key.extend_from_slice(suffix);
         let full_key_string = std::str::from_utf8(&full_key)
-            .map_err(|_| MstError::InvalidUtf8)?
+            .map_err(MstError::InvalidUtf8)?
             .to_owned();
 
         if !previous_key.is_empty() && previous_key.as_slice() >= full_key.as_slice() {

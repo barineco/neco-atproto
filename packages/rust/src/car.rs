@@ -1,7 +1,7 @@
 use crate::drisl::{
     cid_end, decode_exact, failure, hex, varint, CborProfile, DecodeFailure, DrislValue,
 };
-use serde_json::{json, Value};
+use necoherence::semantic_codegen_runtime as rt;
 
 const OPERATION: &str = "com.atproto.sync.getRepo";
 
@@ -28,11 +28,39 @@ pub struct CarEnvelope<'a> {
 }
 
 impl CarEnvelope<'_> {
-    pub fn to_normalized_json(&self) -> Value {
-        json!({"kind":"car", "version":self.version,
-            "roots":self.roots.iter().map(|cid| hex(cid)).collect::<Vec<_>>(),
-            "blocks":self.blocks.iter().map(|block| json!({"offset":block.offset,
-                "length":block.length, "cid":hex(block.cid), "data":hex(block.data)})).collect::<Vec<_>>()})
+    pub fn to_normalized_json(&self) -> rt::JsonValue {
+        let roots = self
+            .roots
+            .iter()
+            .map(|cid| rt::JsonValue::Str(hex(cid)))
+            .collect();
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|block| {
+                rt::JsonValue::Obj(vec![
+                    (
+                        "offset".to_owned(),
+                        rt::JsonValue::Int(rt::Integer::from(block.offset)),
+                    ),
+                    (
+                        "length".to_owned(),
+                        rt::JsonValue::Int(rt::Integer::from(block.length)),
+                    ),
+                    ("cid".to_owned(), rt::JsonValue::Str(hex(block.cid))),
+                    ("data".to_owned(), rt::JsonValue::Str(hex(block.data))),
+                ])
+            })
+            .collect();
+        rt::JsonValue::Obj(vec![
+            ("kind".to_owned(), rt::JsonValue::Str("car".to_owned())),
+            (
+                "version".to_owned(),
+                rt::JsonValue::Int(rt::Integer::from(self.version)),
+            ),
+            ("roots".to_owned(), rt::JsonValue::Arr(roots)),
+            ("blocks".to_owned(), rt::JsonValue::Arr(blocks)),
+        ])
     }
 }
 
@@ -54,8 +82,16 @@ pub fn decode_car(bytes: &[u8], limits: CarLimits) -> Result<CarEnvelope<'_>, De
                 Some(header_start),
             )
         })?;
+    let header_bytes = bytes.get(header_start..header_end).ok_or_else(|| {
+        failure(
+            OPERATION,
+            "car_header",
+            "truncated_header",
+            Some(header_start),
+        )
+    })?;
     let header = decode_exact(
-        &bytes[header_start..header_end],
+        header_bytes,
         OPERATION,
         "car_header",
         header_start,
@@ -93,17 +129,30 @@ pub fn decode_car(bytes: &[u8], limits: CarLimits) -> Result<CarEnvelope<'_>, De
         if blocks.len() >= limits.max_blocks {
             return Err(failure(OPERATION, "limits", "max_blocks", None));
         }
-        let section = &bytes[position..end];
+        let section = bytes
+            .get(position..end)
+            .ok_or_else(|| failure(OPERATION, "car_section", "truncated_section", Some(offset)))?;
         let cid_length = cid_end(section, 0)
             .map_err(|condition| failure(OPERATION, "car_cid", condition, Some(position)))?;
         if section_length - cid_length > limits.max_block_bytes {
             return Err(failure(OPERATION, "limits", "max_block_bytes", None));
         }
+        let (cid, data) = match (section.get(..cid_length), section.get(cid_length..)) {
+            (Some(cid), Some(data)) => (cid, data),
+            _ => {
+                return Err(failure(
+                    OPERATION,
+                    "car_cid",
+                    "truncated_cid",
+                    Some(position),
+                ));
+            }
+        };
         blocks.push(CarBlock {
             offset,
             length: end - offset,
-            cid: &section[..cid_length],
-            data: &section[cid_length..],
+            cid,
+            data,
         });
         position = end;
     }
@@ -169,7 +218,10 @@ mod tests {
         );
         assert_eq!(
             decoded.to_normalized_json(),
-            json!({"kind":"car","version":1,"roots":["01550000"],"blocks":[{"offset":26,"length":8,"cid":"01550000","data":"ff0080"}]})
+            rt::decode_json(
+                r#"{"kind":"car","version":1,"roots":["01550000"],"blocks":[{"offset":26,"length":8,"cid":"01550000","data":"ff0080"}]}"#
+            )
+            .unwrap()
         );
     }
 

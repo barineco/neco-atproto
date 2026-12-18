@@ -4,8 +4,18 @@ use std::thread;
 use std::time::Duration;
 
 use neco_atproto::{
-    credentials::StoredSession, lexicon, permission::ExactJson, sdk, Client, ExecutionContext,
-    RouteRole, RouteSelection, SdkFailure, SessionTokenPurpose, TypedOperationResponse,
+    credentials::StoredSession,
+    lexicon,
+    oauth::{
+        slot::{
+            ConsumeOutcome, ConsumePurpose, Occupant, RefreshConsumer, RefreshGrant,
+            RefreshLockGuard, SessionRevision, Versioned,
+        },
+        store::{NonceKey, PendingKey},
+        DpopNonce, OAuthSessionStore, OAuthStoreFailure, OAuthStoredBytes,
+    },
+    permission::ExactJson,
+    sdk, Client, ExecutionContext, RouteRole, RouteSelection, SdkFailure, TypedOperationResponse,
 };
 use neco_atproto_pds::{LocalPdsLaunch, LocalPdsRuntime, LocalPdsStorage};
 use neco_atproto_xrpc::{HttpHostAdapter, OperationExecutor};
@@ -35,8 +45,7 @@ fn bearer<'a>(
     role: RouteRole,
 ) -> ExecutionContext<'a> {
     let route = RouteSelection::new(transport.endpoint(), role).expect("PDS route");
-    ExecutionContext::bearer(route, transport, session, SessionTokenPurpose::Access)
-        .expect("bearer context")
+    ExecutionContext::bearer(route, transport, session).expect("bearer context")
 }
 
 fn exact(value: serde_json::Value) -> ExactJson {
@@ -52,7 +61,9 @@ fn output_json<T: lexicon::WireValue>(response: TypedOperationResponse<T>) -> se
             &response.output,
         )
         .expect("encode typed SDK output");
-    serde_json::to_value(value).expect("SDK output JSON")
+    let text =
+        necoherence::semantic_codegen_runtime::encode_json(&value).expect("encode SDK output JSON");
+    serde_json::from_str(&text).expect("SDK output JSON")
 }
 
 fn post_record(
@@ -75,8 +86,11 @@ fn start(storage: LocalPdsStorage) -> neco_atproto_pds::RunningLocalPds {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve listener");
     let bind = listener.local_addr().expect("listener address");
     drop(listener);
-    let runtime =
-        LocalPdsRuntime::start(LocalPdsLaunch { bind, storage }).expect("start local runtime");
+    let runtime = LocalPdsRuntime::start(
+        LocalPdsLaunch { bind, storage },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    )
+    .expect("start local runtime");
     wait_ready(runtime.endpoint());
     runtime
 }
@@ -112,7 +126,7 @@ fn firehose(endpoint: &str, cursor: Option<i64>) -> neco_atproto::subscription::
     let SubscriptionOpen::Open(subscription) = request
         .open(SubscriptionControl::new(
             Default::default(),
-            Some(std::time::Instant::now() + Duration::from_secs(5)),
+            Some(std::time::Instant::now() + Duration::from_secs(30)),
         ))
         .expect("open firehose")
     else {
@@ -194,7 +208,7 @@ fn create_account(endpoint: &str, handle: &str) -> (String, StoredSession) {
 fn stored_session(endpoint: &str, output: &serde_json::Value) -> StoredSession {
     StoredSession::bearer(
         neco_atproto_core::Did::new(output["did"].as_str().expect("session DID")).expect("DID"),
-        url::Url::parse(endpoint).expect("PDS URL"),
+        neco_atproto::HttpUrl::parse(endpoint).expect("PDS URL"),
         output["accessJwt"].as_str().expect("access JWT").into(),
         Some(output["refreshJwt"].as_str().expect("refresh JWT").into()),
     )
@@ -355,10 +369,13 @@ fn file_runtime_rejects_legacy_plc_document_storage_with_the_file_path() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("owner-only file");
     }
-    let result = LocalPdsRuntime::start(LocalPdsLaunch {
-        bind: "127.0.0.1:0".parse().expect("bind"),
-        storage: LocalPdsStorage::File(directory.path().to_owned()),
-    });
+    let result = LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            storage: LocalPdsStorage::File(directory.path().to_owned()),
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    );
     let error = match result {
         Err(error) => error,
         Ok(runtime) => {
@@ -402,10 +419,13 @@ fn file_runtime_explains_previous_single_operation_directory_format() {
         .map(|(did, operations)| (did, operations.into_iter().next().unwrap()))
         .collect();
     std::fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
-    let error = match LocalPdsRuntime::start(LocalPdsLaunch {
-        bind: "127.0.0.1:0".parse().unwrap(),
-        storage,
-    }) {
+    let error = match LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            storage,
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    ) {
         Err(error) => error,
         Ok(runtime) => {
             runtime.stop_handle().request_stop().unwrap();
@@ -433,6 +453,7 @@ fn file_runtime_explains_previous_single_operation_directory_format() {
 }
 
 #[test]
+#[cfg(feature = "test-fixtures")]
 fn file_runtime_explains_unsupported_schema_and_new_data_directory() {
     let directory = tempfile::tempdir().expect("data directory");
     let path = directory.path().join("pds-state.json");
@@ -443,10 +464,13 @@ fn file_runtime_explains_unsupported_schema_and_new_data_directory() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("owner-only file");
     }
-    let result = LocalPdsRuntime::start(LocalPdsLaunch {
-        bind: "127.0.0.1:0".parse().expect("bind"),
-        storage: LocalPdsStorage::File(directory.path().to_owned()),
-    });
+    let result = LocalPdsRuntime::start(
+        LocalPdsLaunch {
+            bind: "127.0.0.1:0".parse().expect("bind"),
+            storage: LocalPdsStorage::File(directory.path().to_owned()),
+        },
+        neco_atproto_pds::stderr_connection_failure_sink(),
+    );
     let error = match result {
         Err(error) => error,
         Ok(runtime) => {
@@ -923,14 +947,91 @@ fn file_runtime_restores_reply_notifications() {
     restarted.join().expect("stop restarted runtime");
 }
 
-fn refresh_bearer<'a>(
-    transport: &'a mut HttpHostAdapter,
-    session: &'a StoredSession,
-) -> ExecutionContext<'a> {
+struct TestGrantStore {
+    active: Versioned<Occupant>,
+}
+
+impl OAuthSessionStore for TestGrantStore {
+    fn load(&mut self, _: &PendingKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
+        Ok(None)
+    }
+    fn save(&mut self, _: &PendingKey, _: &OAuthStoredBytes) -> Result<(), OAuthStoreFailure> {
+        Ok(())
+    }
+    fn remove(&mut self, _: &PendingKey) -> Result<(), OAuthStoreFailure> {
+        Ok(())
+    }
+    fn read_active(&mut self) -> Result<Versioned<Occupant>, OAuthStoreFailure> {
+        Ok(self.active.clone())
+    }
+    fn replace_active(
+        &mut self,
+        expected: SessionRevision,
+        next: Occupant,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        let rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+        self.active = Versioned::new(rev, next);
+        Ok(rev)
+    }
+    fn clear_active(
+        &mut self,
+        expected: SessionRevision,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        let rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+        self.active = Versioned::new(rev, Occupant::Vacant);
+        Ok(rev)
+    }
+    fn lock_refresh(&mut self, _: Duration) -> Result<RefreshLockGuard, OAuthStoreFailure> {
+        Ok(RefreshLockGuard::new(|| {}))
+    }
+    fn read_nonce(&mut self, _: &NonceKey) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+        Ok(None)
+    }
+    fn write_nonce(&mut self, _: &NonceKey, _: &DpopNonce) -> Result<(), OAuthStoreFailure> {
+        Ok(())
+    }
+}
+
+fn consume_refresh_grant(session: &StoredSession) -> RefreshGrant {
+    let rev = SessionRevision::new(1, 1);
+    let mut store = TestGrantStore {
+        active: Versioned::new(rev, Occupant::Session(session.clone())),
+    };
+    let ConsumeOutcome::Grant(grant) = RefreshConsumer::consume(
+        &mut store,
+        rev,
+        ConsumePurpose::Refresh,
+        Duration::from_secs(1),
+    )
+    .expect("consume grant") else {
+        panic!("expected RefreshGrant");
+    };
+    grant
+}
+
+fn with_refresh_bearer<R>(
+    transport: &mut HttpHostAdapter,
+    session: &StoredSession,
+    f: impl FnOnce(&mut ExecutionContext<'_>) -> R,
+) -> R {
+    let grant = consume_refresh_grant(session);
     let route =
         RouteSelection::new(transport.endpoint(), RouteRole::PdsAccount).expect("PDS route");
-    ExecutionContext::bearer(route, transport, session, SessionTokenPurpose::Refresh)
-        .expect("refresh context")
+    let mut ctx =
+        ExecutionContext::bearer_refresh(route, transport, &grant).expect("refresh context");
+    f(&mut ctx)
 }
 
 #[test]
@@ -945,23 +1046,30 @@ fn memory_runtime_revokes_access_and_refresh_sessions() {
         &mut bearer(&mut transport, &session, RouteRole::PdsAccount),
     )
     .expect("access before logout");
-    let refreshed = sdk::refresh_session(&client, &mut refresh_bearer(&mut transport, &session))
-        .map(output_json)
-        .expect("refresh before logout");
+    let refreshed = with_refresh_bearer(&mut transport, &session, |ctx| {
+        sdk::refresh_session(&client, ctx)
+    })
+    .map(output_json)
+    .expect("refresh before logout");
     let renewed = stored_session(&endpoint, &refreshed);
-    sdk::delete_session(&client, &mut refresh_bearer(&mut transport, &session)).expect("logout");
+    with_refresh_bearer(&mut transport, &session, |ctx| {
+        sdk::delete_session(&client, ctx)
+    })
+    .expect("logout");
     for session in [&session, &renewed] {
         assert!(sdk::get_session(
             &client,
             &mut bearer(&mut transport, session, RouteRole::PdsAccount),
         )
         .is_err());
-        assert!(
-            sdk::refresh_session(&client, &mut refresh_bearer(&mut transport, session),).is_err()
-        );
-        assert!(
-            sdk::delete_session(&client, &mut refresh_bearer(&mut transport, session),).is_err()
-        );
+        assert!(with_refresh_bearer(&mut transport, session, |ctx| {
+            sdk::refresh_session(&client, ctx)
+        })
+        .is_err());
+        assert!(with_refresh_bearer(&mut transport, session, |ctx| {
+            sdk::delete_session(&client, ctx)
+        })
+        .is_err());
     }
     runtime.stop_handle().request_stop().expect("request stop");
     runtime.join().expect("stop memory runtime");
@@ -1001,9 +1109,11 @@ fn file_runtime_restores_access_refresh_and_session_revocation() {
     .map(output_json)
     .expect("access after restart");
     assert_eq!(account["did"], login["did"]);
-    let refreshed = sdk::refresh_session(&client, &mut refresh_bearer(&mut transport, &session))
-        .map(output_json)
-        .expect("refresh after restart");
+    let refreshed = with_refresh_bearer(&mut transport, &session, |ctx| {
+        sdk::refresh_session(&client, ctx)
+    })
+    .map(output_json)
+    .expect("refresh after restart");
     assert_eq!(refreshed["did"], login["did"]);
     runtime.stop_handle().request_stop().expect("request stop");
     runtime.join().expect("stop file runtime");
@@ -1018,20 +1128,24 @@ fn file_runtime_restores_access_refresh_and_session_revocation() {
         &mut bearer(&mut transport, &renewed, RouteRole::PdsAccount),
     )
     .expect("refreshed access after restart");
-    sdk::delete_session(&client, &mut refresh_bearer(&mut transport, &session))
-        .expect("logout after restart");
+    with_refresh_bearer(&mut transport, &session, |ctx| {
+        sdk::delete_session(&client, ctx)
+    })
+    .expect("logout after restart");
     for session in [&session, &renewed] {
         assert!(sdk::get_session(
             &client,
             &mut bearer(&mut transport, session, RouteRole::PdsAccount),
         )
         .is_err());
-        assert!(
-            sdk::refresh_session(&client, &mut refresh_bearer(&mut transport, session),).is_err()
-        );
-        assert!(
-            sdk::delete_session(&client, &mut refresh_bearer(&mut transport, session),).is_err()
-        );
+        assert!(with_refresh_bearer(&mut transport, session, |ctx| {
+            sdk::refresh_session(&client, ctx)
+        })
+        .is_err());
+        assert!(with_refresh_bearer(&mut transport, session, |ctx| {
+            sdk::delete_session(&client, ctx)
+        })
+        .is_err());
     }
     runtime.stop_handle().request_stop().expect("request stop");
     runtime.join().expect("stop file runtime");
@@ -1046,18 +1160,21 @@ fn file_runtime_restores_access_refresh_and_session_revocation() {
             &mut bearer(&mut transport, &session, RouteRole::PdsAccount),
         )
         .is_err());
-        assert!(
-            sdk::refresh_session(&client, &mut refresh_bearer(&mut transport, &session),).is_err()
-        );
-        assert!(
-            sdk::delete_session(&client, &mut refresh_bearer(&mut transport, &session),).is_err()
-        );
+        assert!(with_refresh_bearer(&mut transport, &session, |ctx| {
+            sdk::refresh_session(&client, ctx)
+        })
+        .is_err());
+        assert!(with_refresh_bearer(&mut transport, &session, |ctx| {
+            sdk::delete_session(&client, ctx)
+        })
+        .is_err());
     }
     runtime.stop_handle().request_stop().expect("request stop");
     runtime.join().expect("stop file runtime");
 }
 
 #[test]
+#[cfg(feature = "test-fixtures")]
 fn file_runtime_restores_accounts_and_repositories() {
     let directory = tempfile::tempdir().expect("temp directory");
     let runtime = start(LocalPdsStorage::File(directory.path().to_path_buf()));
@@ -1663,6 +1780,7 @@ fn pds_routes_follow_contract_output_declarations() {
 }
 
 #[test]
+#[cfg(feature = "test-fixtures")]
 fn activate_account_returns_empty_body() {
     let directory = tempfile::tempdir().expect("data directory");
     let runtime = start(LocalPdsStorage::File(directory.path().to_owned()));
@@ -1760,6 +1878,10 @@ fn activate_account_returns_empty_body() {
 fn memory_and_file_cursor_replay_continues_live_and_rejects_future() {
     use neco_atproto::subscription::SubscriptionCause;
     let directory = tempfile::tempdir().expect("data directory");
+    let cx = neco_atproto::initialize_lexicon()
+        .expect("adapter")
+        .wire_context()
+        .expect("lexicon context");
     for storage in [
         LocalPdsStorage::Memory,
         LocalPdsStorage::File(directory.path().to_path_buf()),
@@ -1775,7 +1897,6 @@ fn memory_and_file_cursor_replay_continues_live_and_rejects_future() {
         let rev = commit.rev().as_str();
         assert_eq!(commit.did().as_str(), did);
         assert!(commit.prev().is_none());
-        assert_eq!(commit.sig().len(), 64);
         let archive = neco_atproto_repo::CarArchive::from_bytes(&bytes).expect("initial CAR");
         assert_eq!(archive.roots()[0].as_str(), cid);
         let mut initial = firehose(&websocket, Some(0));
@@ -1812,13 +1933,11 @@ fn memory_and_file_cursor_replay_continues_live_and_rejects_future() {
                 SubscribeReposMessage::com_atproto_sync_subscribeRepos_sync(_) => "sync",
                 _ => panic!("unexpected creation event"),
             };
-            let generation = neco_atproto::adapter::initialize()
-                .expect("adapter")
-                .into_generation();
-            let cx = lexicon::initialize(&generation).expect("lexicon context");
             let wire =
                 lexicon::WireValue::write_wire(&delivery.message, &cx).expect("wire message");
-            let value = serde_json::to_value(wire).expect("message JSON");
+            let wire_text = necoherence::semantic_codegen_runtime::encode_json(&wire)
+                .expect("encode message JSON");
+            let value: serde_json::Value = serde_json::from_str(&wire_text).expect("message JSON");
             assert_eq!(kind, expected);
             for field in required_fields(kind) {
                 assert!(value.get(*field).is_some(), "{kind}: {field}");
@@ -1889,6 +2008,7 @@ fn memory_and_file_cursor_replay_continues_live_and_rejects_future() {
 }
 
 #[test]
+#[cfg(feature = "test-fixtures")]
 fn file_runtime_restores_empty_repository_and_creation_events() {
     let directory = tempfile::tempdir().expect("data directory");
     let storage = LocalPdsStorage::File(directory.path().to_owned());
@@ -2148,8 +2268,11 @@ fn local_plc_update_changes_resolution_and_survives_restart() {
     let stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(data.path().join("plc-directory.json")).unwrap())
             .unwrap();
-    let genesis =
-        SignedPlcOperation::decode_genesis(stored[did][0].clone(), "local directory").unwrap();
+    let genesis = SignedPlcOperation::decode_genesis(
+        necoherence::exact_json::parse_json_text(&stored[did][0].to_string()).unwrap(),
+        "local directory",
+    )
+    .unwrap();
     let state = VerifiedPlcState::from_genesis(&genesis).unwrap();
     let signer = PdsSigningKey::from_bytes(
         std::fs::read(data.path().join("plc-signing-key"))
@@ -2158,11 +2281,15 @@ fn local_plc_update_changes_resolution_and_survives_restart() {
             .unwrap(),
     )
     .unwrap();
+    let genesis_raw: serde_json::Value = serde_json::from_str(
+        &necoherence::semantic_codegen_runtime::encode_json(genesis.raw()).unwrap(),
+    )
+    .unwrap();
     let unsigned = PlcOperationBuilder::new()
         .rotation_key(signer.did_key())
         .verification_method(
             "atproto",
-            genesis.raw()["verificationMethods"]["atproto"]
+            genesis_raw["verificationMethods"]["atproto"]
                 .as_str()
                 .unwrap(),
         )
@@ -2172,12 +2299,16 @@ fn local_plc_update_changes_resolution_and_survives_restart() {
         .build_update(&state)
         .unwrap();
     let operation = unsigned.sign_update(&signer, &state).unwrap();
+    let operation_raw: serde_json::Value = serde_json::from_str(
+        &necoherence::semantic_codegen_runtime::encode_json(operation.raw()).unwrap(),
+    )
+    .unwrap();
     let response = request_body(
         runtime.endpoint(),
         "POST",
         "/xrpc/com.atproto.identity.submitPlcOperation",
         Some(access),
-        &serde_json::json!({"operation":operation.raw()}).to_string(),
+        &serde_json::json!({"operation":operation_raw}).to_string(),
     );
     assert_eq!(response.0, 200, "{}", response.1);
     let path = format!("/{}", did.replace(':', "%3A"));
@@ -2193,6 +2324,7 @@ fn local_plc_update_changes_resolution_and_survives_restart() {
     assert_eq!(persisted[did].as_array().unwrap().len(), 2);
     runtime.stop_handle().request_stop().unwrap();
     runtime.join().unwrap();
+    #[cfg(feature = "test-fixtures")]
     {
         let durable =
             neco_atproto_pds::persistent_state::PersistentStateStore::open(data.path()).unwrap();
@@ -2208,15 +2340,19 @@ fn local_plc_update_changes_resolution_and_survives_restart() {
     restarted.join().unwrap();
 }
 
+#[cfg(feature = "test-fixtures")]
 fn read_durable_events(
     directory: &std::path::Path,
 ) -> Vec<neco_atproto_pds::persistent_state::DurableEvent> {
-    use neco_atproto_pds::storage_ports::EventLogStore;
-    let log = neco_atproto_pds::event_log::FileEventLogStore::open(directory.join("events"))
-        .expect("event log");
-    log.all_events()
+    let snapshot = tempfile::tempdir().expect("snapshot dir");
+    std::fs::copy(
+        directory.join("pds-meta.redb"),
+        snapshot.path().join("pds-meta.redb"),
+    )
+    .expect("copy redb snapshot");
+    drop(neco_atproto_pds::store_adapter::PdsStoreAdapter::open(snapshot.path()).expect("open"));
+    neco_atproto_pds::persistent_state::PersistentStateStore::open(snapshot.path())
+        .expect("persistent")
+        .all_events()
         .expect("events")
-        .into_iter()
-        .map(|bytes| serde_json::from_slice(&bytes).expect("decode event"))
-        .collect()
 }

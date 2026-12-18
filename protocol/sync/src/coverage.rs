@@ -112,4 +112,8 @@ impl PdsEventCoverage {
     pub fn auth_scope(&self) -> &PdsEventAuthScope {
         &self.auth_scope
     }
+
+    pub fn repositories(&self) -> &[String] {
+        &self.repository_set
+    }
 }

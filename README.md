@@ -13,10 +13,10 @@ All five languages share a thin HTTP client entry point (`AtprotoClient` / `clie
 ```rust
 use neco_atproto::AtprotoClient;
 
-let client = AtprotoClient::new("https://bsky.social")?;
-let (authed, _session) = client.login("alice.bsky.social", "app-password")?;
-let profile = authed.get_profile("alice.bsky.social")?;
-let post = authed.create_post("Hello from neco-atproto", None)?;
+let mut client = AtprotoClient::new("https://bsky.social")?;
+let _session = client.login("alice.bsky.social", "app-password")?;
+let profile = client.get_profile("alice.bsky.social")?;
+let post = client.create_post("Hello from neco-atproto", None)?;
 ```
 
 See each language package README for installation and the matching quickstart:
@@ -139,7 +139,7 @@ Current runtime baselines intentionally target current stable and LTS series:
 - TypeScript: Node 22 or later
 - Java: Java 21 with Gradle 9.8.1
 - Gleam: Erlang target
-- Shared foundation: `necoherence` 0.4.0
+- Shared foundation: `necoherence` 0.5.0
 
 See [docs/verification.md](docs/verification.md) for detailed verification scope and fuzzing commands.
 
@@ -152,7 +152,7 @@ When you want to move beyond single XRPC calls and run validated multi-step plan
 - [Goals, recipes, and foundations](docs/goals-and-foundations.md): how multi-step goals and recipes work and how neco-atproto builds on necoherence and neco-quotient
 - [Five-language SDK correspondence](docs/languages.md): module matrix, runtime requirements, and Rust-specific extensions
 - [Lexicon code generation](docs/codegen.md): Lexicon scope, hash-verified upstream fetching, `--demand` subset materialization, and generated outputs
-- [PDS specification](docs/pds.md): HTTP XRPC routes, schema v6 persistence, firehose replay, imports, and PLC updates
+- [PDS specification](docs/pds.md): HTTP XRPC routes, schema v8 persistence, firehose replay, imports, and PLC updates
 - [Verification and trust evidence](docs/verification.md): interop suites, crypto/encoding differential tests, and boundary fuzzing reproduction
 
 ## Security and contributing

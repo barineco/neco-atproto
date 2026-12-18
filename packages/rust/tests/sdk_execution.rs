@@ -2,7 +2,7 @@ mod support;
 use neco_atproto::{
     self as sdk, Client, ExecutionContext, ExecutionEvidence, InputBody, OperationInput,
     OperationOutput, OperationSelection, PolicyFailure, RouteRole, RouteSelection, SdkCause,
-    SdkFailureKind, ServiceCredential, ServiceTokenPurpose, SessionTokenPurpose,
+    SdkFailureKind, ServiceCredential, ServiceTokenPurpose,
 };
 use neco_atproto_xrpc::{
     ExecutionFailure, HttpHostAdapter, OperationExecution, OperationExecutor, XrpcOrigin,
@@ -83,7 +83,7 @@ fn host(origin: &str) -> HttpHostAdapter {
 fn session(origin: &str) -> sdk::credentials::StoredSession {
     sdk::credentials::StoredSession::bearer(
         neco_atproto_core::Did::new("did:plc:issuer").unwrap(),
-        origin.parse().unwrap(),
+        sdk::HttpUrl::parse(origin).unwrap(),
         "access-secret".into(),
         Some("refresh-secret".into()),
     )
@@ -155,7 +155,7 @@ fn json_preservation_repeated_query_defaults_unknown_output() {
     let OperationOutput::Json(value) = response.output else {
         panic!()
     };
-    let typed = sdk::adapter::codec(value.type_id());
+    let typed = sdk::adapter::codec(value.type_id()).unwrap();
     let sdk::adapter::CodecLookup::Codec(codec) = typed else {
         panic!()
     };
@@ -177,9 +177,7 @@ fn unit_and_binary_content_length_and_media_type() {
     let mut executor = host(&origin);
     let session = session(&origin);
     let route = RouteSelection::new(&origin, RouteRole::PdsRepository).unwrap();
-    let mut context =
-        ExecutionContext::bearer(route, &mut executor, &session, SessionTokenPurpose::Access)
-            .unwrap();
+    let mut context = ExecutionContext::bearer(route, &mut executor, &session).unwrap();
     let response = client
         .execute(
             OperationSelection::Lexicon("com.atproto.repo.importRepo"),
@@ -229,7 +227,6 @@ fn unit_and_binary_invalid_before_dispatch() {
             RouteSelection::new(executor.endpoint(), RouteRole::PdsRepository).unwrap(),
             &mut executor,
             &session,
-            SessionTokenPurpose::Access,
         )
         .unwrap();
         let result = client.execute(
@@ -281,7 +278,7 @@ fn anonymous_bearer_local_origin_app_password_save_decode_dispatch() {
     let auth: serde_json::Value = response.http.decode_json().unwrap();
     let original = sdk::credentials::StoredSession::bearer(
         neco_atproto_core::Did::new(auth["did"].as_str().unwrap()).unwrap(),
-        origin.parse().unwrap(),
+        sdk::HttpUrl::parse(&origin).unwrap(),
         auth["accessJwt"].as_str().unwrap().into(),
         Some(auth["refreshJwt"].as_str().unwrap().into()),
     )
@@ -290,13 +287,16 @@ fn anonymous_bearer_local_origin_app_password_save_decode_dispatch() {
     let restored =
         sdk::credentials::StoredSession::decode(sdk::oauth::OAuthNetwork::Public, &encoded)
             .unwrap();
-    assert_eq!(restored.binding().resource().scheme(), "http");
+    assert!(restored
+        .binding()
+        .resource()
+        .as_str()
+        .starts_with("http://"));
     drop(context);
     let mut context = ExecutionContext::bearer(
         RouteSelection::new(&origin, RouteRole::PdsAccount).unwrap(),
         &mut executor,
         &restored,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     client
@@ -356,7 +356,6 @@ fn anonymous_bearer_local_origin_explicit_policy_and_other_subject() {
         RouteSelection::new(&origin, RouteRole::PdsRepository).unwrap(),
         &mut executor,
         &session,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     client.execute(OperationSelection::Lexicon("com.atproto.repo.deleteRecord"), OperationInput { parameters: exact("{}"), body: InputBody::Json(exact("{\"repo\":\"different.test\",\"collection\":\"app.bsky.feed.post\",\"rkey\":\"abc\"}")) }, &mut context).unwrap();
@@ -431,9 +430,19 @@ fn service_and_video_binding_generic_wrapper_and_explicit_provider_rejection() {
         ServiceTokenPurpose::DelegatedService,
         "https://video.bsky.app",
     );
-    for (credential, did, expected) in [
-        (&bad, "did:plc:issuer", PolicyFailure::Audience),
-        (&good, "did:plc:other", PolicyFailure::ProviderSubject),
+    for (credential, did, check) in [
+        (
+            &bad,
+            "did:plc:issuer",
+            (|v: &PolicyFailure| matches!(v, PolicyFailure::Audience))
+                as fn(&PolicyFailure) -> bool,
+        ),
+        (
+            &good,
+            "did:plc:other",
+            (|v: &PolicyFailure| matches!(v, PolicyFailure::ProviderSubject))
+                as fn(&PolicyFailure) -> bool,
+        ),
     ] {
         let mut context = ExecutionContext::service(
             RouteSelection::new("https://video.bsky.app", RouteRole::Video).unwrap(),
@@ -450,7 +459,7 @@ fn service_and_video_binding_generic_wrapper_and_explicit_provider_rejection() {
             b"video",
         );
         let Err(failure) = result else { panic!() };
-        assert!(matches!(failure.cause(), SdkCause::Policy(value) if *value == expected));
+        assert!(matches!(failure.cause(), SdkCause::Policy(value) if check(value)));
     }
     assert_eq!(executor.calls, 0);
 }
@@ -472,9 +481,7 @@ fn service_and_video_binding_header_order_acquisition_and_expiry() {
             ("X-Ordinary".into(), b"two".to_vec()),
         ])
         .unwrap();
-    let mut context =
-        ExecutionContext::bearer(route, &mut executor, &issuer, SessionTokenPurpose::Access)
-            .unwrap();
+    let mut context = ExecutionContext::bearer(route, &mut executor, &issuer).unwrap();
     let response = client.execute(OperationSelection::Lexicon("com.atproto.server.getServiceAuth"), input("{\"aud\":\"did:web:pds.example\",\"lxm\":\"com.atproto.repo.uploadBlob\",\"exp\":1900}"), &mut context).unwrap();
     let token: serde_json::Value = response.http.decode_json().unwrap();
     let credential = ServiceCredential::acquired(
@@ -598,7 +605,10 @@ fn owned_failure_preservation_invalid_output_and_subscription() {
         input("{\"actor\":\"alice.test\"}"),
         &mut context,
     ));
-    assert!(matches!(failure.cause(), SdkCause::Runtime(_)));
+    assert!(matches!(
+        failure.cause(),
+        SdkCause::Wire(wire) if wire.response_kind() == Some(sdk::wire::ResponseKind::Schema)
+    ));
     assert!(failure.observation().is_some());
     assert!(!format!("{failure:?} {failure}").contains("access-secret"));
     rx.recv().unwrap();
@@ -624,21 +634,59 @@ fn oauth_linkage_public_store_failure_and_https_context() {
     impl OAuthSessionStore for FailingStore {
         fn load(
             &mut self,
-            _: &OAuthStoreKey,
+            _: &store::PendingKey,
         ) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
             Err(OAuthStoreFailure::io(
                 OAuthStoreOperation::Load,
-                std::io::ErrorKind::PermissionDenied,
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fail"),
             ))
         }
         fn save(
             &mut self,
-            _: &OAuthStoreKey,
+            _: &store::PendingKey,
             _: &OAuthStoredBytes,
         ) -> Result<(), OAuthStoreFailure> {
             panic!()
         }
-        fn remove(&mut self, _: &OAuthStoreKey) -> Result<(), OAuthStoreFailure> {
+        fn remove(&mut self, _: &store::PendingKey) -> Result<(), OAuthStoreFailure> {
+            panic!()
+        }
+        fn read_active(&mut self) -> Result<slot::Versioned<slot::Occupant>, OAuthStoreFailure> {
+            Err(OAuthStoreFailure::io(
+                OAuthStoreOperation::ReadActive,
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fail"),
+            ))
+        }
+        fn replace_active(
+            &mut self,
+            _: slot::SessionRevision,
+            _: slot::Occupant,
+        ) -> Result<slot::SessionRevision, OAuthStoreFailure> {
+            panic!()
+        }
+        fn clear_active(
+            &mut self,
+            _: slot::SessionRevision,
+        ) -> Result<slot::SessionRevision, OAuthStoreFailure> {
+            panic!()
+        }
+        fn lock_refresh(
+            &mut self,
+            _: Duration,
+        ) -> Result<slot::RefreshLockGuard, OAuthStoreFailure> {
+            panic!()
+        }
+        fn read_nonce(
+            &mut self,
+            _: &store::NonceKey,
+        ) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+            panic!()
+        }
+        fn write_nonce(
+            &mut self,
+            _: &store::NonceKey,
+            _: &DpopNonce,
+        ) -> Result<(), OAuthStoreFailure> {
             panic!()
         }
     }
@@ -677,7 +725,7 @@ fn oauth_linkage_public_store_failure_and_https_context() {
     );
     let failure = failure(result);
     assert!(
-        matches!(failure.cause(), SdkCause::OAuth(cause) if cause.kind == OAuthFailureKind::Store && cause.cause.store_operation == Some(OAuthStoreOperation::Load))
+        matches!(failure.cause(), SdkCause::OAuth(cause) if cause.kind == OAuthFailureKind::Store && cause.cause.store_operation == Some(OAuthStoreOperation::ReadActive))
     );
 }
 
@@ -714,10 +762,10 @@ fn service_and_video_binding_provider_bare_native_output_no_fallback() {
     )
     .unwrap();
     assert_eq!(response.output.jobId, "job");
-    assert!(response
-        .output
-        .extras
-        .contains(&("future".into(), JsonValue::Null)));
+    assert!(response.output.extras.contains(&(
+        "future".into(),
+        necoherence::semantic_codegen_runtime::Nullable::Null,
+    )));
     let ExecutionEvidence::Network(evidence) = response.execution else {
         panic!()
     };
@@ -736,7 +784,10 @@ fn service_and_video_binding_provider_bare_native_output_no_fallback() {
     ) else {
         panic!()
     };
-    assert!(matches!(failure.cause(), SdkCause::Runtime(_)));
+    assert!(matches!(
+        failure.cause(),
+        SdkCause::Wire(wire) if wire.response_kind() == Some(sdk::wire::ResponseKind::Schema)
+    ));
     let requests = requests.lock();
     assert_eq!(requests.len(), 2);
     assert!(requests[0]
@@ -768,7 +819,10 @@ fn service_and_video_binding_provider_bare_native_output_no_fallback() {
     let Err(failure) = sdk::sdk::upload_video(&client, &mut context, "video/mp4", b"video") else {
         panic!()
     };
-    assert!(matches!(failure.cause(), SdkCause::Runtime(_)));
+    assert!(matches!(
+        failure.cause(),
+        SdkCause::Wire(wire) if wire.response_kind() == Some(sdk::wire::ResponseKind::Schema)
+    ));
 }
 
 #[test]
@@ -806,7 +860,6 @@ fn json_preservation_exact_query_integer_is_checked_before_dispatch() {
         RouteSelection::new("https://pds.example", RouteRole::PdsAccount).unwrap(),
         &mut executor,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let result = client.execute(
@@ -834,7 +887,6 @@ fn json_preservation_exact_query_integer_is_checked_before_dispatch() {
         RouteSelection::new("https://pds.example", RouteRole::PdsAccount).unwrap(),
         &mut executor,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     for number in [
@@ -873,7 +925,6 @@ fn service_and_video_binding_acquisition_from_actual_context_and_checked_expiry(
         RouteSelection::new(&origin, RouteRole::PdsAccount).unwrap(),
         &mut executor,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let credential = client
@@ -881,8 +932,8 @@ fn service_and_video_binding_acquisition_from_actual_context_and_checked_expiry(
         .unwrap();
     assert_eq!(credential.audience().as_str(), "did:web:127.0.0.1");
     assert_eq!(
-        credential.issuer_resource().as_url(),
-        issuer.binding().resource()
+        credential.issuer_resource().as_url().as_str(),
+        issuer.binding().resource().as_str()
     );
     assert_eq!(credential.issuer_account(), issuer.binding().did());
     assert_eq!(credential.lxm().as_str(), "com.atproto.repo.uploadBlob");
@@ -903,7 +954,6 @@ fn service_and_video_binding_acquisition_from_actual_context_and_checked_expiry(
         RouteSelection::new("https://pds.example", RouteRole::PdsAccount).unwrap(),
         &mut executor,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let Err(failure) = client.acquire_bluesky_video_upload(&mut context, u64::MAX) else {
@@ -917,19 +967,91 @@ fn service_and_video_binding_acquisition_from_actual_context_and_checked_expiry(
 
 #[test]
 fn anonymous_bearer_local_origin_refresh_is_selected_explicitly() {
+    use sdk::oauth::{
+        slot::*, store::*, DpopNonce, OAuthSessionStore, OAuthStoreFailure, OAuthStoredBytes,
+    };
     use std::collections::BTreeMap;
     use support::{mock_response, MockExecutor};
+
+    struct GrantStore {
+        active: Versioned<Occupant>,
+    }
+    impl OAuthSessionStore for GrantStore {
+        fn load(&mut self, _: &PendingKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
+            Ok(None)
+        }
+        fn save(&mut self, _: &PendingKey, _: &OAuthStoredBytes) -> Result<(), OAuthStoreFailure> {
+            Ok(())
+        }
+        fn remove(&mut self, _: &PendingKey) -> Result<(), OAuthStoreFailure> {
+            Ok(())
+        }
+        fn read_active(&mut self) -> Result<Versioned<Occupant>, OAuthStoreFailure> {
+            Ok(self.active.clone())
+        }
+        fn replace_active(
+            &mut self,
+            expected: SessionRevision,
+            next: Occupant,
+        ) -> Result<SessionRevision, OAuthStoreFailure> {
+            if self.active.revision != expected {
+                return Err(OAuthStoreFailure::superseded(
+                    expected,
+                    self.active.revision,
+                ));
+            }
+            let rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+            self.active = Versioned::new(rev, next);
+            Ok(rev)
+        }
+        fn clear_active(
+            &mut self,
+            expected: SessionRevision,
+        ) -> Result<SessionRevision, OAuthStoreFailure> {
+            if self.active.revision != expected {
+                return Err(OAuthStoreFailure::superseded(
+                    expected,
+                    self.active.revision,
+                ));
+            }
+            let rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+            self.active = Versioned::new(rev, Occupant::Vacant);
+            Ok(rev)
+        }
+        fn lock_refresh(&mut self, _: Duration) -> Result<RefreshLockGuard, OAuthStoreFailure> {
+            Ok(RefreshLockGuard::new(|| {}))
+        }
+        fn read_nonce(&mut self, _: &NonceKey) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+            Ok(None)
+        }
+        fn write_nonce(&mut self, _: &NonceKey, _: &DpopNonce) -> Result<(), OAuthStoreFailure> {
+            Ok(())
+        }
+    }
+
     let client = Client::new().unwrap();
     let issuer = session("http://127.0.0.1:2583");
+    let rev = SessionRevision::new(1, 1);
+    let mut store = GrantStore {
+        active: Versioned::new(rev, Occupant::Session(issuer.clone())),
+    };
+    let ConsumeOutcome::Grant(grant) = RefreshConsumer::consume(
+        &mut store,
+        rev,
+        ConsumePurpose::Refresh,
+        Duration::from_secs(1),
+    )
+    .unwrap() else {
+        panic!("expected RefreshGrant");
+    };
     let (mut executor, requests) = MockExecutor::with_endpoint(
         "http://127.0.0.1:2583",
         vec![mock_response(200, BTreeMap::new(), Vec::new())],
     );
-    let mut context = ExecutionContext::bearer(
+    let mut context = ExecutionContext::bearer_refresh(
         RouteSelection::new("http://127.0.0.1:2583", RouteRole::PdsAccount).unwrap(),
         &mut executor,
-        &issuer,
-        SessionTokenPurpose::Refresh,
+        &grant,
     )
     .unwrap();
     client
@@ -944,11 +1066,11 @@ fn anonymous_bearer_local_origin_refresh_is_selected_explicitly() {
         "Bearer refresh-secret"
     );
     drop(context);
+    drop(grant);
     let mut context = ExecutionContext::bearer(
         RouteSelection::new("http://127.0.0.1:2583", RouteRole::PdsAccount).unwrap(),
         &mut executor,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let result = client.execute(
@@ -970,14 +1092,15 @@ fn service_and_video_binding_coordinates_and_other_video_lexicons() {
     let client = Client::new().unwrap();
     let issuer = session("https://pds.example:8443");
     let mut executor = no_dispatch("https://video.bsky.app");
-    for (audience, lxm, expires, purpose, recipient, expected) in [
+    for (audience, lxm, expires, purpose, recipient, check) in [
         (
             "did:web:pds.example",
             "app.bsky.video.uploadVideo",
             1900,
             ServiceTokenPurpose::DelegatedService,
             "https://video.bsky.app",
-            PolicyFailure::MethodBinding,
+            (|v: &PolicyFailure| matches!(v, PolicyFailure::MethodBinding))
+                as fn(&PolicyFailure) -> bool,
         ),
         (
             "did:web:pds.example",
@@ -985,7 +1108,7 @@ fn service_and_video_binding_coordinates_and_other_video_lexicons() {
             1900,
             ServiceTokenPurpose::Service,
             "https://video.bsky.app",
-            PolicyFailure::Route,
+            (|v: &PolicyFailure| matches!(v, PolicyFailure::Route)) as fn(&PolicyFailure) -> bool,
         ),
         (
             "did:web:pds.example",
@@ -993,7 +1116,7 @@ fn service_and_video_binding_coordinates_and_other_video_lexicons() {
             100,
             ServiceTokenPurpose::DelegatedService,
             "https://video.bsky.app",
-            PolicyFailure::Expiry,
+            (|v: &PolicyFailure| matches!(v, PolicyFailure::Expiry)) as fn(&PolicyFailure) -> bool,
         ),
         (
             "did:web:pds.example",
@@ -1001,7 +1124,8 @@ fn service_and_video_binding_coordinates_and_other_video_lexicons() {
             1900,
             ServiceTokenPurpose::DelegatedService,
             "https://different.example",
-            PolicyFailure::Recipient,
+            (|v: &PolicyFailure| matches!(v, PolicyFailure::Recipient))
+                as fn(&PolicyFailure) -> bool,
         ),
     ] {
         let credential = service(&issuer, audience, lxm, expires, purpose, recipient);
@@ -1021,7 +1145,7 @@ fn service_and_video_binding_coordinates_and_other_video_lexicons() {
         ) else {
             panic!()
         };
-        assert!(matches!(failure.cause(), SdkCause::Policy(value) if *value == expected));
+        assert!(matches!(failure.cause(), SdkCause::Policy(value) if check(value)));
     }
     assert_eq!(executor.calls, 0);
     let headers = BTreeMap::from([("Content-Type".into(), "application/json".into())]);
@@ -1083,7 +1207,6 @@ fn owned_failure_preservation_declared_remote_error() {
         RouteSelection::new("https://pds.example", RouteRole::PdsAccount).unwrap(),
         &mut executor,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let failure = failure(client.execute(
@@ -1148,7 +1271,6 @@ fn owned_failure_preservation_reducer_rejection_retains_original_type() {
         RouteSelection::new("https://pds.example", RouteRole::PdsRepository).unwrap(),
         &mut executor,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let failure = failure(client.execute(
@@ -1190,7 +1312,6 @@ fn service_and_video_binding_generic_audience_reference_stays_explicit() {
         RouteSelection::new("https://pds.example", RouteRole::PdsAccount).unwrap(),
         &mut gateway,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let credential = client
@@ -1252,7 +1373,6 @@ fn service_and_video_binding_ipv6_hostname_is_provider_literal_only() {
         RouteSelection::new("http://[::1]:2583", RouteRole::PdsAccount).unwrap(),
         &mut executor,
         &issuer,
-        SessionTokenPurpose::Access,
     )
     .unwrap();
     let credential = client

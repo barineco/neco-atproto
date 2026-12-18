@@ -83,7 +83,12 @@ pub(crate) fn issue_session_pair(
         account::validate_credentials(core, &input)?
             .get("did")
             .and_then(|value| value.as_str())
-            .ok_or_else(|| PdsContextError::InvalidRequest(ServerFailure::new("did required")))?
+            .ok_or_else(|| {
+                PdsContextError::InvalidRequest(ServerFailure::new(
+                    "issue_session_pair",
+                    "did required",
+                ))
+            })?
             .to_owned()
     } else {
         extract_did_from_input(&input)?

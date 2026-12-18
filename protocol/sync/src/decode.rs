@@ -34,7 +34,10 @@ impl RawFrame {
 pub fn split_frame(raw_bytes: &[u8]) -> Result<RawFrame, SyncError> {
     let (header, header_len) = neco_cbor::decode_one(raw_bytes).map_err(SyncError::CborDecode)?;
     let kind = parse_frame_kind(&header)?;
-    Ok(RawFrame::new(kind, raw_bytes[header_len..].to_vec()))
+    let payload = raw_bytes
+        .get(header_len..)
+        .ok_or(SyncError::InvalidFrame("frame payload truncated"))?;
+    Ok(RawFrame::new(kind, payload.to_vec()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,7 +336,10 @@ fn parse_frame_kind(header: &CborValue) -> Result<RawFrameKind, SyncError> {
         CborValue::Unsigned(1) => {
             let kind = header
                 .required_text("t")
-                .map_err(|_| SyncError::InvalidHeader("missing or invalid t field"))?;
+                .map_err(|cause| SyncError::HeaderAccess {
+                    condition: "missing or invalid t field",
+                    cause,
+                })?;
             Ok(RawFrameKind::Message(parse_message_kind(kind)?))
         }
         CborValue::Negative(-1) => Ok(RawFrameKind::Error),
@@ -374,14 +380,20 @@ fn decode_commit(payload: &[u8]) -> Result<CommitEvent, SyncError> {
     let value = decode_payload(payload)?;
     let seq = value
         .required_unsigned("seq")
-        .map_err(|_| SyncError::Decode("missing or invalid seq"))?;
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid seq",
+            cause,
+        })?;
     let repo = decode_did(&value, "repo", "invalid repo did")?;
     let commit = decode_cid_field(&value, "commit", "invalid commit cid")?;
     let rev = decode_tid(&value, "rev", "invalid rev")?;
     let since = decode_optional_tid(&value, "since", "invalid since")?;
     let blocks = value
         .required_bytes("blocks")
-        .map_err(|_| SyncError::Decode("missing or invalid blocks"))?
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid blocks",
+            cause,
+        })?
         .to_vec();
     let ops = decode_ops(&value)?;
     let time = decode_optional_text(&value, "time", "invalid time")?;
@@ -406,7 +418,10 @@ fn decode_info(payload: &[u8]) -> Result<SyncEvent, SyncError> {
     let value = decode_payload(payload)?;
     let name = value
         .required_text("name")
-        .map_err(|_| SyncError::Decode("missing or invalid name"))?
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid name",
+            cause,
+        })?
         .to_string();
     let message = decode_optional_text(&value, "message", "invalid message")?;
 
@@ -421,15 +436,24 @@ fn decode_sync(payload: &[u8]) -> Result<SyncSnapshotEvent, SyncError> {
     let value = decode_payload(payload)?;
     let seq = value
         .required_unsigned("seq")
-        .map_err(|_| SyncError::Decode("missing or invalid seq"))?;
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid seq",
+            cause,
+        })?;
     let did = decode_did(&value, "did", "invalid did")?;
     let blocks = value
         .required_bytes("blocks")
-        .map_err(|_| SyncError::Decode("missing or invalid blocks"))?
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid blocks",
+            cause,
+        })?
         .to_vec();
     let rev = value
         .required_text("rev")
-        .map_err(|_| SyncError::Decode("missing or invalid rev"))?
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid rev",
+            cause,
+        })?
         .to_string();
     let time = decode_datetime(&value, "time", "invalid time")?;
 
@@ -446,7 +470,10 @@ fn decode_identity(payload: &[u8]) -> Result<IdentityEvent, SyncError> {
     let value = decode_payload(payload)?;
     let seq = value
         .required_unsigned("seq")
-        .map_err(|_| SyncError::Decode("missing or invalid seq"))?;
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid seq",
+            cause,
+        })?;
     let did = decode_did(&value, "did", "invalid did")?;
     let time = decode_datetime(&value, "time", "invalid time")?;
     let handle = decode_optional_handle(&value, "handle", "invalid handle")?;
@@ -463,12 +490,18 @@ fn decode_account(payload: &[u8]) -> Result<AccountEvent, SyncError> {
     let value = decode_payload(payload)?;
     let seq = value
         .required_unsigned("seq")
-        .map_err(|_| SyncError::Decode("missing or invalid seq"))?;
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid seq",
+            cause,
+        })?;
     let did = decode_did(&value, "did", "invalid did")?;
     let time = decode_datetime(&value, "time", "invalid time")?;
     let active = value
         .required_bool("active")
-        .map_err(|_| SyncError::Decode("missing or invalid active"))?;
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid active",
+            cause,
+        })?;
     let status = decode_optional_text(&value, "status", "invalid status")?;
 
     Ok(AccountEvent {
@@ -487,15 +520,27 @@ fn decode_payload(payload: &[u8]) -> Result<CborValue, SyncError> {
 fn decode_did(value: &CborValue, key: &str, error: &'static str) -> Result<Did, SyncError> {
     let text = value
         .required_text(key)
-        .map_err(|_| SyncError::Decode(error))?;
-    Did::new(text).map_err(|_| SyncError::Decode(error))
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: error,
+            cause,
+        })?;
+    Did::new(text).map_err(|cause| SyncError::DecodeDid {
+        condition: error,
+        cause,
+    })
 }
 
 fn decode_tid(value: &CborValue, key: &str, error: &'static str) -> Result<Tid, SyncError> {
     let text = value
         .required_text(key)
-        .map_err(|_| SyncError::Decode(error))?;
-    Tid::new(text).map_err(|_| SyncError::Decode(error))
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: error,
+            cause,
+        })?;
+    Tid::new(text).map_err(|cause| SyncError::DecodeTid {
+        condition: error,
+        cause,
+    })
 }
 
 fn decode_optional_tid(
@@ -505,9 +550,14 @@ fn decode_optional_tid(
 ) -> Result<Option<Tid>, SyncError> {
     match value.get(key) {
         None | Some(CborValue::Null) => Ok(None),
-        Some(CborValue::Text(text)) => Tid::new(text)
-            .map(Some)
-            .map_err(|_| SyncError::Decode(error)),
+        Some(CborValue::Text(text)) => {
+            Tid::new(text)
+                .map(Some)
+                .map_err(|cause| SyncError::DecodeTid {
+                    condition: error,
+                    cause,
+                })
+        }
         Some(_) => Err(SyncError::Decode(error)),
     }
 }
@@ -519,8 +569,14 @@ fn decode_datetime(
 ) -> Result<Datetime, SyncError> {
     let text = value
         .required_text(key)
-        .map_err(|_| SyncError::Decode(error))?;
-    Datetime::new(text).map_err(|_| SyncError::Decode(error))
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: error,
+            cause,
+        })?;
+    Datetime::new(text).map_err(|cause| SyncError::DecodeDatetime {
+        condition: error,
+        cause,
+    })
 }
 
 fn decode_optional_handle(
@@ -530,9 +586,14 @@ fn decode_optional_handle(
 ) -> Result<Option<Handle>, SyncError> {
     match value.get(key) {
         None | Some(CborValue::Null) => Ok(None),
-        Some(CborValue::Text(text)) => Handle::new(text)
-            .map(Some)
-            .map_err(|_| SyncError::Decode(error)),
+        Some(CborValue::Text(text)) => {
+            Handle::new(text)
+                .map(Some)
+                .map_err(|cause| SyncError::DecodeHandle {
+                    condition: error,
+                    cause,
+                })
+        }
         Some(_) => Err(SyncError::Decode(error)),
     }
 }
@@ -564,17 +625,26 @@ fn decode_optional_bool(
 fn decode_ops(value: &CborValue) -> Result<Vec<RepoOpMetadata>, SyncError> {
     let array = value
         .required_array("ops")
-        .map_err(|_| SyncError::Decode("missing or invalid ops"))?;
+        .map_err(|cause| SyncError::DecodeAccess {
+            condition: "missing or invalid ops",
+            cause,
+        })?;
     let mut ops = Vec::with_capacity(array.len());
 
     for item in array {
         let action = item
             .required_text("action")
-            .map_err(|_| SyncError::Decode("invalid op action"))?
+            .map_err(|cause| SyncError::DecodeAccess {
+                condition: "invalid op action",
+                cause,
+            })?
             .to_string();
         let path = item
             .required_text("path")
-            .map_err(|_| SyncError::Decode("invalid op path"))?
+            .map_err(|cause| SyncError::DecodeAccess {
+                condition: "invalid op path",
+                cause,
+            })?
             .to_string();
         let cid = decode_optional_cid(item, "cid", "invalid op cid")?;
         let prev = decode_optional_cid(item, "prev", "invalid prev cid")?;
@@ -618,12 +688,50 @@ fn decode_cid_value(value: &CborValue, error: &'static str) -> Result<Cid, SyncE
         return Err(SyncError::Decode(error));
     }
 
-    Cid::new(base32_multibase(cid_bytes)).map_err(|_| SyncError::Decode(error))
+    Cid::new(base32_multibase(cid_bytes)).map_err(|cause| SyncError::DecodeCid {
+        condition: error,
+        cause,
+    })
+}
+
+fn base32_char(index: u16) -> char {
+    match index & 0x1f {
+        0 => 'a',
+        1 => 'b',
+        2 => 'c',
+        3 => 'd',
+        4 => 'e',
+        5 => 'f',
+        6 => 'g',
+        7 => 'h',
+        8 => 'i',
+        9 => 'j',
+        10 => 'k',
+        11 => 'l',
+        12 => 'm',
+        13 => 'n',
+        14 => 'o',
+        15 => 'p',
+        16 => 'q',
+        17 => 'r',
+        18 => 's',
+        19 => 't',
+        20 => 'u',
+        21 => 'v',
+        22 => 'w',
+        23 => 'x',
+        24 => 'y',
+        25 => 'z',
+        26 => '2',
+        27 => '3',
+        28 => '4',
+        29 => '5',
+        30 => '6',
+        _ => '7',
+    }
 }
 
 fn base32_multibase(bytes: &[u8]) -> String {
-    const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-
     let mut encoded = String::with_capacity(1 + (bytes.len() * 8).div_ceil(5));
     encoded.push('b');
 
@@ -639,14 +747,12 @@ fn base32_multibase(bytes: &[u8]) -> String {
         bits += 8;
         while bits >= 5 {
             bits -= 5;
-            let index = ((buffer >> bits) & 0x1f) as usize;
-            encoded.push(BASE32_ALPHABET[index] as char);
+            encoded.push(base32_char(buffer >> bits));
         }
     }
 
     if bits > 0 {
-        let index = ((buffer << (5 - bits)) & 0x1f) as usize;
-        encoded.push(BASE32_ALPHABET[index] as char);
+        encoded.push(base32_char(buffer << (5 - bits)));
     }
 
     encoded

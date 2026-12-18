@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .pds_endpoint()
             .map_err(|failure| failure.clone())?
             .ok_or("PDS endpoint missing")?,
-        serde_json::to_vec(identity.document().raw())?.len()
+        necoherence::semantic_codegen_runtime::encode_json(identity.document().raw())?.len()
     )?;
     let missing = Did::new("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")?;
     let failure = resolver

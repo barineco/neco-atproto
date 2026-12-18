@@ -45,7 +45,7 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
         network,
         RouteRole::PdsAccountGateway,
         |context, did| {
-            let client = Client::new()?;
+            let client = Client::new().map_err(CliFailure::Sdk)?;
             match &invocation {
                 ReadInvocation::Profile { actor, .. } => {
                     let response = sdk::get_profile(
@@ -55,7 +55,8 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
                             actor: actor.clone().unwrap_or_else(|| did.to_owned()),
                             extras: vec![],
                         },
-                    )?;
+                    )
+                    .map_err(CliFailure::Sdk)?;
                     if json {
                         pretty_body(response.http.body())
                     } else {
@@ -72,7 +73,8 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
                             limit: limit.map(Into::into),
                             extras: vec![],
                         },
-                    )?;
+                    )
+                    .map_err(CliFailure::Sdk)?;
                     if json {
                         pretty_body(response.http.body())
                     } else {
@@ -89,7 +91,8 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
                             parentHeight: None,
                             extras: vec![],
                         },
-                    )?;
+                    )
+                    .map_err(CliFailure::Sdk)?;
                     if json {
                         pretty_body(response.http.body())
                     } else {
@@ -108,7 +111,8 @@ pub fn execute(invocation: ReadInvocation) -> Result<String, CliFailure> {
                             seenAt: None,
                             extras: vec![],
                         },
-                    )?;
+                    )
+                    .map_err(CliFailure::Sdk)?;
                     if json {
                         pretty_body(response.http.body())
                     } else {
@@ -153,6 +157,7 @@ fn json_str_field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a str> {
 }
 
 fn format_profile(profile: &lexicon::app_bsky_actor_getProfile__defs_main_output_schema) -> String {
+    let profile = &profile.0;
     let mut out = String::new();
     let handle = if profile.handle.is_empty() {
         "unknown"
@@ -248,13 +253,18 @@ fn format_unavailable_thread_node(out: &mut String, kind: &str, uri: &str, inden
 fn format_otherwise_thread_node(
     out: &mut String,
     kind: &str,
-    extras: &[(String, JsonValue)],
+    extras: &[(
+        String,
+        necoherence::semantic_codegen_runtime::Nullable<JsonValue>,
+    )],
     indent: usize,
 ) {
     if let Some(uri) = extras.iter().find_map(|(k, v)| {
         if k == "uri" {
             match v {
-                JsonValue::Str(s) => Some(s.as_str()),
+                necoherence::semantic_codegen_runtime::Nullable::Value(JsonValue::Str(s)) => {
+                    Some(s.as_str())
+                }
                 _ => None,
             }
         } else {
@@ -493,30 +503,32 @@ mod tests {
     #[test]
     fn human_formatting_renders_profile_timeline_thread_and_notifications() {
         let profile = format_profile(
-            &lexicon::app_bsky_actor_getProfile__defs_main_output_schema {
-                associated: None,
-                avatar: None,
-                banner: None,
-                createdAt: None,
-                debug: None,
-                description: None,
-                did: "did:plc:alice".to_owned(),
-                displayName: Some("Alice".to_owned()),
-                followersCount: Some(3u64.into()),
-                followsCount: None,
-                handle: "alice.test".to_owned(),
-                indexedAt: None,
-                joinedViaStarterPack: None,
-                labels: None,
-                pinnedPost: None,
-                postsCount: None,
-                pronouns: None,
-                status: None,
-                verification: None,
-                viewer: None,
-                website: None,
-                extras: vec![],
-            },
+            &lexicon::app_bsky_actor_getProfile__defs_main_output_schema(
+                lexicon::app_bsky_actor_defs_profileViewDetailed__defs_profileViewDetailed {
+                    associated: None,
+                    avatar: None,
+                    banner: None,
+                    createdAt: None,
+                    debug: None,
+                    description: None,
+                    did: "did:plc:alice".to_owned(),
+                    displayName: Some("Alice".to_owned()),
+                    followersCount: Some(3u64.into()),
+                    followsCount: None,
+                    handle: "alice.test".to_owned(),
+                    indexedAt: None,
+                    joinedViaStarterPack: None,
+                    labels: None,
+                    pinnedPost: None,
+                    postsCount: None,
+                    pronouns: None,
+                    status: None,
+                    verification: None,
+                    viewer: None,
+                    website: None,
+                    extras: vec![],
+                },
+            ),
         );
         assert!(profile.contains("Alice (@alice.test)"));
         assert!(profile.contains("did: did:plc:alice"));

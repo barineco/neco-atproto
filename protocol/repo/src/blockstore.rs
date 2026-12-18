@@ -6,8 +6,6 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 pub enum BlockStoreError {
@@ -173,21 +171,8 @@ impl FileBlockStore {
 
     pub fn block_path(&self, cid: &Cid) -> PathBuf {
         let key = cid.as_str();
-        let prefix = &key[..key.len().min(2)];
+        let prefix: String = key.chars().take(2).collect();
         self.dir.join(prefix).join(key)
-    }
-
-    fn temp_path(&self, cid: &Cid) -> PathBuf {
-        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-        let key = cid.as_str();
-        let prefix = &key[..key.len().min(2)];
-        self.dir.join(prefix).join(format!(
-            ".{}.tmp.{}.{}",
-            key,
-            process::id(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ))
     }
 }
 
@@ -215,29 +200,11 @@ impl BlockStore for FileBlockStore {
             Err(cause) => return Err(cause),
         }
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|cause| io_error("create block shard directory", parent, cause))?;
-        }
-        let temp_path = self.temp_path(&cid);
-        let write_result = (|| -> Result<(), std::io::Error> {
-            use std::io::Write;
-            let mut file = fs::File::create(&temp_path)?;
-            file.write_all(&data)?;
-            file.sync_all()
-        })();
-        if let Err(cause) = write_result {
-            let _ = fs::remove_file(&temp_path);
-            return Err(io_error("write staged block file", &temp_path, cause));
-        }
-
-        match fs::rename(&temp_path, &path) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(&temp_path);
-                Err(io_error("publish block file", &path, error))
-            }
-        }
+        crate::durable::write_durably(&path, &data).map_err(|failure| BlockStoreError::FileIo {
+            operation: failure.step.operation(),
+            path: failure.path,
+            cause: std::sync::Arc::new(failure.source),
+        })
     }
 }
 

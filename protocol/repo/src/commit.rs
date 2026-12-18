@@ -10,7 +10,7 @@ pub struct CommitReference {
     signed_bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum CommitReferenceError {
     Cid(CidBridgeError),
     Decode(Box<CommitDecodeError>),

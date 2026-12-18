@@ -1,8 +1,11 @@
 pub mod client;
 pub mod dpop;
-pub mod http;
+pub(crate) mod http;
 pub mod metadata;
+#[cfg(feature = "test-fixtures")]
 pub mod service;
+#[cfg(not(feature = "test-fixtures"))]
+pub(crate) mod service;
 
 use std::fmt;
 
@@ -52,7 +55,7 @@ impl OAuthAsError {
         self
     }
 
-    pub fn storage(operation: &'static str, source: StorageError) -> Self {
+    pub(crate) fn storage(operation: &'static str, source: StorageError) -> Self {
         Self::new(500, "server_error", operation, source.to_string()).with_source(source)
     }
 

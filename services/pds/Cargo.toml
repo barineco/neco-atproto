@@ -1,6 +1,6 @@
 [package]
 name = "neco-atproto-pds"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -14,13 +14,13 @@ categories = ["web-programming"]
 test-fixtures = []
 
 [dependencies]
-necoherence = { version = "0.4.0" }
-neco-atproto-core = { path = "../../protocol/core", version = "0.3.1" }
-neco-atproto-identity = { path = "../../protocol/identity", version = "0.3.1" }
-neco-atproto-repo = { path = "../../protocol/repo", version = "0.3.1" }
-neco-atproto-server-core = { path = "../core", version = "0.3.1", features = ["host-adapter"] }
-neco-atproto-sync = { path = "../../protocol/sync", version = "0.3.1" }
-neco-atproto-xrpc = { path = "../../protocol/xrpc", version = "0.3.1" }
+necoherence = { version = "0.5.0" }
+neco-atproto-core = { path = "../../protocol/core", version = "0.4.0" }
+neco-atproto-identity = { path = "../../protocol/identity", version = "0.4.0" }
+neco-atproto-repo = { path = "../../protocol/repo", version = "0.4.0" }
+neco-atproto-server-core = { path = "../core", version = "0.4.0", features = ["host-adapter"] }
+neco-atproto-sync = { path = "../../protocol/sync", version = "0.4.0" }
+neco-atproto-xrpc = { path = "../../protocol/xrpc", version = "0.4.0" }
 neco-argon2 = { version = "0.1" }
 neco-base64 = { version = "0.1" }
 neco-secp = { version = "0.2", default-features = false, features = ["getrandom"] }
@@ -37,15 +37,40 @@ futures-util = "0.3"
 url = "2"
 
 [[test]]
+name = "account_lifecycle"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "durable_firehose"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "inactive_import"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "persistence"
+required-features = ["test-fixtures"]
+
+[[test]]
 name = "repo_compatibility"
 harness = false
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "write_transaction"
+required-features = ["test-fixtures"]
 
 [dev-dependencies]
-neco-atproto = { path = "../../packages/rust", version = "0.3.1" }
+neco-atproto = { path = "../../packages/rust", version = "0.4.0" }
+neco-atproto-identity = { path = "../../protocol/identity", version = "0.4.0", features = ["test-support"] }
 tower = "0.5"
 http-body-util = "0.1"
 tempfile = "3"
 neco-base64 = { version = "0.1" }
 neco-secp = { version = "0.2", default-features = false, features = ["nip44"] }
 neco-car = "0.2.0"
-neco-atproto-sync = { path = "../../protocol/sync", version = "0.3.1", features = ["websocket"] }
+neco-atproto-sync = { path = "../../protocol/sync", version = "0.4.0", features = ["websocket"] }
+
+[lints]
+workspace = true

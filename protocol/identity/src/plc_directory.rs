@@ -36,7 +36,7 @@ pub fn build_post_request(
     did: &Did,
     operation: &SignedPlcOperation,
 ) -> Result<PlcPostRequest, IdentityFailure> {
-    let base = url::Url::parse(directory_base).map_err(|_| {
+    let base = url::Url::parse(directory_base).map_err(|e| {
         IdentityFailure::new(
             IdentityFailureKind::Plc,
             "build_plc_post",
@@ -44,6 +44,7 @@ pub fn build_post_request(
             "directory",
             "invalid directory URL",
         )
+        .with_source(e)
     })?;
     let origin = if base.host_str().is_some() {
         base.origin().ascii_serialization()
@@ -65,7 +66,18 @@ pub fn build_post_request(
     {
         return Err(fail("genesis DID differs from requested DID"));
     }
-    if operation.genesis_did().is_some() && operation.raw()["type"] != "plc_operation" {
+    if operation.genesis_did().is_some()
+        && match operation.raw() {
+            necoherence::exact_json::JsonValue::Obj(members) => members
+                .iter()
+                .find(|(k, _)| k == "type")
+                .and_then(|(_, v)| match v {
+                    necoherence::exact_json::JsonValue::Str(s) => Some(s.as_str()),
+                    _ => None,
+                }),
+            _ => None,
+        } != Some("plc_operation")
+    {
         return Err(fail(
             "new directory submission requires current genesis schema",
         ));
@@ -80,8 +92,9 @@ pub fn build_post_request(
     {
         return Err(fail("origin-only directory URL required"));
     }
-    let body = serde_json::to_vec(operation.raw())
-        .map_err(|e| fail("JSON encoding failed").with_witness(e.to_string()))?;
+    let body = necoherence::semantic_codegen_runtime::encode_json(operation.raw())
+        .map(String::into_bytes)
+        .map_err(|e| fail("JSON encoding failed").with_source(e))?;
     Ok(PlcPostRequest {
         url: format!("{}/{}", base.origin().ascii_serialization(), did.as_str()),
         did: did.clone(),
@@ -108,7 +121,13 @@ impl PlcSubmissionObservation {
         let status = raw
             .status
             .to_u64()
-            .and_then(|v| u16::try_from(v).ok())
+            .and_then(|v| {
+                if v <= u64::from(u16::MAX) {
+                    Some(v as u16)
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| {
                 IdentityFailure::new(
                     IdentityFailureKind::MalformedResponse,

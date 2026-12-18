@@ -1,7 +1,11 @@
 use super::metadata::ServerOrigin;
+use super::nonce::{NonceAccess, StoreNonces};
+use super::slot::{Occupant, RefreshLockGuard, SessionRevision, Versioned};
+use super::store::{NonceKey, PendingKey};
 use super::values::{DpopNonce, DpopNonceNamespace, NonceWire, Nonces};
 use super::*;
-use crate::credentials::StoredSession;
+use crate::credentials::{RefreshState, StoredSession};
+use crate::refresh_exchange::{ExchangeReport, RefreshExchange};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -16,33 +20,150 @@ use std::{
 };
 use url::Url;
 
-#[derive(Default)]
 struct Store {
-    values: BTreeMap<OAuthStoreKey, OAuthStoredBytes>,
-    saves: Vec<(OAuthStoreSlot, Value)>,
+    pending: BTreeMap<PendingKey, OAuthStoredBytes>,
+    active: Versioned<Occupant>,
+    nonces: BTreeMap<NonceKey, DpopNonce>,
+    saves: Vec<(&'static str, Value)>,
+    nonce_writes: usize,
     fail_active: bool,
     fail_replacement: bool,
+    fail_nonce_write: bool,
+    supersede_once: Option<StoredSession>,
+}
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            active: Versioned::new(SessionRevision::new(1, 1), Occupant::Vacant),
+            nonces: BTreeMap::new(),
+            saves: Vec::new(),
+            nonce_writes: 0,
+            fail_active: false,
+            fail_replacement: false,
+            fail_nonce_write: false,
+            supersede_once: None,
+        }
+    }
+}
+impl Store {
+    fn active_session(&self) -> Option<&StoredSession> {
+        match &self.active.value {
+            Occupant::Vacant => None,
+            Occupant::Session(session) => Some(session),
+        }
+    }
+    fn active_bytes(&self) -> Option<OAuthStoredBytes> {
+        self.active_session().map(|session| {
+            StoredSession::encode_record(self.active.revision, &Occupant::Session(session.clone()))
+                .unwrap()
+        })
+    }
+    fn nonce_text(&self, origin: &str, namespace: DpopNonceNamespace) -> Option<&str> {
+        let key = NonceKey::from_origin_str(origin, namespace).ok()?;
+        self.nonces.get(&key).map(DpopNonce::text)
+    }
 }
 impl OAuthSessionStore for Store {
-    fn load(&mut self, k: &OAuthStoreKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
-        Ok(self.values.get(k).cloned())
+    fn load(&mut self, k: &PendingKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
+        Ok(self.pending.get(k).cloned())
     }
-    fn save(&mut self, k: &OAuthStoreKey, b: &OAuthStoredBytes) -> Result<(), OAuthStoreFailure> {
+    fn save(&mut self, k: &PendingKey, b: &OAuthStoredBytes) -> Result<(), OAuthStoreFailure> {
         let v: Value = serde_json::from_slice(b.as_bytes()).unwrap();
-        if k.slot() == OAuthStoreSlot::Active
-            && (self.fail_active || (self.fail_replacement && v["credential"]["generation"] == 1))
-        {
-            return Err(OAuthStoreFailure::io(
-                OAuthStoreOperation::Save,
-                std::io::ErrorKind::PermissionDenied,
-            ));
-        }
-        self.saves.push((k.slot(), v));
-        self.values.insert(k.clone(), b.clone());
+        self.saves.push(("pending", v));
+        self.pending.insert(k.clone(), b.clone());
         Ok(())
     }
-    fn remove(&mut self, k: &OAuthStoreKey) -> Result<(), OAuthStoreFailure> {
-        self.values.remove(k);
+    fn remove(&mut self, k: &PendingKey) -> Result<(), OAuthStoreFailure> {
+        self.pending.remove(k);
+        Ok(())
+    }
+    fn read_active(&mut self) -> Result<Versioned<Occupant>, OAuthStoreFailure> {
+        Ok(self.active.clone())
+    }
+    fn replace_active(
+        &mut self,
+        expected: SessionRevision,
+        next: Occupant,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if let Some(other) = self.supersede_once.take() {
+            let next_rev = self.active.revision.next().unwrap();
+            self.active = Versioned::new(next_rev, Occupant::Session(other));
+            return Err(OAuthStoreFailure::superseded(expected, next_rev));
+        }
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        if self.fail_active && matches!(self.active.value, Occupant::Vacant) {
+            return Err(OAuthStoreFailure::io(
+                OAuthStoreOperation::ReplaceActive,
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fail active"),
+            ));
+        }
+        if self.fail_replacement
+            && matches!(
+                self.active.value,
+                Occupant::Session(ref current)
+                    if matches!(current.refresh_state(), RefreshState::Consumed)
+            )
+            && matches!(
+                next,
+                Occupant::Session(ref replacement)
+                    if matches!(replacement.refresh_state(), RefreshState::Available(_))
+            )
+        {
+            return Err(OAuthStoreFailure::io(
+                OAuthStoreOperation::ReplaceActive,
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fail replacement"),
+            ));
+        }
+        let encoded = StoredSession::encode_record(expected, &next).unwrap();
+        let v: Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+        self.saves.push(("active", v));
+        let next_rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+        self.active = Versioned::new(next_rev, next);
+        Ok(next_rev)
+    }
+    fn clear_active(
+        &mut self,
+        expected: SessionRevision,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        if self.active.revision != expected {
+            return Err(OAuthStoreFailure::superseded(
+                expected,
+                self.active.revision,
+            ));
+        }
+        match self.active.value {
+            Occupant::Vacant => Ok(expected),
+            Occupant::Session(_) => {
+                let next_rev = expected.next().ok_or(OAuthStoreFailure::InvalidBytes)?;
+                self.active = Versioned::new(next_rev, Occupant::Vacant);
+                Ok(next_rev)
+            }
+        }
+    }
+    fn lock_refresh(
+        &mut self,
+        _: std::time::Duration,
+    ) -> Result<RefreshLockGuard, OAuthStoreFailure> {
+        Ok(RefreshLockGuard::new(|| {}))
+    }
+    fn read_nonce(&mut self, key: &NonceKey) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+        Ok(self.nonces.get(key).cloned())
+    }
+    fn write_nonce(&mut self, key: &NonceKey, nonce: &DpopNonce) -> Result<(), OAuthStoreFailure> {
+        if self.fail_nonce_write || self.fail_active {
+            return Err(OAuthStoreFailure::io(
+                OAuthStoreOperation::WriteNonce,
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fail nonce write"),
+            ));
+        }
+        self.nonce_writes += 1;
+        self.nonces.insert(key.clone(), nonce.clone());
         Ok(())
     }
 }
@@ -210,7 +331,7 @@ fn configuration() -> necoherence::network_effect::HostConfiguration {
 }
 fn client() -> OAuthClient {
     OAuthClient::loopback(
-        url::Url::parse("http://127.0.0.1:8181/callback").unwrap(),
+        crate::http_url::HttpUrl::parse("http://127.0.0.1:8181/callback").unwrap(),
         vec!["atproto".into(), "transition:generic".into()],
     )
     .unwrap()
@@ -362,7 +483,7 @@ impl Fixture {
         .unwrap()
     }
     fn complete(&mut self, s: &mut Store, a: &OAuthAuthorization) -> StoredSession {
-        let pending = s.values.get(a.pending.store_key()).unwrap();
+        let pending = s.pending.get(a.pending.store_key()).unwrap();
         let p: Value = serde_json::from_slice(pending.as_bytes()).unwrap();
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("state", p["state"].as_str().unwrap())
@@ -412,10 +533,7 @@ fn oauth_protocol_roundtrip_proofs_and_sequential_refresh() {
     let mut s = Store::default();
     let a = f.begin(&mut s);
     assert_eq!(s.saves.len(), 2);
-    assert!(s
-        .saves
-        .iter()
-        .all(|(slot, _)| *slot == OAuthStoreSlot::Pending));
+    assert!(s.saves.iter().all(|(slot, _)| *slot == "pending"));
     let pending = &s.saves[0].1;
     let par = f
         .auth
@@ -435,13 +553,14 @@ fn oauth_protocol_roundtrip_proofs_and_sequential_refresh() {
     );
     let redirect = a
         .authorization_url
+        .as_url()
         .query_pairs()
         .into_owned()
         .collect::<BTreeMap<_, _>>();
     assert_eq!(redirect.len(), 2);
     assert!(redirect.contains_key("request_uri"));
     let active = f.complete(&mut s, &a);
-    assert!(!s.values.contains_key(a.pending.store_key()));
+    assert!(!s.pending.contains_key(a.pending.store_key()));
     assert_eq!(
         StoredSession::decode(OAuthNetwork::Public, &active.encode().unwrap())
             .unwrap()
@@ -456,7 +575,8 @@ fn oauth_protocol_roundtrip_proofs_and_sequential_refresh() {
         OAuthResourceRequest::new(
             OAuthNetwork::Public,
             "GET",
-            Url::parse("https://pds.example/xrpc/test?secret-query=1#frag").unwrap(),
+            crate::http_url::HttpUrl::parse("https://pds.example/xrpc/test?secret-query=1#frag")
+                .unwrap(),
             vec![],
             vec![],
         )
@@ -465,8 +585,14 @@ fn oauth_protocol_roundtrip_proofs_and_sequential_refresh() {
     )
     .unwrap();
     assert_eq!(resource.status, 200);
-    let refreshed = oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default()).unwrap();
-    assert_eq!(refreshed.token_generation(), Some(1));
+    let refreshed = oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default())
+        .unwrap()
+        .accepted()
+        .unwrap();
+    assert!(matches!(
+        refreshed.refresh_state(),
+        RefreshState::Available(_)
+    ));
     let auth = f.auth.observed();
     let signed = auth
         .iter()
@@ -557,7 +683,7 @@ fn oauth_callback_and_token_mismatches_preclude_activation() {
         let mut f = Fixture::new(metadata(), token(), false, false);
         let mut s = Store::default();
         let a = f.begin(&mut s);
-        let p: Value = serde_json::from_slice(s.values[a.pending.store_key()].as_bytes()).unwrap();
+        let p: Value = serde_json::from_slice(s.pending[a.pending.store_key()].as_bytes()).unwrap();
         let mut q = BTreeMap::from([
             ("state", p["state"].as_str().unwrap().to_owned()),
             ("iss", p["issuer"].as_str().unwrap().to_owned()),
@@ -583,7 +709,7 @@ fn oauth_callback_and_token_mismatches_preclude_activation() {
                 .count(),
             0
         );
-        assert!(!s.values.contains_key(&OAuthStoreKey::active()));
+        assert!(s.active_session().is_none());
     }
     for (field, value) in [
         ("sub", "did:plc:zyxwvutsrqponmlkjihgfedc"),
@@ -597,7 +723,7 @@ fn oauth_callback_and_token_mismatches_preclude_activation() {
         let mut f = Fixture::new(metadata(), t, false, false);
         let mut s = Store::default();
         let a = f.begin(&mut s);
-        let p: Value = serde_json::from_slice(s.values[a.pending.store_key()].as_bytes()).unwrap();
+        let p: Value = serde_json::from_slice(s.pending[a.pending.store_key()].as_bytes()).unwrap();
         let q = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("state", p["state"].as_str().unwrap())
             .append_pair("iss", p["issuer"].as_str().unwrap())
@@ -615,8 +741,8 @@ fn oauth_callback_and_token_mismatches_preclude_activation() {
             failure.dispatch,
             OAuthDispatchState::ResponseObserved { .. }
         ));
-        assert!(!s.values.contains_key(&OAuthStoreKey::active()));
-        assert!(!s.values.contains_key(a.pending.store_key()));
+        assert!(s.active_session().is_none());
+        assert!(s.pending.contains_key(a.pending.store_key()));
         assert!(oauth_complete(
             &mut f.http,
             &mut s,
@@ -625,13 +751,14 @@ fn oauth_callback_and_token_mismatches_preclude_activation() {
             OAuthExecutionControl::default()
         )
         .is_err());
+        assert!(s.active_session().is_none());
         assert_eq!(
             f.auth
                 .observed()
                 .iter()
                 .filter(|r| r.target.starts_with("/oauth"))
                 .count(),
-            1
+            2
         );
     }
 }
@@ -656,8 +783,11 @@ fn oauth_refresh_dispatch_consumes_token_even_on_save_failure() {
     f.http
         .routes
         .insert("tokens.example".into(), server.address);
-    let failure = oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default()).unwrap_err();
-    let after = s.values[&OAuthStoreKey::active()].clone();
+    let report = oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default()).unwrap();
+    let ExchangeReport::NotChallenged(RefreshExchange::Unknown(failure)) = report else {
+        panic!("expected NotChallenged(Unknown), got {report:?}");
+    };
+    let after = s.active_bytes().unwrap();
     let rendered = format!(
         "{failure:?} {failure} {:?}",
         std::error::Error::source(&failure)
@@ -684,10 +814,7 @@ fn oauth_refresh_dispatch_consumes_token_even_on_save_failure() {
             .count(),
         1
     );
-    assert_eq!(
-        s.values[&OAuthStoreKey::active()].as_bytes(),
-        after.as_bytes()
-    );
+    assert_eq!(s.active_bytes().unwrap().as_bytes(), after.as_bytes());
 }
 
 #[test]
@@ -713,7 +840,15 @@ fn oauth_nonce_wire_is_canonical_and_namespaces_are_independent() {
     let decoded = Nonces::decode(OAuthNetwork::Public, reversed, &origin, Some(&origin)).unwrap();
     assert_eq!(serde_json::to_vec(&decoded.wire()).unwrap(), wire);
     assert_eq!(
-        decoded.get(&origin, DpopNonceNamespace::Authorization),
+        decoded
+            .get_by_key(
+                &NonceKey::from_origin_str(
+                    "https://pds.example",
+                    DpopNonceNamespace::Authorization
+                )
+                .unwrap()
+            )
+            .map(DpopNonce::text),
         Some("auth-secret")
     );
     let mut duplicate: Vec<NonceWire> = serde_json::from_slice(&wire).unwrap();
@@ -853,7 +988,7 @@ fn oauth_store_failures_preserve_single_use_and_dispatch_provenance() {
     let mut s = Store::default();
     let a = f.begin(&mut s);
     s.fail_active = true;
-    let p: Value = serde_json::from_slice(s.values[a.pending.store_key()].as_bytes()).unwrap();
+    let p: Value = serde_json::from_slice(s.pending[a.pending.store_key()].as_bytes()).unwrap();
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("state", p["state"].as_str().unwrap())
         .append_pair("iss", p["issuer"].as_str().unwrap())
@@ -876,7 +1011,7 @@ fn oauth_store_failures_preserve_single_use_and_dispatch_provenance() {
         failure.dispatch,
         OAuthDispatchState::ResponseObserved { status: 200, .. }
     ));
-    assert!(!s.values.contains_key(a.pending.store_key()));
+    assert!(s.pending.contains_key(a.pending.store_key()));
     let mut f = Fixture::new(metadata(), token(), false, false);
     let mut s = Store::default();
     let a = f.begin(&mut s);
@@ -915,16 +1050,13 @@ fn oauth_refresh_metadata_and_deadline_preserve_available_token() {
     let mut s = Store::default();
     let a = f.begin(&mut s);
     f.complete(&mut s, &a);
-    let before = s.values[&OAuthStoreKey::active()].clone();
+    let before = s.active_bytes().unwrap();
     let mut bad = metadata();
     bad["issuer"] = json!("https://wrong.example");
     let server = Server::new(move |_| Reply::json(200, bad.clone()));
     f.http.routes.insert("auth.example".into(), server.address);
     assert!(oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default()).is_err());
-    assert_eq!(
-        s.values[&OAuthStoreKey::active()].as_bytes(),
-        before.as_bytes()
-    );
+    assert_eq!(s.active_bytes().unwrap().as_bytes(), before.as_bytes());
     assert!(server.observed().iter().all(|r| r.method == "GET"));
     f.http.routes.insert("auth.example".into(), f.auth.address);
     f.http.runtime.finite = Some(runtime::Finite {
@@ -955,10 +1087,7 @@ fn oauth_refresh_metadata_and_deadline_preserve_available_token() {
     )
     .unwrap_err();
     assert_eq!(failure.kind, OAuthFailureKind::Deadline);
-    assert_eq!(
-        s.values[&OAuthStoreKey::active()].as_bytes(),
-        before.as_bytes()
-    );
+    assert_eq!(s.active_bytes().unwrap().as_bytes(), before.as_bytes());
     assert_eq!(
         f.auth
             .observed()
@@ -979,19 +1108,20 @@ fn oauth_same_origin_nonce_namespaces_drive_separate_proofs() {
         panic!()
     };
     d.issuer = origin.clone();
-    d.nonces = Nonces::new();
-    d.nonces.put(
-        &origin,
-        DpopNonceNamespace::Authorization,
-        DpopNonce::parse("authorization-nonce".into()).unwrap(),
-    );
-    d.nonces.put(
-        &origin,
-        DpopNonceNamespace::Resource,
-        DpopNonce::parse("resource-nonce".into()).unwrap(),
-    );
-    s.save(&active.store_key(), &active.encode().unwrap())
-        .unwrap();
+    let rev = s.read_active().unwrap().revision;
+    s.replace_active(rev, Occupant::Session(active)).unwrap();
+    s.nonces.clear();
+    s.write_nonce(
+        &NonceKey::from_origin_str("https://pds.example", DpopNonceNamespace::Authorization)
+            .unwrap(),
+        &DpopNonce::parse("authorization-nonce".into()).unwrap(),
+    )
+    .unwrap();
+    s.write_nonce(
+        &NonceKey::from_origin_str("https://pds.example", DpopNonceNamespace::Resource).unwrap(),
+        &DpopNonce::parse("resource-nonce".into()).unwrap(),
+    )
+    .unwrap();
     let mut meta = metadata();
     meta["issuer"] = json!("https://pds.example");
     let server = Server::new(move |r| {
@@ -1015,7 +1145,7 @@ fn oauth_same_origin_nonce_namespaces_drive_separate_proofs() {
         OAuthResourceRequest::new(
             OAuthNetwork::Public,
             "GET",
-            Url::parse("https://pds.example/xrpc/test").unwrap(),
+            crate::http_url::HttpUrl::parse("https://pds.example/xrpc/test").unwrap(),
             vec![],
             vec![],
         )
@@ -1023,26 +1153,22 @@ fn oauth_same_origin_nonce_namespaces_drive_separate_proofs() {
         OAuthExecutionControl::default(),
     )
     .unwrap();
-    oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default()).unwrap();
+    oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default())
+        .unwrap()
+        .accepted()
+        .unwrap();
     let requests = server.observed();
     let resource = requests.iter().find(|r| r.target == "/xrpc/test").unwrap();
     let refresh = requests.iter().find(|r| r.method == "POST").unwrap();
     assert_eq!(claims(resource).1["nonce"], "resource-nonce");
     assert_eq!(claims(refresh).1["nonce"], "authorization-nonce");
-    let session = StoredSession::decode(
-        OAuthNetwork::Public,
-        s.values.get(&OAuthStoreKey::active()).unwrap(),
-    )
-    .unwrap();
-    let crate::credentials::SessionCredential::OAuthDpop(d) = session.credential else {
-        panic!()
-    };
+    assert!(s.active_session().is_some());
     assert_eq!(
-        d.nonces.get(&origin, DpopNonceNamespace::Resource),
+        s.nonce_text("https://pds.example", DpopNonceNamespace::Resource),
         Some("new-resource-nonce")
     );
     assert_eq!(
-        d.nonces.get(&origin, DpopNonceNamespace::Authorization),
+        s.nonce_text("https://pds.example", DpopNonceNamespace::Authorization),
         Some("server-nonce")
     );
 }
@@ -1135,13 +1261,19 @@ fn oauth_wire_rejects_invalid_semantic_values_and_retains_par_receipt() {
     let session = f.complete(&mut s, &a);
     let original: Value = serde_json::from_slice(session.encode().unwrap().as_bytes()).unwrap();
     for (pointer, value) in [
-        ("/did", json!("invalid-secret-did")),
-        ("/resource", json!("http://pds.example")),
-        ("/credential/issuer", json!("https://auth.example/path")),
-        ("/credential/scope", json!(["openid"])),
-        ("/credential/key", json!("invalid-secret-key")),
-        ("/credential/access", json!("invalid secret access")),
-        ("/credential/client_id", json!("http://notlocalhost")),
+        ("/session/did", json!("invalid-secret-did")),
+        ("/session/resource", json!("http://pds.example")),
+        (
+            "/session/credential/issuer",
+            json!("https://auth.example/path"),
+        ),
+        ("/session/credential/scope", json!(["openid"])),
+        ("/session/credential/key", json!("invalid-secret-key")),
+        ("/session/credential/access", json!("invalid secret access")),
+        (
+            "/session/credential/client_id",
+            json!("http://notlocalhost"),
+        ),
     ] {
         let mut wire = original.clone();
         *wire.pointer_mut(pointer).unwrap() = value;
@@ -1159,16 +1291,16 @@ fn oauth_wire_rejects_invalid_semantic_values_and_retains_par_receipt() {
     );
     let hosted = OAuthClient::hosted(
         OAuthNetwork::Public,
-        Url::parse("https://client.example/metadata.json").unwrap(),
-        Url::parse("https://client.example/callback").unwrap(),
+        crate::http_url::HttpUrl::parse("https://client.example/metadata.json").unwrap(),
+        crate::http_url::HttpUrl::parse("https://client.example/callback").unwrap(),
         vec!["atproto".into()],
     )
     .unwrap();
     assert_eq!(hosted.id().as_str(), "https://client.example/metadata.json");
     assert!(OAuthClient::hosted(
         OAuthNetwork::Public,
-        Url::parse("https://client.example:8443/metadata.json").unwrap(),
-        Url::parse("https://client.example/callback").unwrap(),
+        crate::http_url::HttpUrl::parse("https://client.example:8443/metadata.json").unwrap(),
+        crate::http_url::HttpUrl::parse("https://client.example/callback").unwrap(),
         vec!["atproto".into()]
     )
     .is_err());
@@ -1203,7 +1335,7 @@ fn oauth_resource_nonce_challenge_retries_once_and_saves_final_nonce() {
             OAuthResourceRequest::new(
                 OAuthNetwork::Public,
                 "GET",
-                Url::parse("https://pds.example/xrpc/test").unwrap(),
+                crate::http_url::HttpUrl::parse("https://pds.example/xrpc/test").unwrap(),
                 vec![],
                 vec![],
             )
@@ -1216,15 +1348,9 @@ fn oauth_resource_nonce_challenge_retries_once_and_saves_final_nonce() {
         assert_eq!(requests.len(), 2);
         assert!(claims(&requests[0]).1.get("nonce").is_none());
         assert_eq!(claims(&requests[1]).1["nonce"], "resource-nonce-1");
-        let session =
-            StoredSession::decode(OAuthNetwork::Public, &s.values[&OAuthStoreKey::active()])
-                .unwrap();
-        let crate::credentials::SessionCredential::OAuthDpop(d) = session.credential else {
-            panic!()
-        };
-        let origin = ServerOrigin::parse(OAuthNetwork::Public, "https://pds.example").unwrap();
+        assert!(s.active_session().is_some());
         assert_eq!(
-            d.nonces.get(&origin, DpopNonceNamespace::Resource),
+            s.nonce_text("https://pds.example", DpopNonceNamespace::Resource),
             Some("resource-nonce-2")
         );
     }
@@ -1252,18 +1378,16 @@ fn oauth_refresh_later_dispatch_uses_only_replacement_token() {
     f.http
         .routes
         .insert("tokens.example".into(), server.address);
-    assert_eq!(
-        oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default())
-            .unwrap()
-            .token_generation(),
-        Some(1)
-    );
-    assert_eq!(
-        oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default())
-            .unwrap()
-            .token_generation(),
-        Some(2)
-    );
+    let first = oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default())
+        .unwrap()
+        .accepted()
+        .unwrap();
+    assert!(matches!(first.refresh_state(), RefreshState::Available(_)));
+    let second = oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default())
+        .unwrap()
+        .accepted()
+        .unwrap();
+    assert!(matches!(second.refresh_state(), RefreshState::Available(_)));
     let posts = server
         .observed()
         .into_iter()
@@ -1442,9 +1566,10 @@ fn oauth_tls_fixture_rejects_invalid_verifier_against_par_challenge() {
     let mut store = Store::default();
     let authorization = fixture.begin(&mut store);
     let mut pending: Value =
-        serde_json::from_slice(store.values[authorization.pending.store_key()].as_bytes()).unwrap();
+        serde_json::from_slice(store.pending[authorization.pending.store_key()].as_bytes())
+            .unwrap();
     pending["verifier"] = json!("A".repeat(64));
-    store.values.insert(
+    store.pending.insert(
         authorization.pending.store_key().clone(),
         OAuthStoredBytes::from_bytes(serde_json::to_vec(&pending).unwrap()).unwrap(),
     );
@@ -1469,7 +1594,7 @@ fn oauth_tls_fixture_rejects_invalid_verifier_against_par_challenge() {
         failure.dispatch,
         OAuthDispatchState::ResponseObserved { status: 400, .. }
     ));
-    assert!(!store.values.contains_key(&OAuthStoreKey::active()));
+    assert!(store.active_session().is_none());
     assert_eq!(
         fixture
             .auth
@@ -1493,7 +1618,7 @@ fn oauth_tls_public_operations_complete_success_and_abandon_pending() {
         OAuthResourceRequest::new(
             OAuthNetwork::Public,
             "GET",
-            Url::parse("https://pds.example/xrpc/test?aud=example").unwrap(),
+            crate::http_url::HttpUrl::parse("https://pds.example/xrpc/test?aud=example").unwrap(),
             vec![],
             vec![],
         )
@@ -1502,22 +1627,24 @@ fn oauth_tls_public_operations_complete_success_and_abandon_pending() {
     )
     .unwrap();
     assert_eq!(response.status, 200);
-    assert_eq!(
-        oauth_refresh(
-            &mut fixture.http,
-            &mut store,
-            OAuthExecutionControl::default()
-        )
-        .unwrap()
-        .token_generation(),
-        Some(1)
-    );
+    let refreshed = oauth_refresh(
+        &mut fixture.http,
+        &mut store,
+        OAuthExecutionControl::default(),
+    )
+    .unwrap()
+    .accepted()
+    .unwrap();
+    assert!(matches!(
+        refreshed.refresh_state(),
+        RefreshState::Available(_)
+    ));
     let next = fixture.begin(&mut store);
     assert_eq!(
         oauth_abandon(&mut store, &next.pending).unwrap(),
         OAuthAbandonment::Abandoned
     );
-    assert!(!store.values.contains_key(next.pending.store_key()));
+    assert!(!store.pending.contains_key(next.pending.store_key()));
     for request in fixture
         .auth
         .observed()
@@ -1557,7 +1684,9 @@ fn oauth_linkage_common_client_get_post_private_tls_preserves_store_and_evidence
         .routes
         .insert("pds.example".into(), resource.address);
     let client = Client::new().unwrap();
-    let before = store.saves.len();
+    let saves_before = store.saves.len();
+    let nonces_before = store.nonce_writes;
+    let rev_before = store.read_active().unwrap().revision;
     {
         let mut context = ExecutionContext::oauth(
             RouteSelection::new("https://pds.example", RouteRole::PdsAccountGateway).unwrap(),
@@ -1597,7 +1726,9 @@ fn oauth_linkage_common_client_get_post_private_tls_preserves_store_and_evidence
         assert_eq!(response.body, post.http.body());
         assert_eq!(response.headers, post.http.headers());
     }
-    assert_eq!(store.saves.len(), before + 2);
+    assert_eq!(store.saves.len(), saves_before);
+    assert_eq!(store.read_active().unwrap().revision, rev_before);
+    assert_eq!(store.nonce_writes, nonces_before + 2);
     let requests = resource.observed();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].method, "GET");
@@ -1611,19 +1742,9 @@ fn oauth_linkage_common_client_get_post_private_tls_preserves_store_and_evidence
         assert_eq!(claims(request).1["htm"], request.method);
     }
     assert_eq!(requests[1].body, b"{\"preferences\":[]}");
-    let restored = StoredSession::decode(
-        OAuthNetwork::Public,
-        &store.values[&OAuthStoreKey::active()],
-    )
-    .unwrap();
-    let crate::credentials::SessionCredential::OAuthDpop(credential) = restored.credential else {
-        panic!()
-    };
+    assert!(store.active_session().is_some());
     assert_eq!(
-        credential.nonces.get(
-            &ServerOrigin::parse(OAuthNetwork::Public, "https://pds.example").unwrap(),
-            DpopNonceNamespace::Resource
-        ),
+        store.nonce_text("https://pds.example", DpopNonceNamespace::Resource),
         Some("sdk-resource-nonce")
     );
 }
@@ -1692,22 +1813,49 @@ fn oauth_linkage_service_acquisition_uses_actual_single_active_binding() {
     impl OAuthSessionStore for CountingStore {
         fn load(
             &mut self,
-            key: &OAuthStoreKey,
+            key: &PendingKey,
         ) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
-            if key.slot() == OAuthStoreSlot::Active {
-                self.active_loads += 1;
-            }
             self.inner.load(key)
         }
         fn save(
             &mut self,
-            key: &OAuthStoreKey,
+            key: &PendingKey,
             bytes: &OAuthStoredBytes,
         ) -> Result<(), OAuthStoreFailure> {
             self.inner.save(key, bytes)
         }
-        fn remove(&mut self, key: &OAuthStoreKey) -> Result<(), OAuthStoreFailure> {
+        fn remove(&mut self, key: &PendingKey) -> Result<(), OAuthStoreFailure> {
             self.inner.remove(key)
+        }
+        fn read_active(&mut self) -> Result<Versioned<Occupant>, OAuthStoreFailure> {
+            self.active_loads += 1;
+            self.inner.read_active()
+        }
+        fn replace_active(
+            &mut self,
+            expected: SessionRevision,
+            next: Occupant,
+        ) -> Result<SessionRevision, OAuthStoreFailure> {
+            self.inner.replace_active(expected, next)
+        }
+        fn clear_active(
+            &mut self,
+            expected: SessionRevision,
+        ) -> Result<SessionRevision, OAuthStoreFailure> {
+            self.inner.clear_active(expected)
+        }
+        fn lock_refresh(&mut self, wait: Duration) -> Result<RefreshLockGuard, OAuthStoreFailure> {
+            self.inner.lock_refresh(wait)
+        }
+        fn read_nonce(&mut self, key: &NonceKey) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+            self.inner.read_nonce(key)
+        }
+        fn write_nonce(
+            &mut self,
+            key: &NonceKey,
+            nonce: &DpopNonce,
+        ) -> Result<(), OAuthStoreFailure> {
+            self.inner.write_nonce(key, nonce)
         }
     }
     let mut fixture = Fixture::new(metadata(), token(), false, false);
@@ -1736,8 +1884,8 @@ fn oauth_linkage_service_acquisition_uses_actual_single_active_binding() {
         .unwrap();
     assert_eq!(credential.issuer_account(), session.binding().did());
     assert_eq!(
-        credential.issuer_resource().as_url(),
-        session.binding().resource()
+        credential.issuer_resource().as_url().as_str(),
+        session.binding().resource().as_str()
     );
     assert_eq!(credential.audience().as_str(), "did:web:pds.example");
     assert_eq!(credential.expires_at(), 1900);
@@ -1758,21 +1906,44 @@ struct ScopeStore {
     active_loads: usize,
 }
 impl OAuthSessionStore for ScopeStore {
-    fn load(&mut self, key: &OAuthStoreKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
-        if key.slot() == OAuthStoreSlot::Active {
-            self.active_loads += 1;
-        }
+    fn load(&mut self, key: &PendingKey) -> Result<Option<OAuthStoredBytes>, OAuthStoreFailure> {
         self.inner.load(key)
     }
     fn save(
         &mut self,
-        key: &OAuthStoreKey,
+        key: &PendingKey,
         bytes: &OAuthStoredBytes,
     ) -> Result<(), OAuthStoreFailure> {
         self.inner.save(key, bytes)
     }
-    fn remove(&mut self, key: &OAuthStoreKey) -> Result<(), OAuthStoreFailure> {
+    fn remove(&mut self, key: &PendingKey) -> Result<(), OAuthStoreFailure> {
         self.inner.remove(key)
+    }
+    fn read_active(&mut self) -> Result<Versioned<Occupant>, OAuthStoreFailure> {
+        self.active_loads += 1;
+        self.inner.read_active()
+    }
+    fn replace_active(
+        &mut self,
+        expected: SessionRevision,
+        next: Occupant,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        self.inner.replace_active(expected, next)
+    }
+    fn clear_active(
+        &mut self,
+        expected: SessionRevision,
+    ) -> Result<SessionRevision, OAuthStoreFailure> {
+        self.inner.clear_active(expected)
+    }
+    fn lock_refresh(&mut self, wait: Duration) -> Result<RefreshLockGuard, OAuthStoreFailure> {
+        self.inner.lock_refresh(wait)
+    }
+    fn read_nonce(&mut self, key: &NonceKey) -> Result<Option<DpopNonce>, OAuthStoreFailure> {
+        self.inner.read_nonce(key)
+    }
+    fn write_nonce(&mut self, key: &NonceKey, nonce: &DpopNonce) -> Result<(), OAuthStoreFailure> {
+        self.inner.write_nonce(key, nonce)
     }
 }
 
@@ -1799,7 +1970,10 @@ fn oauth_linkage_scope_clock_failure_precedes_active_load_in_sdk_and_public_api(
                 OAuthResourceRequest::new(
                     OAuthNetwork::Public,
                     "GET",
-                    Url::parse("https://pds.example/xrpc/app.bsky.actor.getPreferences").unwrap(),
+                    crate::http_url::HttpUrl::parse(
+                        "https://pds.example/xrpc/app.bsky.actor.getPreferences",
+                    )
+                    .unwrap(),
                     vec![],
                     vec![],
                 )
@@ -1881,7 +2055,10 @@ fn oauth_linkage_scope_deadline_after_load_is_consumed_once_with_zero_http() {
                 OAuthResourceRequest::new(
                     OAuthNetwork::Public,
                     "GET",
-                    Url::parse("https://pds.example/xrpc/app.bsky.actor.getPreferences").unwrap(),
+                    crate::http_url::HttpUrl::parse(
+                        "https://pds.example/xrpc/app.bsky.actor.getPreferences",
+                    )
+                    .unwrap(),
                     vec![],
                     vec![],
                 )
@@ -1942,7 +2119,7 @@ fn oauth_saved_pending_and_session_require_the_original_network() {
         fixture.http.network = network;
         let mut store = Store::default();
         let authorization = fixture.begin(&mut store);
-        let original = store.values[authorization.pending.store_key()].clone();
+        let original = store.pending[authorization.pending.store_key()].clone();
         fixture.http.network = match network {
             OAuthNetwork::Public => OAuthNetwork::Development,
             OAuthNetwork::Development => OAuthNetwork::Public,
@@ -1961,7 +2138,7 @@ fn oauth_saved_pending_and_session_require_the_original_network() {
             OAuthFailureKind::Predicate(OAuthPredicate::Schema)
         );
         assert_eq!(
-            store.values[authorization.pending.store_key()].as_bytes(),
+            store.pending[authorization.pending.store_key()].as_bytes(),
             original.as_bytes()
         );
         fixture.http.network = network;
@@ -1980,7 +2157,7 @@ fn oauth_saved_pending_and_session_require_the_original_network() {
             OAuthNetwork::Development => OAuthNetwork::Public,
         };
         assert_eq!(
-            StoredSession::decode(other, &bytes).unwrap_err().kind,
+            StoredSession::decode(other, &bytes).unwrap_err().kind(),
             OAuthFailureKind::Decode
         );
     }
@@ -1990,8 +2167,8 @@ fn oauth_saved_pending_and_session_require_the_original_network() {
 fn oauth_development_hosted_client_restores_with_its_network() {
     let client = OAuthClient::hosted(
         OAuthNetwork::Development,
-        Url::parse("http://localhost/metadata.json").unwrap(),
-        Url::parse("http://127.0.0.1/callback").unwrap(),
+        crate::http_url::HttpUrl::parse("http://localhost/metadata.json").unwrap(),
+        crate::http_url::HttpUrl::parse("http://127.0.0.1/callback").unwrap(),
         vec!["atproto".into()],
     )
     .unwrap();
@@ -2024,8 +2201,8 @@ fn oauth_hosted_network_mismatch_precedes_http_and_pending_save() {
         let mut store = Store::default();
         let client = OAuthClient::hosted(
             client_network,
-            Url::parse("https://client.example/metadata.json").unwrap(),
-            Url::parse("https://client.example/callback").unwrap(),
+            crate::http_url::HttpUrl::parse("https://client.example/metadata.json").unwrap(),
+            crate::http_url::HttpUrl::parse("https://client.example/callback").unwrap(),
             vec!["atproto".into()],
         )
         .unwrap();
@@ -2044,7 +2221,8 @@ fn oauth_hosted_network_mismatch_precedes_http_and_pending_save() {
             OAuthFailureKind::Predicate(OAuthPredicate::Client)
         );
         assert_eq!(failure.dispatch, OAuthDispatchState::NotStarted);
-        assert!(store.values.is_empty());
+        assert!(store.pending.is_empty());
+        assert!(store.active_session().is_none());
         assert!(store.saves.is_empty());
         assert!(fixture.auth.observed().is_empty());
         assert!(fixture.resource.observed().is_empty());
@@ -2084,7 +2262,8 @@ fn oauth_callback_failure_preserves_only_valid_error_codes() {
     let mut store = Store::default();
     let authorization = f.begin(&mut store);
     let pending: Value =
-        serde_json::from_slice(store.values[authorization.pending.store_key()].as_bytes()).unwrap();
+        serde_json::from_slice(store.pending[authorization.pending.store_key()].as_bytes())
+            .unwrap();
     for error in [
         "access_denied".to_owned(),
         "a".repeat(64),
@@ -2136,7 +2315,7 @@ fn oauth_token_failure_preserves_error_with_and_without_nonce() {
             .routes
             .insert("tokens.example".into(), server.address);
         let pending: Value =
-            serde_json::from_slice(store.values[authorization.pending.store_key()].as_bytes())
+            serde_json::from_slice(store.pending[authorization.pending.store_key()].as_bytes())
                 .unwrap();
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("state", pending["state"].as_str().unwrap())
@@ -2157,11 +2336,7 @@ fn oauth_token_failure_preserves_error_with_and_without_nonce() {
         );
         assert_eq!(
             failure.kind,
-            OAuthFailureKind::Predicate(if with_nonce {
-                OAuthPredicate::Status
-            } else {
-                OAuthPredicate::Nonce
-            })
+            OAuthFailureKind::Predicate(OAuthPredicate::Status)
         );
         assert!(failure
             .to_string()
@@ -2241,4 +2416,128 @@ fn oauth_failure_source_chains_through_safe_oauth_cause_to_hash_error() {
     assert!(hop1.downcast_ref::<SafeOAuthCause>().is_some());
     let hop2 = hop1.source().expect("Sha256Error source");
     assert_eq!(hop2.downcast_ref::<neco_sha2::Sha256Error>(), Some(&root));
+}
+
+#[test]
+fn resource_writes_only_nonce() {
+    let mut f = Fixture::new(metadata(), token(), false, false);
+    let mut s = Store::default();
+    let a = f.begin(&mut s);
+    let initial = f.complete(&mut s, &a);
+    let rev_before = s.read_active().unwrap().revision;
+    let saves_before = s.saves.len();
+    oauth_resource(
+        &mut f.http,
+        &mut s,
+        OAuthResourceRequest::new(
+            OAuthNetwork::Public,
+            "GET",
+            crate::http_url::HttpUrl::parse("https://pds.example/xrpc/test").unwrap(),
+            vec![],
+            vec![],
+        )
+        .unwrap(),
+        OAuthExecutionControl::default(),
+    )
+    .unwrap();
+    assert_eq!(s.read_active().unwrap().revision, rev_before);
+    assert_eq!(s.saves.len(), saves_before);
+    assert_eq!(
+        s.active_session().unwrap().access_jwt(),
+        initial.access_jwt()
+    );
+    assert_eq!(
+        s.nonce_text("https://pds.example", DpopNonceNamespace::Resource),
+        Some("resource-nonce")
+    );
+}
+
+#[test]
+fn nonce_put_failure_preserves_session() {
+    let mut f = Fixture::new(metadata(), token(), false, false);
+    let mut s = Store::default();
+    let a = f.begin(&mut s);
+    f.complete(&mut s, &a);
+    let mut refreshed_tok = token();
+    refreshed_tok["access_token"] = json!("new-access-secret");
+    refreshed_tok["refresh_token"] = json!("new-refresh-secret");
+    let server = Server::new(move |r| {
+        if r.method == "GET" {
+            Reply::json(200, metadata())
+        } else {
+            let mut reply = Reply::json(200, refreshed_tok.clone());
+            reply.headers[1].1 = "next-auth-nonce".into();
+            reply
+        }
+    });
+    f.http.routes.insert("auth.example".into(), server.address);
+    f.http
+        .routes
+        .insert("tokens.example".into(), server.address);
+    s.fail_nonce_write = true;
+    let err = oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default()).unwrap_err();
+    assert_eq!(err.kind, OAuthFailureKind::Store);
+    assert_eq!(
+        s.active_session().unwrap().access_jwt(),
+        "new-access-secret"
+    );
+    assert!(matches!(
+        s.active_session().unwrap().refresh_state(),
+        RefreshState::Available(secret) if secret.text() == "new-refresh-secret"
+    ));
+}
+
+#[test]
+fn oauth_store_superseded() {
+    let mut f = Fixture::new(metadata(), token(), false, false);
+    let mut s = Store::default();
+    let a = f.begin(&mut s);
+    let initial = f.complete(&mut s, &a);
+    let mut replacement = initial.clone();
+    if let crate::credentials::SessionCredential::OAuthDpop(ref mut d) = replacement.credential {
+        d.access = super::values::Secret::parse("other-writer-access".into()).unwrap();
+    }
+    s.supersede_once = Some(replacement);
+    let err = oauth_refresh(&mut f.http, &mut s, OAuthExecutionControl::default()).unwrap_err();
+    assert_eq!(err.kind, OAuthFailureKind::Superseded);
+    assert!(err.cause.expected.is_some());
+    assert!(err.cause.found.is_some());
+    assert_ne!(err.cause.expected, err.cause.found);
+    assert_eq!(
+        s.active_session().unwrap().access_jwt(),
+        "other-writer-access"
+    );
+}
+
+#[test]
+fn closed_oauth_superseded() {
+    let err = OAuthFailure::store(
+        OAuthOperation::Refresh,
+        OAuthStage::Active,
+        OAuthStoreFailure::superseded(SessionRevision::new(1, 2), SessionRevision::new(1, 3)),
+    );
+    assert_eq!(err.kind, OAuthFailureKind::Superseded);
+    assert_eq!(
+        super::slot::TransitionFailureKind::SessionSuperseded.as_str(),
+        "session_superseded"
+    );
+}
+
+#[test]
+fn nonce_last_write_wins() {
+    let mut store = Store::default();
+    let key =
+        NonceKey::from_origin_str("https://pds.example", DpopNonceNamespace::Resource).unwrap();
+    let n1 = DpopNonce::parse("nonce-first".into()).unwrap();
+    let n2 = DpopNonce::parse("nonce-second".into()).unwrap();
+    StoreNonces::new(&mut store).put(&key, &n1).unwrap();
+    StoreNonces::new(&mut store).put(&key, &n2).unwrap();
+    assert_eq!(
+        StoreNonces::new(&mut store)
+            .get(&key)
+            .unwrap()
+            .as_ref()
+            .map(DpopNonce::text),
+        Some("nonce-second")
+    );
 }

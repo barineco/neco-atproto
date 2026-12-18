@@ -76,7 +76,9 @@ impl MstIndexStore {
     fn store_block(&mut self, data: &[u8]) -> Result<Cid, DatumError> {
         let binary = compute_cid(Codec::Raw, data).map_err(DatumError::CidBridge)?;
         let cid = binary_cid_to_core(&binary).map_err(DatumError::CidBridge)?;
-        self.block_store.write_block(cid.clone(), data.to_vec())?;
+        self.block_store
+            .write_block(cid.clone(), data.to_vec())
+            .map_err(DatumError::block_store_cause)?;
         Ok(cid)
     }
 
@@ -122,12 +124,16 @@ impl MstIndexStore {
         };
         let rev_key = Self::make_reverse_key(repo, index_name, rkey);
         let walker = MstWalker::new(&self.block_store, &DagCborMstDecoder);
-        let Some(cid) = walker.find(root, &rev_key)? else {
+        let Some(cid) = walker.find(root, &rev_key).map_err(DatumError::Mst)? else {
             return Ok(Vec::new());
         };
-        let bytes = self.block_store.read_block(&cid)?.ok_or_else(|| {
-            DatumError::InvalidArgument(format!("missing reverse block {}", cid.as_str()))
-        })?;
+        let bytes = self
+            .block_store
+            .read_block(&cid)
+            .map_err(DatumError::block_store_cause)?
+            .ok_or_else(|| {
+                DatumError::InvalidArgument(format!("missing reverse block {}", cid.as_str()))
+            })?;
         decode_reverse_keys(&bytes)
     }
 
@@ -227,7 +233,7 @@ impl crate::record_store::RecordStore for MstIndexStore {
         match self.block_store.read_block(&cid) {
             Ok(Some(b)) => Ok(Some(b)),
             Ok(None) => Ok(None),
-            Err(cause) => Err(cause.into()),
+            Err(cause) => Err(DatumError::block_store_cause(cause)),
         }
     }
 
@@ -479,7 +485,9 @@ impl IndexStore for MstIndexStore {
                 .map_err(DatumError::Mst)?;
 
             for (mst_key, _) in all.into_iter().rev() {
-                let suffix = &mst_key[fwd_prefix.len()..];
+                let Some(suffix) = mst_key.strip_prefix(&fwd_prefix) else {
+                    continue;
+                };
                 let (index_key, rkey) = match Self::split_suffix(suffix) {
                     Some(pair) => pair,
                     None => continue,
@@ -505,7 +513,9 @@ impl IndexStore for MstIndexStore {
                 .map_err(DatumError::Mst)?;
 
             for (mst_key, _) in all {
-                let suffix = &mst_key[fwd_prefix.len()..];
+                let Some(suffix) = mst_key.strip_prefix(&fwd_prefix) else {
+                    continue;
+                };
                 let (index_key, rkey) = match Self::split_suffix(suffix) {
                     Some(pair) => pair,
                     None => continue,
@@ -564,12 +574,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+fn unhex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn unhex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 || !s.is_ascii() {
         return None;
     }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let &[hi, lo] = pair else {
+                return None;
+            };
+            Some((unhex_nibble(hi)? << 4) | unhex_nibble(lo)?)
+        })
         .collect()
 }
 
@@ -585,9 +610,11 @@ fn decode_reverse_keys(bytes: &[u8]) -> Result<Vec<Vec<u8>>, DatumError> {
         })?;
         let mut length = [0u8; 8];
         length.copy_from_slice(header);
-        let length = usize::try_from(u64::from_be_bytes(length)).map_err(|_| {
-            DatumError::InvalidArgument(format!("reverse length exceeds address space at {offset}"))
-        })?;
+        let Ok(length) = usize::try_from(u64::from_be_bytes(length)) else {
+            return Err(DatumError::InvalidArgument(format!(
+                "reverse length exceeds address space at {offset}"
+            )));
+        };
         let end = header_end
             .checked_add(length)
             .ok_or_else(|| DatumError::InvalidArgument("reverse payload overflow".to_owned()))?;
@@ -1009,5 +1036,46 @@ mod tests {
             })
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn mst_store_cursor_failure_names_condition() {
+        use std::error::Error;
+        let mut store = MstIndexStore::new();
+        store.insert(REPO, "idx", b"a", "rk1").unwrap();
+        let Err(error) = store.query(&IndexQuery {
+            repo: REPO.to_owned(),
+            index_name: "idx".to_owned(),
+            prefix: None,
+            cursor: Some(vec![255; 8]),
+            limit: 1,
+            reverse: false,
+        }) else {
+            panic!("invalid cursor must fail");
+        };
+        assert!(error.source().is_none());
+        assert!(matches!(
+            error,
+            DatumError::InvalidArgument(ref condition)
+                if condition == "invalid index cursor encoding"
+        ));
+    }
+
+    #[test]
+    fn mst_store_reverse_keys_failure_names_condition() {
+        use std::error::Error;
+        let mut store = MstIndexStore::new();
+        let missing_cid =
+            binary_cid_to_core(&compute_cid(Codec::Raw, b"missing-reverse-block").unwrap())
+                .unwrap();
+        let rev_key = MstIndexStore::make_reverse_key(REPO, "idx", "rk1");
+        store.mst_insert(&rev_key, missing_cid.clone()).unwrap();
+        let error = store.get_reverse_keys(REPO, "idx", "rk1").unwrap_err();
+        assert!(error.source().is_none());
+        let expected = format!("missing reverse block {}", missing_cid.as_str());
+        assert!(matches!(
+            error,
+            DatumError::InvalidArgument(ref condition) if condition == &expected
+        ));
     }
 }

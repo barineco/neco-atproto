@@ -51,7 +51,10 @@ enum ExecutionAuthority<'a> {
     Bearer {
         executor: &'a mut dyn OperationExecutor,
         session: &'a StoredSession,
-        purpose: SessionTokenPurpose,
+    },
+    BearerRefresh {
+        executor: &'a mut dyn OperationExecutor,
+        grant: &'a oauth::slot::RefreshGrant,
     },
     OAuth {
         http: &'a mut oauth::OAuthHttpClient,
@@ -79,7 +82,6 @@ impl<'a> ExecutionContext<'a> {
         route: RouteSelection,
         executor: &'a mut dyn OperationExecutor,
         session: &'a StoredSession,
-        purpose: SessionTokenPurpose,
     ) -> Result<Self, SdkFailure> {
         check_endpoint(&route, executor)?;
         if !matches!(session.credential(), SessionCredential::Bearer(_)) {
@@ -89,7 +91,7 @@ impl<'a> ExecutionContext<'a> {
                 PolicyFailure::Credential,
             ));
         }
-        if session.binding().resource().origin() != route.origin().as_url().origin() {
+        if session.binding().resource_url().origin() != route.origin().as_url().origin() {
             return Err(policy_failure(
                 "",
                 ExecutionPhase::Context,
@@ -98,11 +100,33 @@ impl<'a> ExecutionContext<'a> {
         }
         Ok(Self {
             route,
-            authority: ExecutionAuthority::Bearer {
-                executor,
-                session,
-                purpose,
-            },
+            authority: ExecutionAuthority::Bearer { executor, session },
+        })
+    }
+    pub fn bearer_refresh(
+        route: RouteSelection,
+        executor: &'a mut dyn OperationExecutor,
+        grant: &'a oauth::slot::RefreshGrant,
+    ) -> Result<Self, SdkFailure> {
+        let session = grant.session();
+        check_endpoint(&route, executor)?;
+        if !matches!(session.credential(), SessionCredential::Bearer(_)) {
+            return Err(policy_failure(
+                "",
+                ExecutionPhase::Context,
+                PolicyFailure::Credential,
+            ));
+        }
+        if session.binding().resource_url().origin() != route.origin().as_url().origin() {
+            return Err(policy_failure(
+                "",
+                ExecutionPhase::Context,
+                PolicyFailure::Origin,
+            ));
+        }
+        Ok(Self {
+            route,
+            authority: ExecutionAuthority::BearerRefresh { executor, grant },
         })
     }
     pub fn oauth(
@@ -112,12 +136,14 @@ impl<'a> ExecutionContext<'a> {
         control: oauth::OAuthExecutionControl,
     ) -> Result<Self, SdkFailure> {
         oauth::metadata::ServerOrigin::parse(http.network(), route.origin().as_url().as_str())
-            .map_err(|_| {
+            .map_err(|cause| {
+                let mut failure = oauth::values::invalid(oauth::OAuthPredicate::Resource);
+                failure.cause.metadata_condition = Some(cause.field);
                 SdkFailure::new(
                     "",
                     ExecutionPhase::Context,
                     SdkFailureKind::Policy,
-                    SdkCause::OAuth(oauth::values::invalid(oauth::OAuthPredicate::Resource)),
+                    SdkCause::OAuth(failure),
                 )
             })?;
         Ok(Self {
@@ -231,16 +257,26 @@ pub enum SdkFailureKind {
     UnknownRemote,
     MalformedRemote,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshFailureOutcome {
+    NotSent(crate::refresh_exchange::NotSentFailure),
+    Rejected(crate::refresh_exchange::Rejection),
+    Unknown(crate::refresh_exchange::UnknownFailure),
+}
 pub enum SdkCause {
     Policy(PolicyFailure),
     Wire(wire::WireFailure),
-    Runtime(adapter::RuntimeFailure),
+    Runtime(adapter::AdapterRuntimeFailure),
     Xrpc(neco_atproto_xrpc::XrpcFailure),
     Execution(neco_atproto_xrpc::ExecutionFailure),
     OAuth(oauth::OAuthFailure),
     Store(oauth::OAuthStoreFailure),
     LexiconInitialization(crate::LexiconInitializationFailure),
     AdapterInitialization(crate::AdapterInitializationFailure),
+    Refresh {
+        outcome: RefreshFailureOutcome,
+        source: Option<Box<SdkCause>>,
+    },
 }
 impl SdkCause {
     fn category(&self) -> &'static str {
@@ -254,6 +290,13 @@ impl SdkCause {
             Self::Store(_) => "Store",
             Self::LexiconInitialization(_) => "LexiconInitialization",
             Self::AdapterInitialization(_) => "AdapterInitialization",
+            Self::Refresh { .. } => "Refresh",
+        }
+    }
+    pub fn refresh_outcome(&self) -> Option<&RefreshFailureOutcome> {
+        match self {
+            Self::Refresh { outcome, .. } => Some(outcome),
+            _ => None,
         }
     }
 }
@@ -279,16 +322,22 @@ impl std::error::Error for SdkCause {
             Self::Store(cause) => Some(cause),
             Self::LexiconInitialization(cause) => Some(cause),
             Self::AdapterInitialization(cause) => Some(cause),
+            Self::Refresh { source, .. } => source
+                .as_deref()
+                .map(|cause| cause as &(dyn std::error::Error + 'static)),
         }
     }
+}
+struct SdkFailureDetails {
+    server: Option<String>,
+    observation: Option<ExecutionEvidence>,
+    cause: SdkCause,
 }
 pub struct SdkFailure {
     pub operation_identity: String,
     pub phase: ExecutionPhase,
     pub kind: SdkFailureKind,
-    server: Option<String>,
-    observation: Option<ExecutionEvidence>,
-    cause: SdkCause,
+    details: Box<SdkFailureDetails>,
 }
 impl SdkFailure {
     pub(crate) fn new(
@@ -301,23 +350,28 @@ impl SdkFailure {
             operation_identity: identity.into(),
             phase,
             kind,
-            server: None,
-            observation: None,
-            cause,
+            details: Box::new(SdkFailureDetails {
+                server: None,
+                observation: None,
+                cause,
+            }),
         }
     }
     pub fn cause(&self) -> &SdkCause {
-        &self.cause
+        &self.details.cause
+    }
+    pub fn refresh_outcome(&self) -> Option<&RefreshFailureOutcome> {
+        self.details.cause.refresh_outcome()
     }
     pub fn observation(&self) -> Option<&ExecutionEvidence> {
-        self.observation.as_ref()
+        self.details.observation.as_ref()
     }
     fn at_server(mut self, origin: &str) -> Self {
-        self.server = Some(origin.to_owned());
+        self.details.server = Some(origin.to_owned());
         self
     }
     fn observed(mut self, observation: ExecutionEvidence) -> Self {
-        self.observation = Some(observation);
+        self.details.observation = Some(observation);
         self
     }
 }
@@ -326,7 +380,7 @@ impl fmt::Debug for SdkFailure {
         f.debug_struct("SdkFailure")
             .field("phase", &self.phase)
             .field("kind", &self.kind)
-            .field("cause", &self.cause)
+            .field("cause", &self.details.cause)
             .finish()
     }
 }
@@ -337,17 +391,24 @@ impl fmt::Display for SdkFailure {
             "{} {:?}: {:?}",
             self.operation_identity, self.phase, self.kind
         )?;
-        let xrpc = match &self.cause {
+        let inner_cause = match &self.details.cause {
+            SdkCause::Refresh {
+                source: Some(inner),
+                ..
+            } => inner.as_ref(),
+            other => other,
+        };
+        let xrpc = match inner_cause {
             SdkCause::Xrpc(cause) => Some(cause),
             _ => None,
         };
-        if let Some(origin) = self.server.as_deref().or_else(|| {
+        if let Some(origin) = self.details.server.as_deref().or_else(|| {
             xrpc.map(|cause| cause.origin())
                 .filter(|origin| !origin.is_empty())
         }) {
             write!(f, ", server {origin}")?;
         }
-        let response = match &self.observation {
+        let response = match &self.details.observation {
             Some(ExecutionEvidence::Network(execution)) => match &execution.terminal.outcome {
                 NetworkOutcome::Response { response, .. } => Some(response),
                 _ => None,
@@ -357,7 +418,7 @@ impl fmt::Display for SdkFailure {
         .or_else(|| xrpc.and_then(|cause| cause.response_observation()));
         if let Some(status) = response.and_then(|response| response.status.to_u64()) {
             write!(f, ", HTTP {status}")?;
-        } else if let Some(ExecutionEvidence::OAuth(response)) = &self.observation {
+        } else if let Some(ExecutionEvidence::OAuth(response)) = &self.details.observation {
             write!(f, ", HTTP {}", response.status)?;
         }
         if let Some((error, message)) = xrpc.and_then(|cause| cause.remote_error()) {
@@ -366,7 +427,7 @@ impl fmt::Display for SdkFailure {
                 write!(f, ", message {message}")?;
             }
         }
-        match &self.cause {
+        match inner_cause {
             SdkCause::Wire(cause) => {
                 write!(f, ", cause {}", cause.condition)?;
                 if !cause.field.is_empty() {
@@ -387,9 +448,9 @@ impl fmt::Display for SdkFailure {
             }
             SdkCause::OAuth(cause) => write!(f, ", cause {cause}")?,
             SdkCause::Runtime(cause) if self.kind == SdkFailureKind::Wire => match cause {
-                adapter::RuntimeFailure::Validation(
+                adapter::AdapterRuntimeFailure::Runtime(adapter::RuntimeFailure::Validation(
                     necoherence::semantic_validation::ValidationFailure::Value(failure),
-                ) => write!(f, ", cause {:?}", failure.condition)?,
+                )) => write!(f, ", cause {:?}", failure.condition)?,
                 other => write!(f, ", cause codec_failure: {other}")?,
             },
             _ => {}
@@ -399,8 +460,20 @@ impl fmt::Display for SdkFailure {
 }
 impl std::error::Error for SdkFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
+        Some(&self.details.cause)
     }
+}
+pub(crate) fn wrap_refresh_sdk_failure(
+    mut failure: SdkFailure,
+    outcome: RefreshFailureOutcome,
+) -> SdkFailure {
+    let dummy = SdkCause::Policy(PolicyFailure::Credential);
+    let inner = std::mem::replace(&mut failure.details.cause, dummy);
+    failure.details.cause = SdkCause::Refresh {
+        outcome,
+        source: Some(Box::new(inner)),
+    };
+    failure
 }
 fn policy_failure(identity: &str, phase: ExecutionPhase, cause: PolicyFailure) -> SdkFailure {
     SdkFailure::new(
@@ -421,7 +494,7 @@ fn wire_failure(identity: &str, cause: wire::WireFailure) -> SdkFailure {
 fn runtime_failure(
     identity: &str,
     phase: ExecutionPhase,
-    cause: adapter::RuntimeFailure,
+    cause: adapter::AdapterRuntimeFailure,
 ) -> SdkFailure {
     SdkFailure::new(
         identity,
@@ -473,6 +546,35 @@ impl Client {
     pub fn policy(&self) -> &ExecutionPolicy {
         &self.policy
     }
+    pub fn refresh_session_exchange(
+        &self,
+        route: RouteSelection,
+        transport: &mut dyn crate::refresh_exchange::ExchangeTransport,
+        session: &StoredSession,
+    ) -> crate::refresh_exchange::RefreshExchange<StoredSession> {
+        crate::refresh_exchange::exchange_refresh_session(&self.policy, &route, transport, session)
+    }
+    pub(crate) fn refresh_session_exchange_with_handle(
+        &self,
+        route: RouteSelection,
+        transport: &mut dyn crate::refresh_exchange::ExchangeTransport,
+        session: &StoredSession,
+    ) -> crate::refresh_exchange::RefreshExchange<(StoredSession, String)> {
+        crate::refresh_exchange::exchange_refresh_session_with_handle(
+            &self.policy,
+            &route,
+            transport,
+            session,
+        )
+    }
+    pub fn delete_session_exchange(
+        &self,
+        route: RouteSelection,
+        transport: &mut dyn crate::refresh_exchange::ExchangeTransport,
+        session: &StoredSession,
+    ) -> crate::refresh_exchange::RefreshExchange<()> {
+        crate::refresh_exchange::exchange_delete_session(&self.policy, &route, transport, session)
+    }
     pub fn subscription_request(
         &self,
         endpoint: crate::subscription::SubscriptionEndpoint,
@@ -496,11 +598,25 @@ impl Client {
         purpose: crate::ServiceTokenPurpose,
         recipient: neco_atproto_xrpc::XrpcOrigin,
     ) -> Result<ServiceCredential, SdkFailure> {
+        let exp_int = necoherence::semantic_codegen_runtime::Integer::from(expires_at);
+        let validated_exp = crate::execution_policy::service_expiry(self.context, &exp_int)
+            .map_err(|cause| match cause {
+                crate::execution_policy::ExpiryFailure::Policy(policy) => policy_failure(
+                    "com.atproto.server.getServiceAuth",
+                    ExecutionPhase::Codec,
+                    policy,
+                ),
+                crate::execution_policy::ExpiryFailure::Runtime(runtime) => runtime_failure(
+                    "com.atproto.server.getServiceAuth",
+                    ExecutionPhase::Codec,
+                    runtime,
+                ),
+            })?;
         let audience = audience.into();
         let parameters = crate::lexicon::com_atproto_server_getServiceAuth__defs_main_parameters {
             aud: audience.as_str().into(),
             lxm: Some(lxm.as_str().into()),
-            exp: Some(expires_at.into()),
+            exp: Some(exp_int),
             extras: Vec::new(),
         };
         let response = crate::sdk::get_service_auth(self, execution, parameters)?;
@@ -514,7 +630,13 @@ impl Client {
         };
         let token = response.output.token;
         ServiceCredential::from_acquisition(
-            &issuer, audience, lxm, expires_at, purpose, recipient, token,
+            &issuer,
+            audience,
+            lxm,
+            validated_exp,
+            purpose,
+            recipient,
+            token,
         )
         .map_err(|cause| {
             policy_failure(
@@ -565,10 +687,11 @@ impl Client {
     ) -> Result<JsonValue, SdkFailure> {
         let text = adapter::encode_native(self.context, type_id, value)
             .map_err(|cause| runtime_failure(identity, ExecutionPhase::Codec, cause))?;
-        necoherence::exact_json::parse_json_text(&text).map_err(|_| {
+        necoherence::exact_json::parse_json_text(&text).map_err(|cause| {
             wire_failure(
                 identity,
-                wire::WireFailure::local(identity, "input", "json", "native encoding"),
+                wire::WireFailure::local(identity, "input", "json", "native encoding")
+                    .with_source(adapter::ParseJsonFailure(cause)),
             )
         })
     }
@@ -597,8 +720,13 @@ impl Client {
                 self.library
                     .values
                     .iter()
-                    .find(|value| value["identity"].as_str() == Some(output))
-                    .and_then(|value| value["type_id"].as_str())
+                    .find(|value| {
+                        crate::wire::json_field(value, "identity").and_then(crate::wire::json_str)
+                            == Some(output)
+                    })
+                    .and_then(|value| {
+                        crate::wire::json_field(value, "type_id").and_then(crate::wire::json_str)
+                    })
                     .ok_or_else(|| {
                         policy_failure(
                             identity,
@@ -617,11 +745,8 @@ impl Client {
         })
     }
     fn codec(&self, identity: &str, type_id: &str) -> Result<adapter::Codec, SdkFailure> {
-        wire::value_codec(type_id).map_err(|_| {
-            wire_failure(
-                identity,
-                wire::WireFailure::local(identity, "codec", "unknown_codec", type_id),
-            )
+        wire::value_codec(type_id).map_err(|cause| {
+            wire_failure(identity, wire::WireFailure::codec(identity, "codec", cause))
         })
     }
     fn encode(
@@ -632,6 +757,13 @@ impl Client {
     ) -> Result<EncodedInput, SdkFailure> {
         let identity = selection.identity();
         let operation = contract.operation;
+        let params_descriptor = adapter::type_descriptor(&operation.params).map_err(|cause| {
+            runtime_failure(
+                identity,
+                ExecutionPhase::Codec,
+                adapter::AdapterRuntimeFailure::Load(cause),
+            )
+        })?;
         let parameters = if selection == OperationSelection::BlueskyVideoUpload {
             let (names, _) = self
                 .policy
@@ -662,18 +794,20 @@ impl Client {
             for (name, value) in fields {
                 if let JsonValue::Str(value) = value {
                     if name == "did" {
-                        neco_atproto_core::Did::new(value.clone()).map_err(|_| {
-                            policy_failure(
+                        if let Err(err) = neco_atproto_core::Did::new(value.clone()) {
+                            let _err = err;
+                            return Err(policy_failure(
                                 identity,
                                 ExecutionPhase::Codec,
                                 PolicyFailure::ProviderQuery,
-                            )
-                        })?;
+                            ));
+                        }
                     }
                 }
             }
             input.parameters
-        } else if adapter::type_descriptor(&operation.params)
+        } else if params_descriptor
+            .as_ref()
             .is_some_and(|descriptor| descriptor.kind == "Unit")
         {
             if !matches!(&input.parameters, JsonValue::Obj(fields) if fields.is_empty()) {
@@ -690,28 +824,32 @@ impl Client {
             input.parameters
         } else {
             let codec = self.codec(identity, &operation.params)?;
-            let text = serde_json::to_string(&input.parameters).map_err(|_| {
-                wire_failure(
-                    identity,
-                    wire::WireFailure::local(identity, "parameters", "json", "serialization"),
-                )
-            })?;
+            let text = necoherence::semantic_codegen_runtime::encode_json(&input.parameters)
+                .map_err(|cause| {
+                    wire_failure(
+                        identity,
+                        wire::WireFailure::local(identity, "parameters", "json", "serialization")
+                            .with_source(cause),
+                    )
+                })?;
             let typed = codec
                 .decode_with_defaults(self.context, &text)
                 .map_err(|cause| runtime_failure(identity, ExecutionPhase::Codec, cause))?;
             let text = codec
                 .encode(self.context, typed)
                 .map_err(|cause| runtime_failure(identity, ExecutionPhase::Codec, cause))?;
-            necoherence::exact_json::parse_json_text(&text).map_err(|_| {
+            necoherence::exact_json::parse_json_text(&text).map_err(|cause| {
                 wire_failure(
                     identity,
-                    wire::WireFailure::local(identity, "parameters", "json", "encoded parameters"),
+                    wire::WireFailure::local(identity, "parameters", "json", "encoded parameters")
+                        .with_source(adapter::ParseJsonFailure(cause)),
                 )
             })?
         };
-        let allowed = adapter::type_descriptor(&operation.params)
-            .map(|descriptor| descriptor.field_names)
-            .unwrap_or(&[]);
+        let allowed: &[&str] = match &params_descriptor {
+            Some(descriptor) => descriptor.field_names,
+            None => &[],
+        };
         let mut query = Vec::new();
         if let JsonValue::Obj(fields) = &parameters {
             for (name, value) in fields {
@@ -723,9 +861,17 @@ impl Client {
                 query.push((name.clone(), query_value(identity, value)?));
             }
         }
-        let kind = adapter::type_descriptor(&operation.input.type_id).ok_or_else(|| {
-            policy_failure(identity, ExecutionPhase::Codec, PolicyFailure::Projection)
-        })?;
+        let kind = adapter::type_descriptor(&operation.input.type_id)
+            .map_err(|cause| {
+                runtime_failure(
+                    identity,
+                    ExecutionPhase::Codec,
+                    adapter::AdapterRuntimeFailure::Load(cause),
+                )
+            })?
+            .ok_or_else(|| {
+                policy_failure(identity, ExecutionPhase::Codec, PolicyFailure::Projection)
+            })?;
         let body = match (kind.kind, input.body) {
             ("Unit", InputBody::Empty) => XrpcBody::Absent,
             ("RawBody", InputBody::Binary { media_type, bytes }) => {
@@ -754,12 +900,15 @@ impl Client {
                     && operation.input.encoding.as_deref() == Some("application/json") =>
             {
                 let codec = self.codec(identity, &operation.input.type_id)?;
-                let text = serde_json::to_string(&value).map_err(|_| {
-                    wire_failure(
-                        identity,
-                        wire::WireFailure::local(identity, "input", "json", "serialization"),
-                    )
-                })?;
+                let text = necoherence::semantic_codegen_runtime::encode_json(&value).map_err(
+                    |cause| {
+                        wire_failure(
+                            identity,
+                            wire::WireFailure::local(identity, "input", "json", "serialization")
+                                .with_source(cause),
+                        )
+                    },
+                )?;
                 let value = codec
                     .decode(self.context, &text)
                     .map_err(|cause| runtime_failure(identity, ExecutionPhase::Codec, cause))?;
@@ -817,9 +966,12 @@ impl Client {
         };
         let credential = match &execution.authority {
             ExecutionAuthority::Anonymous(_) => CredentialView::Anonymous,
-            ExecutionAuthority::Bearer {
-                session, purpose, ..
-            } => CredentialView::Bearer(session, *purpose),
+            ExecutionAuthority::Bearer { session, .. } => {
+                CredentialView::Bearer(session, SessionTokenPurpose::Access)
+            }
+            ExecutionAuthority::BearerRefresh { grant, .. } => {
+                CredentialView::Bearer(grant.session(), SessionTokenPurpose::Refresh)
+            }
             ExecutionAuthority::Service {
                 credential,
                 now_seconds,
@@ -848,6 +1000,15 @@ impl Client {
             XrpcBody::Absent => 0,
             XrpcBody::Encoded { bytes, .. } => bytes.len(),
         };
+        let is_refresh = matches!(
+            execution.authority,
+            ExecutionAuthority::BearerRefresh { .. }
+        );
+        let exchange_op = if identity == "com.atproto.server.deleteSession" {
+            crate::refresh_exchange::ExchangeOperation::DeleteSession
+        } else {
+            crate::refresh_exchange::ExchangeOperation::RefreshSession
+        };
         let CheckedRequest { headers } = self
             .policy
             .check(
@@ -858,14 +1019,196 @@ impl Client {
                 length,
                 contract.operation.output.encoding.as_deref(),
             )
-            .map_err(|cause| policy_failure(identity, ExecutionPhase::Preflight, cause))?;
-        let nsid = Nsid::new(identity).map_err(|_| {
-            policy_failure(
-                identity,
-                ExecutionPhase::Wire,
-                PolicyFailure::UnknownOperation,
+            .map_err(|cause| {
+                let failure = policy_failure(identity, ExecutionPhase::Preflight, cause.clone());
+                if is_refresh {
+                    let not_sent_cause = match cause {
+                        PolicyFailure::Token | PolicyFailure::Credential => {
+                            crate::refresh_exchange::NotSentCause::MissingCredential
+                        }
+                        PolicyFailure::Origin => {
+                            crate::refresh_exchange::NotSentCause::InvalidEndpoint
+                        }
+                        _ => crate::refresh_exchange::NotSentCause::InvalidRequest,
+                    };
+                    wrap_refresh_sdk_failure(
+                        failure,
+                        RefreshFailureOutcome::NotSent(crate::refresh_exchange::NotSentFailure {
+                            operation: exchange_op,
+                            cause: not_sent_cause,
+                        }),
+                    )
+                } else {
+                    failure
+                }
+            })?;
+        let nsid = match Nsid::new(identity) {
+            Ok(nsid) => nsid,
+            Err(err) => {
+                let _err = err;
+                let failure = policy_failure(
+                    identity,
+                    ExecutionPhase::Wire,
+                    PolicyFailure::UnknownOperation,
+                );
+                return Err(if is_refresh {
+                    wrap_refresh_sdk_failure(
+                        failure,
+                        RefreshFailureOutcome::NotSent(crate::refresh_exchange::NotSentFailure {
+                            operation: exchange_op,
+                            cause: crate::refresh_exchange::NotSentCause::InvalidRequest,
+                        }),
+                    )
+                } else {
+                    failure
+                });
+            }
+        };
+        let origin = execution
+            .route
+            .origin()
+            .as_url()
+            .origin()
+            .ascii_serialization();
+        if let ExecutionAuthority::BearerRefresh { executor, grant } = &mut execution.authority {
+            let mut transport = crate::refresh_exchange::ExecutorTransport(&mut **executor);
+            let dispatched = crate::refresh_exchange::dispatch_checked_refresh_xrpc(
+                exchange_op,
+                &execution.route,
+                &mut transport,
+                grant.session(),
+                CheckedRequest { headers },
+                encoded.query,
+                encoded.body,
             )
-        })?;
+            .map_err(|err| match err {
+                crate::refresh_exchange::DispatchedError::BeforeSend {
+                    cause,
+                    policy: Some(policy_cause),
+                    ..
+                } => wrap_refresh_sdk_failure(
+                    policy_failure(identity, ExecutionPhase::Wire, policy_cause),
+                    RefreshFailureOutcome::NotSent(crate::refresh_exchange::NotSentFailure {
+                        operation: exchange_op,
+                        cause,
+                    }),
+                ),
+                crate::refresh_exchange::DispatchedError::BeforeSend {
+                    cause,
+                    xrpc: Some(xrpc_cause),
+                    ..
+                } => wrap_refresh_sdk_failure(
+                    SdkFailure::new(
+                        identity,
+                        ExecutionPhase::Wire,
+                        SdkFailureKind::Xrpc,
+                        SdkCause::Xrpc(xrpc_cause),
+                    ),
+                    RefreshFailureOutcome::NotSent(crate::refresh_exchange::NotSentFailure {
+                        operation: exchange_op,
+                        cause,
+                    }),
+                ),
+                crate::refresh_exchange::DispatchedError::BeforeSend { cause, .. } => {
+                    wrap_refresh_sdk_failure(
+                        policy_failure(
+                            identity,
+                            ExecutionPhase::Wire,
+                            match cause {
+                                crate::refresh_exchange::NotSentCause::MissingCredential
+                                | crate::refresh_exchange::NotSentCause::RefreshConsumed => {
+                                    PolicyFailure::Token
+                                }
+                                crate::refresh_exchange::NotSentCause::InvalidEndpoint => {
+                                    PolicyFailure::Origin
+                                }
+                                _ => PolicyFailure::UnknownOperation,
+                            },
+                        ),
+                        RefreshFailureOutcome::NotSent(crate::refresh_exchange::NotSentFailure {
+                            operation: exchange_op,
+                            cause,
+                        }),
+                    )
+                }
+                crate::refresh_exchange::DispatchedError::Execution { outcome, failure } => {
+                    let refresh_outcome = match outcome {
+                        crate::refresh_exchange::RefreshExchange::NotSent(f) => {
+                            RefreshFailureOutcome::NotSent(f)
+                        }
+                        crate::refresh_exchange::RefreshExchange::Rejected(r) => {
+                            RefreshFailureOutcome::Rejected(r)
+                        }
+                        crate::refresh_exchange::RefreshExchange::Unknown(u) => {
+                            RefreshFailureOutcome::Unknown(u)
+                        }
+                        crate::refresh_exchange::RefreshExchange::Accepted(_) => {
+                            RefreshFailureOutcome::Unknown(
+                                crate::refresh_exchange::UnknownFailure {
+                                    operation: exchange_op,
+                                    cause: crate::refresh_exchange::UnknownCause::TransportFailed,
+                                },
+                            )
+                        }
+                    };
+                    wrap_refresh_sdk_failure(
+                        SdkFailure::new(
+                            identity,
+                            ExecutionPhase::Dispatch,
+                            SdkFailureKind::Network,
+                            SdkCause::Execution(failure),
+                        )
+                        .at_server(&origin),
+                        refresh_outcome,
+                    )
+                }
+            })?;
+            let execution_record = dispatched.execution.ok_or_else(|| {
+                wrap_refresh_sdk_failure(
+                    policy_failure(
+                        identity,
+                        ExecutionPhase::Dispatch,
+                        PolicyFailure::Credential,
+                    ),
+                    RefreshFailureOutcome::Unknown(crate::refresh_exchange::UnknownFailure {
+                        operation: exchange_op,
+                        cause: crate::refresh_exchange::UnknownCause::TransportFailed,
+                    }),
+                )
+            })?;
+            return self
+                .classify(
+                    identity,
+                    &nsid,
+                    &origin,
+                    &contract,
+                    ExecutionEvidence::Network(Box::new(execution_record)),
+                    issuer_binding,
+                )
+                .map_err(|failure| {
+                    let refresh_outcome = match dispatched.outcome {
+                        crate::refresh_exchange::RefreshExchange::NotSent(f) => {
+                            RefreshFailureOutcome::NotSent(f)
+                        }
+                        crate::refresh_exchange::RefreshExchange::Rejected(r) => {
+                            RefreshFailureOutcome::Rejected(r)
+                        }
+                        crate::refresh_exchange::RefreshExchange::Unknown(u) => {
+                            RefreshFailureOutcome::Unknown(u)
+                        }
+                        crate::refresh_exchange::RefreshExchange::Accepted(_) => {
+                            RefreshFailureOutcome::Unknown(
+                                crate::refresh_exchange::UnknownFailure {
+                                    operation: exchange_op,
+                                    cause:
+                                        crate::refresh_exchange::UnknownCause::InvalidResponseSchema,
+                                },
+                            )
+                        }
+                    };
+                    wrap_refresh_sdk_failure(failure.at_server(&origin), refresh_outcome)
+                });
+        }
         let method = if contract.operation.method == "GET" {
             XrpcMethod::Query
         } else {
@@ -880,12 +1223,6 @@ impl Client {
                     SdkCause::Xrpc(cause),
                 )
             })?;
-        let origin = execution
-            .route
-            .origin()
-            .as_url()
-            .origin()
-            .ascii_serialization();
         let instruction = neco_atproto_xrpc::build_wire(&origin, &request).map_err(|cause| {
             SdkFailure::new(
                 identity,
@@ -932,20 +1269,32 @@ impl Client {
                     .headers
                     .into_iter()
                     .map(|header| {
-                        let value = String::from_utf8(header.value).map_err(|_| {
-                            policy_failure(
-                                identity,
-                                ExecutionPhase::Wire,
-                                PolicyFailure::ProtectedHeader,
-                            )
-                        })?;
+                        let value = match String::from_utf8(header.value) {
+                            Ok(value) => value,
+                            Err(err) => {
+                                let _err = err;
+                                return Err(policy_failure(
+                                    identity,
+                                    ExecutionPhase::Wire,
+                                    PolicyFailure::ProtectedHeader,
+                                ));
+                            }
+                        };
                         Ok((header.name, value))
                     })
                     .collect::<Result<Vec<_>, SdkFailure>>()?;
                 let body = instruction.body;
-                let target = url::Url::parse(&instruction.target).map_err(|_| {
-                    policy_failure(identity, ExecutionPhase::Wire, PolicyFailure::Origin)
-                })?;
+                let target = match crate::http_url::HttpUrl::parse(&instruction.target) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        let _err = err;
+                        return Err(policy_failure(
+                            identity,
+                            ExecutionPhase::Wire,
+                            PolicyFailure::Origin,
+                        ));
+                    }
+                };
                 let request = oauth::OAuthResourceRequest::new(
                     http.network(),
                     &instruction.method,
@@ -987,6 +1336,13 @@ impl Client {
                         }
                     })?,
                 )
+            }
+            ExecutionAuthority::BearerRefresh { .. } => {
+                return Err(policy_failure(
+                    identity,
+                    ExecutionPhase::Dispatch,
+                    PolicyFailure::Credential,
+                ));
             }
         };
         self.classify(
@@ -1098,86 +1454,32 @@ impl Client {
                 .observed(evidence));
             }
         };
-        let output_type = contract
-            .provider_output
-            .as_deref()
-            .unwrap_or(&contract.operation.output.type_id);
-        let descriptor = adapter::type_descriptor(output_type).ok_or_else(|| {
-            policy_failure(
-                identity,
-                ExecutionPhase::Response,
-                PolicyFailure::Projection,
-            )
-        })?;
-        let result = match descriptor.kind {
-            "Unit" => http
-                .decode_unit()
-                .map(|_| OperationOutput::Empty)
-                .map_err(SdkCause::Xrpc),
-            "RawBody" => {
-                let expected = contract.operation.output.encoding.as_deref().unwrap_or("");
-                let actual = http.media_type().unwrap_or("");
-                if !wire::mime_matches(expected, actual) {
-                    Err(SdkCause::Wire(wire::WireFailure::local(
-                        identity,
-                        "output",
-                        "content-type-mismatch",
-                        expected,
-                    )))
-                } else {
-                    let media_type = http
-                        .headers()
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                        .and_then(|(_, value)| std::str::from_utf8(value).ok())
-                        .unwrap_or(actual)
-                        .to_owned();
-                    http.decode_binary(actual)
-                        .map(|bytes| OperationOutput::Binary {
-                            media_type,
-                            bytes: bytes.to_vec(),
-                        })
-                        .map_err(SdkCause::Xrpc)
-                }
-            }
-            _ => {
-                if http.media_type() != Some("application/json") {
-                    Err(SdkCause::Wire(wire::WireFailure::local(
-                        identity,
-                        "output",
-                        "content-type-mismatch",
-                        "JSON expected",
-                    )))
-                } else {
-                    let text = std::str::from_utf8(http.body()).map_err(|_| {
-                        SdkCause::Wire(wire::WireFailure::local(
-                            identity,
-                            "output",
-                            "utf8",
-                            "output bytes",
-                        ))
-                    });
-                    match text {
-                        Ok(text) => self
-                            .codec(identity, output_type)?
-                            .decode_with_defaults(self.context, text)
-                            .map(OperationOutput::Json)
-                            .map_err(SdkCause::Runtime),
-                        Err(cause) => Err(cause),
-                    }
-                }
-            }
-        };
-        let output = match result {
-            Ok(output) => output,
+        let content_type = http
+            .headers()
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .and_then(|(_, value)| std::str::from_utf8(value).ok());
+        let output = match wire::decode_output_with_type(
+            self.context,
+            identity,
+            contract.provider_output.as_deref(),
+            content_type,
+            http.body(),
+        ) {
+            Ok(wire::WireBody::Empty) => OperationOutput::Empty,
+            Ok(wire::WireBody::Json(decoded)) => OperationOutput::Json(decoded),
+            Ok(wire::WireBody::Bytes(bytes)) => OperationOutput::Binary {
+                media_type: content_type.unwrap_or("").to_owned(),
+                bytes: bytes.to_vec(),
+            },
             Err(cause) => {
                 return Err(SdkFailure::new(
                     identity,
                     ExecutionPhase::Response,
                     SdkFailureKind::Wire,
-                    cause,
+                    SdkCause::Wire(cause),
                 )
-                .observed(evidence))
+                .observed(evidence));
             }
         };
         Ok(OperationResponse {
@@ -1191,7 +1493,7 @@ impl Client {
     pub fn project<T>(
         &self,
         response: OperationResponse,
-        extract: fn(adapter::DecodedValue) -> Result<T, adapter::RuntimeFailure>,
+        extract: fn(adapter::DecodedValue) -> Result<T, adapter::AdapterRuntimeFailure>,
     ) -> Result<TypedOperationResponse<T>, SdkFailure> {
         let output = match response.output {
             OperationOutput::Json(value) => extract(value).map_err(|cause| {
@@ -1264,10 +1566,19 @@ pub(crate) fn query_value(identity: &str, value: &JsonValue) -> Result<QueryValu
     Ok(match value {
         JsonValue::Str(value) => QueryValue::String(value.clone()),
         JsonValue::Bool(value) => QueryValue::Boolean(*value),
-        JsonValue::Num(value) => {
-            QueryValue::Integer(value.to_string().parse::<i64>().map_err(|_| {
-                policy_failure(identity, ExecutionPhase::Codec, PolicyFailure::QueryInteger)
-            })?)
+        JsonValue::Int(value) => {
+            let parsed = match value.to_string().parse::<i64>() {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let _err = err;
+                    return Err(policy_failure(
+                        identity,
+                        ExecutionPhase::Codec,
+                        PolicyFailure::QueryInteger,
+                    ));
+                }
+            };
+            QueryValue::Integer(parsed)
         }
         JsonValue::Dec(text) => {
             QueryValue::Integer(integral_decimal_i64(text).ok_or_else(|| {
@@ -1306,10 +1617,11 @@ fn integral_decimal_i64(text: &str) -> Option<i64> {
     let normalized = if shift < 0 {
         let trailing = usize::try_from(shift.checked_neg()?).ok()?;
         let end = digits.len().checked_sub(trailing)?;
-        if !digits[end..].bytes().all(|byte| byte == b'0') {
+        let tail = digits.get(end..)?;
+        if !tail.bytes().all(|byte| byte == b'0') {
             return None;
         }
-        digits[..end].to_owned()
+        digits.get(..end)?.to_owned()
     } else {
         let zeros = usize::try_from(shift).ok()?;
         if digits.len().checked_add(zeros)? > 19 {
@@ -1427,9 +1739,58 @@ mod tests {
         );
         let hop1 = policy_err.source().expect("SdkCause source");
         let hop2 = hop1.source().expect("PolicyFailure source");
-        assert_eq!(
+        assert!(matches!(
             hop2.downcast_ref::<PolicyFailure>(),
-            Some(&PolicyFailure::Origin)
-        );
+            Some(PolicyFailure::Origin)
+        ));
+    }
+
+    #[test]
+    fn acquire_service_rejects_out_of_range_exp_before_request() {
+        struct CountingExecutor(usize);
+        impl OperationExecutor for CountingExecutor {
+            fn endpoint(&self) -> &str {
+                "https://pds.example"
+            }
+            fn execute(
+                &mut self,
+                _operation_id: &str,
+                _instruction: necoherence::network_effect::HttpWireInstruction,
+            ) -> Result<neco_atproto_xrpc::OperationExecution, neco_atproto_xrpc::ExecutionFailure>
+            {
+                self.0 += 1;
+                Err(neco_atproto_xrpc::ExecutionFailure::UnexpectedStep)
+            }
+        }
+
+        let client = Client::new().expect("client");
+        let session = StoredSession::bearer(
+            neco_atproto_core::Did::new("did:plc:issuer").expect("did"),
+            crate::http_url::HttpUrl::parse("https://pds.example").expect("url"),
+            "access".into(),
+            None,
+        )
+        .expect("stored session");
+        let mut executor = CountingExecutor(0);
+        let route = RouteSelection::new("https://pds.example", crate::RouteRole::PdsAccount)
+            .expect("route");
+        let mut ctx = ExecutionContext::bearer(route, &mut executor, &session).expect("context");
+        let recipient =
+            neco_atproto_xrpc::XrpcOrigin::parse("https://recipient.example").expect("origin");
+        let err = client
+            .acquire_service(
+                &mut ctx,
+                neco_atproto_core::Did::new("did:plc:aud").expect("did"),
+                Nsid::new("com.atproto.repo.uploadBlob").expect("nsid"),
+                u64::MAX,
+                crate::ServiceTokenPurpose::Service,
+                recipient,
+            )
+            .expect_err("u64::MAX expiry must fail before request");
+        assert_eq!(executor.0, 0);
+        assert!(matches!(
+            err.cause(),
+            SdkCause::Policy(PolicyFailure::ExpiryOutOfRange(_))
+        ));
     }
 }

@@ -26,6 +26,12 @@ struct XrpcFailureDetail {
     remote_error: Option<(String, Option<String>)>,
     lower: Option<Box<crate::network::ExecutionFailure>>,
     outcome: Option<Box<necoherence::network_effect::NetworkOutcome>>,
+    source: Option<XrpcSource>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum XrpcSource {
+    UrlParse(url::ParseError),
 }
 
 impl XrpcFailure {
@@ -47,6 +53,7 @@ impl XrpcFailure {
             remote_error: None,
             lower: None,
             outcome: None,
+            source: None,
         }))
     }
     pub fn at(mut self, locator: impl Into<String>) -> Self {
@@ -84,6 +91,10 @@ impl XrpcFailure {
     }
     pub(crate) fn outcome(mut self, outcome: necoherence::network_effect::NetworkOutcome) -> Self {
         self.0.outcome = Some(Box::new(outcome));
+        self
+    }
+    pub(crate) fn with_url_parse_error(mut self, error: url::ParseError) -> Self {
+        self.0.source = Some(XrpcSource::UrlParse(error));
         self
     }
     pub fn kind(&self) -> XrpcFailureKind {
@@ -146,10 +157,13 @@ impl std::fmt::Display for XrpcFailure {
 
 impl std::error::Error for XrpcFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0
-            .lower
-            .as_deref()
-            .map(|error| error as &(dyn std::error::Error + 'static))
+        if let Some(lower) = self.0.lower.as_deref() {
+            return Some(lower);
+        }
+        match self.0.source.as_ref() {
+            Some(XrpcSource::UrlParse(error)) => Some(error),
+            None => None,
+        }
     }
 }
 

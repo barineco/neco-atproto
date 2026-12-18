@@ -1,12 +1,49 @@
-use crate::did_key::parse_did_key;
-use crate::encoding::{base58btc_decode, base64url_decode_strict, base64url_encode};
+use crate::did_key::{parse_did_key, SRule};
+use crate::ecdsa_signature::EcdsaSignature;
+use crate::encoding::base58btc_decode;
 use crate::failure::{IdentityFailure, IdentityFailureKind, IdentityHashFailure};
 use crate::types::{DidDocument, SourceKind};
 use neco_atproto_core::{Cid, Datetime, Did};
 use neco_cbor::CborValue;
 use neco_sha2::Sha256;
-use serde_json::{json, Value};
+use necoherence::exact_json::{parse_json_text, JsonValue};
+use necoherence::semantic_codegen_runtime as rt;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+fn json_field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    match value {
+        JsonValue::Obj(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn json_str(value: &JsonValue) -> Option<&str> {
+    match value {
+        JsonValue::Str(text) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+fn json_bool(value: &JsonValue) -> Option<bool> {
+    match value {
+        JsonValue::Bool(flag) => Some(*flag),
+        _ => None,
+    }
+}
+
+fn json_arr(value: &JsonValue) -> Option<&[JsonValue]> {
+    match value {
+        JsonValue::Arr(items) => Some(items.as_slice()),
+        _ => None,
+    }
+}
+
+fn json_obj(value: &JsonValue) -> Option<&[(String, JsonValue)]> {
+    match value {
+        JsonValue::Obj(members) => Some(members.as_slice()),
+        _ => None,
+    }
+}
 
 fn failure(operation: &str, origin: &str, locator: &str, condition: &str) -> IdentityFailure {
     IdentityFailure::new(
@@ -99,13 +136,49 @@ impl PlcOperationBuilder {
         self.build(Some(previous.cid().as_str()))
     }
     fn build(self, prev: Option<&str>) -> Result<UnsignedPlcOperation, IdentityFailure> {
-        let services: serde_json::Map<String, Value> = self
+        let services: Vec<(String, JsonValue)> = self
             .services
             .into_iter()
-            .map(|(name, s)| (name, json!({"type":s.service_type,"endpoint":s.endpoint})))
+            .map(|(name, s)| {
+                (
+                    name,
+                    JsonValue::Obj(vec![
+                        ("type".to_owned(), JsonValue::Str(s.service_type)),
+                        ("endpoint".to_owned(), JsonValue::Str(s.endpoint)),
+                    ]),
+                )
+            })
             .collect();
+        let verification_methods: Vec<(String, JsonValue)> = self
+            .verification_methods
+            .into_iter()
+            .map(|(k, v)| (k, JsonValue::Str(v)))
+            .collect();
+        let prev_value = match prev {
+            Some(cid) => JsonValue::Str(cid.to_owned()),
+            None => JsonValue::Null,
+        };
         UnsignedPlcOperation::new(
-            json!({"type":"plc_operation","rotationKeys":self.rotation_keys,"verificationMethods":self.verification_methods,"alsoKnownAs":self.also_known_as,"services":services,"prev":prev}),
+            JsonValue::Obj(vec![
+                (
+                    "type".to_owned(),
+                    JsonValue::Str("plc_operation".to_owned()),
+                ),
+                (
+                    "rotationKeys".to_owned(),
+                    JsonValue::Arr(self.rotation_keys.into_iter().map(JsonValue::Str).collect()),
+                ),
+                (
+                    "verificationMethods".to_owned(),
+                    JsonValue::Obj(verification_methods),
+                ),
+                (
+                    "alsoKnownAs".to_owned(),
+                    JsonValue::Arr(self.also_known_as.into_iter().map(JsonValue::Str).collect()),
+                ),
+                ("services".to_owned(), JsonValue::Obj(services)),
+                ("prev".to_owned(), prev_value),
+            ]),
             "supplied operation builder",
         )
     }
@@ -113,12 +186,12 @@ impl PlcOperationBuilder {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedPlcOperation {
-    raw: Value,
+    raw: JsonValue,
     bytes: Vec<u8>,
     origin: String,
 }
 impl UnsignedPlcOperation {
-    pub fn new(raw: Value, origin: impl Into<String>) -> Result<Self, IdentityFailure> {
+    pub fn new(raw: JsonValue, origin: impl Into<String>) -> Result<Self, IdentityFailure> {
         let origin = origin.into();
         validate_schema(&raw, false, false, &origin, "operation")?;
         let bytes = canonical_bytes(&raw, &origin, "operation")?;
@@ -135,11 +208,20 @@ impl UnsignedPlcOperation {
             ));
         }
         Self::new(
-            json!({"type":"plc_tombstone","prev":previous.cid().as_str()}),
+            JsonValue::Obj(vec![
+                (
+                    "type".to_owned(),
+                    JsonValue::Str("plc_tombstone".to_owned()),
+                ),
+                (
+                    "prev".to_owned(),
+                    JsonValue::Str(previous.cid().as_str().to_owned()),
+                ),
+            ]),
             "verified previous state",
         )
     }
-    pub fn raw(&self) -> &Value {
+    pub fn raw(&self) -> &JsonValue {
         &self.raw
     }
     pub fn canonical_bytes(&self) -> &[u8] {
@@ -152,7 +234,9 @@ impl UnsignedPlcOperation {
         self,
         signer: &dyn PlcSigner,
     ) -> Result<SignedPlcOperation, IdentityFailure> {
-        if self.raw["type"] != "plc_operation" || !self.raw["prev"].is_null() {
+        if json_field(&self.raw, "type").and_then(json_str) != Some("plc_operation")
+            || !json_field(&self.raw, "prev").is_some_and(|v| matches!(v, JsonValue::Null))
+        {
             return Err(failure(
                 "sign_plc_genesis",
                 &self.origin,
@@ -160,7 +244,7 @@ impl UnsignedPlcOperation {
                 "current genesis operation required",
             ));
         }
-        let authority = rotation_keys(&self.raw);
+        let authority = extract_rotation_keys(&self.raw, &self.origin, "operation")?;
         self.sign(signer, authority)
     }
     pub fn sign_update(
@@ -177,7 +261,7 @@ impl UnsignedPlcOperation {
                 "previous operation is a tombstone",
             ));
         }
-        if self.raw["prev"].as_str() != Some(previous.cid().as_str()) {
+        if json_field(&self.raw, "prev").and_then(json_str) != Some(previous.cid().as_str()) {
             return Err(failure(
                 "sign_plc_update",
                 &self.origin,
@@ -214,23 +298,36 @@ impl UnsignedPlcOperation {
             failure("sign_plc_operation", &self.origin, "sig", "signer failed").with_cause(cause)
         })?;
         let mut raw = self.raw;
-        raw["sig"] = Value::String(base64url_encode(&signature));
+        let JsonValue::Obj(ref mut object) = raw else {
+            return Err(failure(
+                "sign_plc_operation",
+                &self.origin,
+                "operation",
+                "operation must be an object",
+            ));
+        };
+        object.retain(|(k, _)| k != "sig");
+        object.push((
+            "sig".to_owned(),
+            JsonValue::Str(neco_base64::encode_url(&signature)),
+        ));
         SignedPlcOperation::validate(raw, &authority, &self.origin, "operation")
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedPlcOperation {
-    raw: Value,
+    raw: JsonValue,
     bytes: Vec<u8>,
     cid: Cid,
     genesis_did: Option<Did>,
     signer_index: usize,
+    rotation_keys: Vec<String>,
 }
 impl SignedPlcOperation {
-    pub fn decode_genesis(raw: Value, origin: &str) -> Result<Self, IdentityFailure> {
+    pub fn decode_genesis(raw: JsonValue, origin: &str) -> Result<Self, IdentityFailure> {
         validate_schema(&raw, true, true, origin, "operation")?;
-        if !raw["prev"].is_null() {
+        if !json_field(&raw, "prev").is_some_and(|v| matches!(v, JsonValue::Null)) {
             return Err(failure(
                 "decode_plc_genesis",
                 origin,
@@ -238,12 +335,12 @@ impl SignedPlcOperation {
                 "genesis operation required",
             ));
         }
-        let authority = rotation_keys(&raw);
+        let authority = extract_rotation_keys(&raw, origin, "operation")?;
         Self::validate(raw, &authority, origin, "operation")
     }
 
     pub fn decode_update(
-        raw: Value,
+        raw: JsonValue,
         previous: &VerifiedPlcState,
         origin: &str,
     ) -> Result<Self, IdentityFailure> {
@@ -257,7 +354,7 @@ impl SignedPlcOperation {
             ));
         }
         validate_schema(&raw, true, true, origin, "operation")?;
-        if raw["prev"].as_str() != Some(previous.cid().as_str()) {
+        if json_field(&raw, "prev").and_then(json_str) != Some(previous.cid().as_str()) {
             return Err(failure(
                 "decode_plc_update",
                 origin,
@@ -269,7 +366,7 @@ impl SignedPlcOperation {
     }
 
     fn validate(
-        raw: Value,
+        raw: JsonValue,
         authority: &[String],
         origin: &str,
         locator: &str,
@@ -285,7 +382,15 @@ impl SignedPlcOperation {
             ));
         }
         let mut unsigned = raw.clone();
-        unsigned.as_object_mut().unwrap().remove("sig");
+        let JsonValue::Obj(ref mut object) = unsigned else {
+            return Err(failure(
+                "validate_plc_operation",
+                origin,
+                locator,
+                "operation must be an object",
+            ));
+        };
+        object.retain(|(k, _)| k != "sig");
         let unsigned_bytes = canonical_bytes(&unsigned, origin, locator)?;
         let digest = Sha256::digest(&unsigned_bytes).map_err(|cause| {
             failure(
@@ -296,13 +401,15 @@ impl SignedPlcOperation {
             )
             .with_hash(IdentityHashFailure::Digest(cause))
         })?;
-        let signer_index = verify_signature(
-            &digest,
-            raw["sig"].as_str().unwrap(),
-            authority,
-            origin,
-            locator,
-        )?;
+        let sig = json_field(&raw, "sig").and_then(json_str).ok_or_else(|| {
+            failure(
+                "validate_plc_operation",
+                origin,
+                locator,
+                "signature string required",
+            )
+        })?;
+        let signer_index = verify_signature(&digest, sig, authority, origin, locator)?;
         let cid = Cid::new(
             neco_cid::Cid::compute(neco_cid::Codec::DagCbor, &bytes)
                 .map_err(|cause| {
@@ -318,14 +425,24 @@ impl SignedPlcOperation {
                 locator,
                 "computed CID construction failed",
             )
-            .with_witness(format!("{:?}", e.condition()))
+            .with_source(e)
         })?;
-        let genesis_did = if raw["prev"].is_null() {
+        let genesis_did = if json_field(&raw, "prev").is_some_and(|v| matches!(v, JsonValue::Null))
+        {
             let hash = Sha256::digest(&bytes).map_err(|cause| {
                 failure("compute_plc_did", origin, locator, "DID digest failed")
                     .with_hash(IdentityHashFailure::Digest(cause))
             })?;
-            let spelling = format!("did:plc:{}", &neco_cid::base32lower_encode(&hash)[..24]);
+            let encoded_hash = neco_cid::base32lower_encode(&hash);
+            let prefix = encoded_hash.get(..24).ok_or_else(|| {
+                failure(
+                    "compute_plc_did",
+                    origin,
+                    locator,
+                    "computed DID digest encoding too short",
+                )
+            })?;
+            let spelling = format!("did:plc:{prefix}");
             Some(Did::new(spelling).map_err(|e| {
                 failure(
                     "compute_plc_did",
@@ -333,20 +450,22 @@ impl SignedPlcOperation {
                     locator,
                     "computed DID construction failed",
                 )
-                .with_witness(format!("{:?}", e.condition()))
+                .with_source(e)
             })?)
         } else {
             None
         };
+        let rotation_keys = extract_rotation_keys(&raw, origin, locator)?;
         Ok(Self {
             raw,
             bytes,
             cid,
             genesis_did,
             signer_index,
+            rotation_keys,
         })
     }
-    pub fn raw(&self) -> &Value {
+    pub fn raw(&self) -> &JsonValue {
         &self.raw
     }
     pub fn canonical_bytes(&self) -> &[u8] {
@@ -367,7 +486,7 @@ impl SignedPlcOperation {
 pub struct AuditLogEntry {
     did: Did,
     cid: Cid,
-    raw: Value,
+    raw: JsonValue,
     nullified: bool,
     created_at: Datetime,
 }
@@ -378,7 +497,7 @@ impl AuditLogEntry {
     pub fn cid(&self) -> &Cid {
         &self.cid
     }
-    pub fn operation(&self) -> &Value {
+    pub fn operation(&self) -> &JsonValue {
         &self.raw
     }
     pub fn nullified(&self) -> bool {
@@ -406,41 +525,36 @@ impl AuditLog {
         let fail = |locator: &str, condition: &str| {
             failure("decode_plc_audit", &origin, locator, condition).with_raw(raw.to_vec())
         };
-        let value: Value =
-            serde_json::from_slice(raw).map_err(|_| fail("log", "malformed JSON"))?;
-        let values = value
-            .as_array()
-            .ok_or_else(|| fail("log", "audit log must be an array"))?;
+        let text =
+            std::str::from_utf8(raw).map_err(|e| fail("log", "malformed JSON").with_source(e))?;
+        let value =
+            parse_json_text(text).map_err(|e| fail("log", "malformed JSON").with_source(e))?;
+        let values = json_arr(&value).ok_or_else(|| fail("log", "audit log must be an array"))?;
         let mut entries = Vec::new();
         for (index, value) in values.iter().enumerate() {
             let locator = format!("entry[{index}]");
             let string = |field: &str| {
-                value
-                    .get(field)
-                    .and_then(Value::as_str)
+                json_field(value, field)
+                    .and_then(json_str)
                     .ok_or_else(|| fail(&format!("{locator}.{field}"), "string field required"))
             };
             let did = Did::new(string("did")?).map_err(|e| {
-                fail(&format!("{locator}.did"), "invalid DID syntax")
-                    .with_witness(format!("{:?}", e.condition()))
+                fail(&format!("{locator}.did"), "invalid DID syntax").with_source(e)
             })?;
             let cid = Cid::new(string("cid")?).map_err(|e| {
-                fail(&format!("{locator}.cid"), "invalid CID syntax")
-                    .with_witness(format!("{:?}", e.condition()))
+                fail(&format!("{locator}.cid"), "invalid CID syntax").with_source(e)
             })?;
             let created_at = Datetime::new(string("createdAt")?).map_err(|e| {
                 fail(
                     &format!("{locator}.createdAt"),
                     "invalid directory timestamp",
                 )
-                .with_witness(format!("{:?}", e.condition()))
+                .with_source(e)
             })?;
-            let nullified = value
-                .get("nullified")
-                .and_then(Value::as_bool)
+            let nullified = json_field(value, "nullified")
+                .and_then(json_bool)
                 .ok_or_else(|| fail(&format!("{locator}.nullified"), "boolean field required"))?;
-            let operation = value
-                .get("operation")
+            let operation = json_field(value, "operation")
                 .ok_or_else(|| fail(&locator, "operation field required"))?
                 .clone();
             validate_schema(&operation, true, true, &origin, &locator)
@@ -485,19 +599,18 @@ impl AuditLog {
         let mut by_cid = HashMap::<String, usize>::new();
         let mut verified = Vec::<SignedPlcOperation>::new();
         let mut parents = Vec::<Option<usize>>::new();
+        let mut previous_created_at: Option<&Datetime> = None;
         for (index, entry) in self.entries.iter().enumerate() {
             if entry.did != self.expected {
                 return Err(fail(index, "entry DID differs from expected DID"));
             }
-            if index > 0
-                && entry
-                    .created_at
-                    .compare(&self.entries[index - 1].created_at)
-                    == std::cmp::Ordering::Less
-            {
-                return Err(fail(index, "directory timestamps are not ordered"));
+            if let Some(prev_created_at) = previous_created_at {
+                if entry.created_at.compare(prev_created_at) == std::cmp::Ordering::Less {
+                    return Err(fail(index, "directory timestamps are not ordered"));
+                }
             }
-            let parent = if let Some(prev) = entry.raw["prev"].as_str() {
+            previous_created_at = Some(&entry.created_at);
+            let parent = if let Some(prev) = json_field(&entry.raw, "prev").and_then(json_str) {
                 Some(*by_cid.get(prev).ok_or_else(|| {
                     fail(index, "prev must reference an earlier verified operation")
                 })?)
@@ -507,14 +620,22 @@ impl AuditLog {
                 }
                 None
             };
-            let authority = parent
-                .map(|p| rotation_keys(verified[p].raw()))
-                .unwrap_or_else(|| rotation_keys(&entry.raw));
+            let entry_locator = format!("entry[{index}]");
+            let authority = match parent {
+                Some(p) => verified
+                    .get(p)
+                    .ok_or_else(|| {
+                        fail(index, "prev must reference an earlier verified operation")
+                    })?
+                    .rotation_keys
+                    .clone(),
+                None => extract_rotation_keys(&entry.raw, &self.origin, &entry_locator)?,
+            };
             let operation = SignedPlcOperation::validate(
                 entry.raw.clone(),
                 &authority,
                 &self.origin,
-                &format!("entry[{index}]"),
+                &entry_locator,
             )
             .map_err(|cause| fail(index, "operation verification failed").with_cause(cause))?;
             if index == 0 {
@@ -538,21 +659,34 @@ impl AuditLog {
             verified.push(operation);
         }
         let mut active = vec![0usize];
-        for index in 1..self.entries.len() {
-            let parent =
-                parents[index].ok_or_else(|| fail(index, "non-genesis operation requires prev"))?;
+        for (index, entry) in self.entries.iter().enumerate().skip(1) {
+            let parent = parents
+                .get(index)
+                .copied()
+                .flatten()
+                .ok_or_else(|| fail(index, "non-genesis operation requires prev"))?;
             if active.last().copied() != Some(parent) {
                 let fork_position = active
                     .iter()
-                    .position(|entry| *entry == parent)
+                    .position(|active_entry| *active_entry == parent)
                     .ok_or_else(|| fail(index, "recovery prev is outside the active chain"))?;
-                let invalidated = active[fork_position + 1];
-                if verified[index].signer_index() >= verified[invalidated].signer_index() {
+                let Some(&invalidated) = active.get(fork_position + 1) else {
+                    return Err(fail(index, "recovery prev is outside the active chain"));
+                };
+                let (Some(current_op), Some(invalidated_op)) =
+                    (verified.get(index), verified.get(invalidated))
+                else {
+                    return Err(fail(index, "operation index out of range"));
+                };
+                if current_op.signer_index() >= invalidated_op.signer_index() {
                     return Err(fail(index, "recovery signer has no higher authority"));
                 }
-                if !self.entries[index]
+                let Some(invalidated_entry) = self.entries.get(invalidated) else {
+                    return Err(fail(index, "invalidated entry index out of range"));
+                };
+                if !entry
                     .created_at
-                    .within_seconds_after(&self.entries[invalidated].created_at, 72 * 3600)
+                    .within_seconds_after(&invalidated_entry.created_at, 72 * 3600)
                 {
                     return Err(fail(index, "recovery exceeds exact 72-hour window"));
                 }
@@ -572,9 +706,13 @@ impl AuditLog {
         let latest = *active
             .last()
             .ok_or_else(|| fail(0, "validated log is empty"))?;
+        let current = verified
+            .get(latest)
+            .ok_or_else(|| fail(0, "validated log is empty"))?
+            .clone();
         Ok(VerifiedPlcState {
             did: self.expected.clone(),
-            current: verified[latest].clone(),
+            current,
             origin: self.origin.clone(),
             directory_assumption: DirectoryOrderAssumption {
                 timestamps: self.entries.iter().map(|e| e.created_at.clone()).collect(),
@@ -648,10 +786,10 @@ impl VerifiedPlcState {
         &self.directory_assumption
     }
     pub fn deactivated(&self) -> bool {
-        self.current.raw["type"] == "plc_tombstone"
+        json_field(&self.current.raw, "type").and_then(json_str) == Some("plc_tombstone")
     }
     pub fn rotation_keys(&self) -> Vec<String> {
-        rotation_keys(self.current.raw())
+        self.current.rotation_keys.clone()
     }
     pub fn document(&self) -> Result<DidDocument, IdentityFailure> {
         if self.deactivated() {
@@ -664,53 +802,248 @@ impl VerifiedPlcState {
             ));
         }
         let raw = self.current.raw();
-        let (aliases, methods, services) = if raw["type"] == "create" {
+        let (aliases, methods, services) = if json_field(raw, "type").and_then(json_str)
+            == Some("create")
+        {
+            let handle = json_field(raw, "handle")
+                .and_then(json_str)
+                .ok_or_else(|| {
+                    failure(
+                        "derive_plc_document",
+                        &self.origin,
+                        "handle",
+                        "legacy handle must be a string",
+                    )
+                })?;
+            let signing_key = json_field(raw, "signingKey").ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "signingKey",
+                    "legacy signingKey required",
+                )
+            })?;
+            let service = json_field(raw, "service").ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "service",
+                    "legacy service required",
+                )
+            })?;
             (
-                json!([format!("at://{}", raw["handle"].as_str().unwrap())]),
-                json!({"atproto":raw["signingKey"]}),
-                json!({"atproto_pds":{"type":"AtprotoPersonalDataServer","endpoint":raw["service"]}}),
+                JsonValue::Arr(vec![JsonValue::Str(format!("at://{handle}"))]),
+                JsonValue::Obj(vec![("atproto".to_owned(), signing_key.clone())]),
+                JsonValue::Obj(vec![(
+                    "atproto_pds".to_owned(),
+                    JsonValue::Obj(vec![
+                        (
+                            "type".to_owned(),
+                            JsonValue::Str("AtprotoPersonalDataServer".to_owned()),
+                        ),
+                        ("endpoint".to_owned(), service.clone()),
+                    ]),
+                )]),
             )
         } else {
+            let also_known_as = json_field(raw, "alsoKnownAs").ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "alsoKnownAs",
+                    "aliases must be an array",
+                )
+            })?;
+            let verification_methods = json_field(raw, "verificationMethods").ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "verificationMethods",
+                    "verification methods must be a map",
+                )
+            })?;
+            let services = json_field(raw, "services").ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "services",
+                    "services must be a map",
+                )
+            })?;
             (
-                raw["alsoKnownAs"].clone(),
-                raw["verificationMethods"].clone(),
-                raw["services"].clone(),
+                also_known_as.clone(),
+                verification_methods.clone(),
+                services.clone(),
             )
         };
-        let methods: Vec<Value> = methods.as_object().unwrap().iter().map(|(name,key)| json!({"id":format!("{}#{name}",self.did.as_str()),"type":"Multikey","controller":self.did.as_str(),"publicKeyMultibase":key.as_str().unwrap().strip_prefix("did:key:").unwrap()})).collect();
-        let services: Vec<Value> = services.as_object().unwrap().iter().map(|(name,service)| json!({"id":format!("#{name}"),"type":service["type"],"serviceEndpoint":service["endpoint"]})).collect();
-        let value = json!({"@context":["https://www.w3.org/ns/did/v1","https://w3id.org/security/multikey/v1"],"id":self.did.as_str(),"alsoKnownAs":aliases,"verificationMethod":methods,"service":services});
-        let bytes = serde_json::to_vec(&value).map_err(|e| {
+        let methods_object = json_obj(&methods).ok_or_else(|| {
             failure(
                 "derive_plc_document",
                 &self.origin,
-                "document",
-                "JSON encoding failed",
+                "verificationMethods",
+                "verification methods must be a map",
             )
-            .with_witness(e.to_string())
         })?;
+        let mut encoded_methods = Vec::with_capacity(methods_object.len());
+        for (name, key) in methods_object {
+            let key_str = json_str(key).ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "verificationMethods",
+                    "verification key must be a string",
+                )
+            })?;
+            let multibase = key_str.strip_prefix("did:key:").ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "verificationMethods",
+                    "verification key requires did:key prefix",
+                )
+            })?;
+            encoded_methods.push(JsonValue::Obj(vec![
+                (
+                    "id".to_owned(),
+                    JsonValue::Str(format!("{}#{name}", self.did.as_str())),
+                ),
+                ("type".to_owned(), JsonValue::Str("Multikey".to_owned())),
+                (
+                    "controller".to_owned(),
+                    JsonValue::Str(self.did.as_str().to_owned()),
+                ),
+                (
+                    "publicKeyMultibase".to_owned(),
+                    JsonValue::Str(multibase.to_owned()),
+                ),
+            ]));
+        }
+        let services_object = json_obj(&services).ok_or_else(|| {
+            failure(
+                "derive_plc_document",
+                &self.origin,
+                "services",
+                "services must be a map",
+            )
+        })?;
+        let mut encoded_services = Vec::with_capacity(services_object.len());
+        for (name, service) in services_object {
+            let service_type = json_field(service, "type").ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "services",
+                    "service type required",
+                )
+            })?;
+            let endpoint = json_field(service, "endpoint").ok_or_else(|| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "services",
+                    "service endpoint required",
+                )
+            })?;
+            encoded_services.push(JsonValue::Obj(vec![
+                ("id".to_owned(), JsonValue::Str(format!("#{name}"))),
+                ("type".to_owned(), service_type.clone()),
+                ("serviceEndpoint".to_owned(), endpoint.clone()),
+            ]));
+        }
+        let value = JsonValue::Obj(vec![
+            (
+                "@context".to_owned(),
+                JsonValue::Arr(vec![
+                    JsonValue::Str("https://www.w3.org/ns/did/v1".to_owned()),
+                    JsonValue::Str("https://w3id.org/security/multikey/v1".to_owned()),
+                ]),
+            ),
+            (
+                "id".to_owned(),
+                JsonValue::Str(self.did.as_str().to_owned()),
+            ),
+            ("alsoKnownAs".to_owned(), aliases),
+            (
+                "verificationMethod".to_owned(),
+                JsonValue::Arr(encoded_methods),
+            ),
+            ("service".to_owned(), JsonValue::Arr(encoded_services)),
+        ]);
+        let bytes = rt::encode_json(&value)
+            .map(String::into_bytes)
+            .map_err(|e| {
+                failure(
+                    "derive_plc_document",
+                    &self.origin,
+                    "document",
+                    "JSON encoding failed",
+                )
+                .with_source(e)
+            })?;
         crate::document::decode_did_document(&self.did, &bytes, &self.origin, SourceKind::Plc)
     }
 }
 
-fn rotation_keys(raw: &Value) -> Vec<String> {
-    match raw["type"].as_str() {
-        Some("plc_operation") => raw["rotationKeys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_owned())
-            .collect(),
-        Some("create") => vec![
-            raw["recoveryKey"].as_str().unwrap().to_owned(),
-            raw["signingKey"].as_str().unwrap().to_owned(),
-        ],
-        _ => vec![],
+fn extract_rotation_keys(
+    raw: &JsonValue,
+    origin: &str,
+    locator: &str,
+) -> Result<Vec<String>, IdentityFailure> {
+    match json_field(raw, "type").and_then(json_str) {
+        Some("plc_operation") => {
+            let keys = json_field(raw, "rotationKeys")
+                .and_then(json_arr)
+                .ok_or_else(|| {
+                    failure(
+                        "validate_plc_schema",
+                        origin,
+                        &format!("{locator}.rotationKeys"),
+                        "rotation keys must be an array",
+                    )
+                })?;
+            let mut result = Vec::with_capacity(keys.len());
+            for key in keys {
+                let key = json_str(key).ok_or_else(|| {
+                    failure(
+                        "validate_plc_schema",
+                        origin,
+                        &format!("{locator}.rotationKeys"),
+                        "rotation key must be a string",
+                    )
+                })?;
+                result.push(key.to_owned());
+            }
+            Ok(result)
+        }
+        Some("create") => {
+            let recovery = json_field(raw, "recoveryKey")
+                .and_then(json_str)
+                .ok_or_else(|| {
+                    failure(
+                        "validate_plc_schema",
+                        origin,
+                        &format!("{locator}.recoveryKey"),
+                        "legacy key must be a string",
+                    )
+                })?;
+            let signing = json_field(raw, "signingKey")
+                .and_then(json_str)
+                .ok_or_else(|| {
+                    failure(
+                        "validate_plc_schema",
+                        origin,
+                        &format!("{locator}.signingKey"),
+                        "legacy key must be a string",
+                    )
+                })?;
+            Ok(vec![recovery.to_owned(), signing.to_owned()])
+        }
+        _ => Ok(vec![]),
     }
 }
 
 fn validate_schema(
-    raw: &Value,
+    raw: &JsonValue,
     signed: bool,
     allow_legacy: bool,
     origin: &str,
@@ -724,11 +1057,10 @@ fn validate_schema(
             condition,
         )
     };
-    let object = raw
-        .as_object()
-        .ok_or_else(|| fail("operation", "operation must be an object"))?;
-    let kind = raw["type"]
-        .as_str()
+    let object = json_obj(raw).ok_or_else(|| fail("operation", "operation must be an object"))?;
+    let obj_get = |key: &str| object.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let kind = obj_get("type")
+        .and_then(json_str)
         .ok_or_else(|| fail("type", "operation type required"))?;
     let fields: &[&str] = match kind {
         "plc_operation" => &[
@@ -751,36 +1083,37 @@ fn validate_schema(
         _ => return Err(fail("type", "unsupported operation schema")),
     };
     if object.len() != fields.len() + usize::from(signed)
-        || fields.iter().any(|f| !object.contains_key(*f))
-        || (signed && !raw["sig"].is_string())
+        || fields.iter().any(|f| obj_get(f).is_none())
+        || (signed && !obj_get("sig").is_some_and(|v| json_str(v).is_some()))
     {
         return Err(fail("operation", "exact operation fields required"));
     }
     if object
-        .keys()
-        .any(|k| !fields.contains(&k.as_str()) && !(signed && k == "sig"))
+        .iter()
+        .any(|(k, _)| !fields.contains(&k.as_str()) && !(signed && k == "sig"))
     {
         return Err(fail("operation", "unknown operation field"));
     }
-    if kind == "plc_tombstone" && !raw["prev"].is_string() {
+    if kind == "plc_tombstone" && !obj_get("prev").is_some_and(|v| json_str(v).is_some()) {
         return Err(fail("prev", "tombstone prev must be a CID"));
     }
-    if kind == "create" && !raw["prev"].is_null() {
+    if kind == "create" && !obj_get("prev").is_some_and(|v| matches!(v, JsonValue::Null)) {
         return Err(fail("prev", "legacy create is genesis-only"));
     }
-    if !raw["prev"].is_null() {
-        let prev = raw["prev"]
-            .as_str()
-            .ok_or_else(|| fail("prev", "prev must be a CID or null"))?;
-        let cid = neco_cid::Cid::from_multibase(prev)
-            .map_err(|e| fail("prev", "invalid prev CID").with_witness(e.to_string()))?;
-        if cid.codec() != neco_cid::Codec::DagCbor {
-            return Err(fail("prev", "prev must use dag-cbor codec"));
+    if let Some(prev_value) = obj_get("prev") {
+        if !matches!(prev_value, JsonValue::Null) {
+            let prev =
+                json_str(prev_value).ok_or_else(|| fail("prev", "prev must be a CID or null"))?;
+            let cid = neco_cid::Cid::from_multibase(prev)
+                .map_err(|e| fail("prev", "invalid prev CID").with_source(e))?;
+            if cid.codec() != neco_cid::Codec::DagCbor {
+                return Err(fail("prev", "prev must use dag-cbor codec"));
+            }
         }
     }
     if kind == "plc_operation" {
-        let keys = raw["rotationKeys"]
-            .as_array()
+        let keys = obj_get("rotationKeys")
+            .and_then(json_arr)
             .ok_or_else(|| fail("rotationKeys", "rotation keys must be an array"))?;
         if !(1..=5).contains(&keys.len()) {
             return Err(fail(
@@ -790,8 +1123,7 @@ fn validate_schema(
         }
         let mut unique = HashSet::new();
         for (index, key) in keys.iter().enumerate() {
-            let key = key
-                .as_str()
+            let key = json_str(key)
                 .ok_or_else(|| fail("rotationKeys", "rotation key must be a string"))?;
             if !unique.insert(key) {
                 return Err(fail("rotationKeys", "rotation keys must be unique"));
@@ -800,38 +1132,37 @@ fn validate_schema(
                 fail(&format!("rotationKeys[{index}]"), "invalid rotation key").with_cause(cause)
             })?;
         }
-        let methods = raw["verificationMethods"]
-            .as_object()
+        let methods = obj_get("verificationMethods")
+            .and_then(json_obj)
             .ok_or_else(|| fail("verificationMethods", "verification methods must be a map"))?;
         for (name, key) in methods {
-            let key = key
-                .as_str()
+            let key = json_str(key)
                 .ok_or_else(|| fail("verificationMethods", "verification key must be a string"))?;
             let base58 = key
                 .strip_prefix("did:key:z")
                 .ok_or_else(|| fail(name, "verification key requires base58btc did:key"))?;
-            let bytes = base58btc_decode(base58).map_err(|e| {
-                fail(name, "invalid verification key encoding").with_witness(format!("{e:?}"))
-            })?;
+            let bytes = base58btc_decode(base58)
+                .map_err(|e| fail(name, "invalid verification key encoding").with_source(e))?;
             if bytes.is_empty() {
                 return Err(fail(name, "verification key is empty"));
             }
         }
-        let aliases = raw["alsoKnownAs"]
-            .as_array()
+        let aliases = obj_get("alsoKnownAs")
+            .and_then(json_arr)
             .ok_or_else(|| fail("alsoKnownAs", "aliases must be an array"))?;
-        if aliases.iter().any(|v| !v.is_string()) {
+        if aliases.iter().any(|v| json_str(v).is_none()) {
             return Err(fail("alsoKnownAs", "aliases must be strings"));
         }
-        let services = raw["services"]
-            .as_object()
+        let services = obj_get("services")
+            .and_then(json_obj)
             .ok_or_else(|| fail("services", "services must be a map"))?;
         for (name, service) in services {
-            if !service.as_object().is_some_and(|m| {
-                m.len() == 2 && m.contains_key("type") && m.contains_key("endpoint")
-            }) || !service["type"].is_string()
-                || !service["endpoint"].is_string()
-            {
+            if !json_obj(service).is_some_and(|m| {
+                m.len() == 2
+                    && m.iter().any(|(k, v)| k == "type" && json_str(v).is_some())
+                    && m.iter()
+                        .any(|(k, v)| k == "endpoint" && json_str(v).is_some())
+            }) {
                 return Err(fail(
                     name,
                     "service requires exact type and endpoint strings",
@@ -841,28 +1172,34 @@ fn validate_schema(
     }
     if kind == "create" {
         for field in ["signingKey", "recoveryKey"] {
-            let key = raw[field]
-                .as_str()
+            let key = obj_get(field)
+                .and_then(json_str)
                 .ok_or_else(|| fail(field, "legacy key must be a string"))?;
             parse_did_key(key)
                 .map_err(|cause| fail(field, "invalid legacy key").with_cause(cause))?;
         }
-        if !raw["handle"].is_string() || !raw["service"].is_string() {
+        if !obj_get("handle").is_some_and(|v| json_str(v).is_some())
+            || !obj_get("service").is_some_and(|v| json_str(v).is_some())
+        {
             return Err(fail("create", "legacy handle and service must be strings"));
         }
     }
     Ok(())
 }
 
-fn canonical_bytes(raw: &Value, origin: &str, locator: &str) -> Result<Vec<u8>, IdentityFailure> {
-    fn cbor(value: &Value) -> Option<CborValue> {
+fn canonical_bytes(
+    raw: &JsonValue,
+    origin: &str,
+    locator: &str,
+) -> Result<Vec<u8>, IdentityFailure> {
+    fn cbor(value: &JsonValue) -> Option<CborValue> {
         match value {
-            Value::String(s) => Some(CborValue::Text(s.clone())),
-            Value::Null => Some(CborValue::Null),
-            Value::Array(v) => Some(CborValue::Array(
+            JsonValue::Str(s) => Some(CborValue::Text(s.clone())),
+            JsonValue::Null => Some(CborValue::Null),
+            JsonValue::Arr(v) => Some(CborValue::Array(
                 v.iter().map(cbor).collect::<Option<Vec<_>>>()?,
             )),
-            Value::Object(v) => Some(CborValue::Map(
+            JsonValue::Obj(v) => Some(CborValue::Map(
                 v.iter()
                     .map(|(k, v)| Some((CborValue::Text(k.clone()), cbor(v)?)))
                     .collect::<Option<Vec<_>>>()?,
@@ -885,7 +1222,7 @@ fn canonical_bytes(raw: &Value, origin: &str, locator: &str) -> Result<Vec<u8>, 
             locator,
             "DAG-CBOR encoding failed",
         )
-        .with_witness(format!("{e:?}"))
+        .with_source(e)
     })
 }
 
@@ -905,30 +1242,41 @@ fn verify_signature(
             condition,
         )
     };
-    let bytes = base64url_decode_strict(encoded)
-        .map_err(|e| fail("signature is not strict base64url").with_witness(format!("{e:?}")))?;
-    let bytes: [u8; 64] = bytes
-        .try_into()
-        .map_err(|_| fail("signature must be raw64"))?;
+    let bytes = neco_base64::decode_url_strict(encoded)
+        .map_err(|e| fail("signature is not strict base64url").with_source(e))?;
+    let signature = EcdsaSignature::from_bytes(&bytes)
+        .map_err(|e| fail("signature must be raw64").with_source(e))?;
     let mut causes = Vec::new();
     for (index, key) in authority.iter().enumerate() {
         let key = parse_did_key(key)
             .map_err(|cause| fail("invalid signature authority key").with_cause(cause))?;
-        match key.verify_prehash(digest, &bytes) {
+        match key.verify_prehash(digest, &signature, SRule::LowSRequired) {
             Ok(()) => return Ok(index),
-            Err(cause) => causes.push(format!(
-                "key[{index}]:{}",
-                cause.witness().unwrap_or(cause.condition())
-            )),
+            Err(cause) => causes.push(fail("signature verification failed").with_source(cause)),
         }
     }
-    Err(fail("no rotation authority verifies a low-S signature").with_witness(causes.join(";")))
+    Err(fail("no rotation authority verifies a low-S signature").with_contributing(causes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::did_key::{encode_did_key, KeyAlgorithm, ParsedDidKey};
+
+    fn set_obj_field(value: &mut JsonValue, key: &str, new_val: JsonValue) {
+        let JsonValue::Obj(ref mut members) = value else {
+            panic!("expected object");
+        };
+        if let Some((_, slot)) = members.iter_mut().find(|(k, _)| k == key) {
+            *slot = new_val;
+        } else {
+            members.push((key.to_owned(), new_val));
+        }
+    }
+
+    fn exact(value: serde_json::Value) -> JsonValue {
+        rt::decode_json(&value.to_string()).unwrap()
+    }
 
     struct Signer {
         secret: neco_secp::SecretKey,
@@ -976,19 +1324,34 @@ mod tests {
         let decoded = SignedPlcOperation::decode_genesis(signed.raw().clone(), "stored-genesis")
             .expect("decoded genesis");
         assert_eq!(decoded, signed);
+        let decoded_doc = VerifiedPlcState::from_genesis(&decoded)
+            .expect("decoded state")
+            .document()
+            .expect("decoded document");
+        let signed_doc = VerifiedPlcState::from_genesis(&signed)
+            .expect("signed state")
+            .document()
+            .expect("signed document");
+        assert_eq!(decoded_doc.id(), signed_doc.id());
+        assert_eq!(decoded_doc.raw(), signed_doc.raw());
+        assert_eq!(decoded_doc.origin(), signed_doc.origin());
+        assert_eq!(decoded_doc.source_kind(), signed_doc.source_kind());
+        assert_eq!(decoded_doc.claimed_handle(), signed_doc.claimed_handle());
         assert_eq!(
-            VerifiedPlcState::from_genesis(&decoded)
-                .expect("decoded state")
-                .document()
-                .expect("decoded document"),
-            VerifiedPlcState::from_genesis(&signed)
-                .expect("signed state")
-                .document()
-                .expect("signed document"),
+            decoded_doc.signing_key().expect("decoded signing key"),
+            signed_doc.signing_key().expect("signed signing key")
+        );
+        assert_eq!(
+            decoded_doc.pds_endpoint().expect("decoded pds"),
+            signed_doc.pds_endpoint().expect("signed pds")
         );
 
         let mut tampered = signed.raw().clone();
-        tampered["alsoKnownAs"] = json!(["at://mallory.test"]);
+        set_obj_field(
+            &mut tampered,
+            "alsoKnownAs",
+            exact(serde_json::json!(["at://mallory.test"])),
+        );
         assert_eq!(
             SignedPlcOperation::decode_genesis(tampered, "tampered")
                 .unwrap_err()
@@ -997,22 +1360,135 @@ mod tests {
         );
 
         let mut update = signed.raw().clone();
-        update["prev"] = Value::String(signed.cid().as_str().to_owned());
+        set_obj_field(
+            &mut update,
+            "prev",
+            JsonValue::Str(signed.cid().as_str().to_owned()),
+        );
         let error = SignedPlcOperation::decode_genesis(update, "update").unwrap_err();
         assert_eq!(error.origin(), "update");
         assert_eq!(error.locator(), "prev");
 
         for invalid in [
-            Value::Null,
-            json!({"type": "plc_operation", "prev": null}),
-            json!({"type": "plc_operation", "rotationKeys": [42], "prev": null}),
+            JsonValue::Null,
+            exact(serde_json::json!({"type": "plc_operation", "prev": null})),
+            exact(serde_json::json!({"type": "plc_operation", "rotationKeys": [42], "prev": null})),
         ] {
             assert!(SignedPlcOperation::decode_genesis(invalid, "malformed").is_err());
         }
         let mut invalid_signature = signed.raw().clone();
-        invalid_signature["sig"] = json!("");
+        set_obj_field(&mut invalid_signature, "sig", JsonValue::Str(String::new()));
         assert!(
             SignedPlcOperation::decode_genesis(invalid_signature, "invalid-signature").is_err()
         );
+    }
+
+    #[test]
+    fn plc_rotation_failure_keeps_contributing_source() {
+        use std::error::Error;
+
+        const SECP256K1_ORDER: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+            0xd0, 0x36, 0x41, 0x41,
+        ];
+        let secret = neco_secp::SecretKey::from_bytes([19; 32]).expect("secret");
+        let bytes = secret.public_key().expect("public key").to_sec1_bytes();
+        let key = ParsedDidKey::new(KeyAlgorithm::Secp256k1, &bytes).expect("validated key");
+        let signer = Signer {
+            secret,
+            did_key: encode_did_key(&key),
+        };
+        let signed = PlcOperationBuilder::new()
+            .rotation_key(signer.did_key())
+            .verification_method("atproto", signer.did_key())
+            .handle(&neco_atproto_core::Handle::new("alice.test").expect("handle"))
+            .pds_endpoint("https://pds.example")
+            .build_genesis()
+            .expect("unsigned genesis")
+            .sign_genesis(&signer)
+            .expect("signed genesis");
+        let mut high_s_op = signed.raw().clone();
+        let sig_bytes = neco_base64::decode_url_strict(
+            json_field(&high_s_op, "sig")
+                .and_then(json_str)
+                .expect("sig"),
+        )
+        .expect("decoded sig");
+        let mut high_sig = [0u8; 64];
+        high_sig.copy_from_slice(&sig_bytes);
+        let mut borrow = 0u16;
+        for idx in (0..32).rev() {
+            let lhs = u16::from(SECP256K1_ORDER[idx]);
+            let rhs = u16::from(high_sig[32 + idx]) + borrow;
+            if lhs >= rhs {
+                high_sig[32 + idx] = (lhs - rhs) as u8;
+                borrow = 0;
+            } else {
+                high_sig[32 + idx] = (lhs + 256 - rhs) as u8;
+                borrow = 1;
+            }
+        }
+        set_obj_field(
+            &mut high_s_op,
+            "sig",
+            JsonValue::Str(neco_base64::encode_url(&high_sig)),
+        );
+        let err = SignedPlcOperation::decode_genesis(high_s_op, "high-s").unwrap_err();
+        assert_eq!(err.kind(), IdentityFailureKind::Signature);
+        assert_eq!(
+            err.condition(),
+            "no rotation authority verifies a low-S signature"
+        );
+        assert_eq!(err.contributing().len(), 1);
+        assert_eq!(
+            err.contributing()[0]
+                .source()
+                .unwrap()
+                .downcast_ref::<crate::did_key::DidKeyVerifyFailure>(),
+            Some(&crate::did_key::DidKeyVerifyFailure::HighSRejected {
+                algorithm: KeyAlgorithm::Secp256k1
+            })
+        );
+    }
+
+    #[test]
+    fn plc_prev_failure_keeps_cid_source() {
+        use std::error::Error;
+
+        let err = UnsignedPlcOperation::new(
+            exact(serde_json::json!({"type": "plc_tombstone", "prev": "not-a-cid"})),
+            "test",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), IdentityFailureKind::Plc);
+        assert_eq!(err.condition(), "invalid prev CID");
+        assert!(err
+            .source()
+            .unwrap()
+            .downcast_ref::<neco_cid::CidError>()
+            .is_some());
+    }
+
+    #[test]
+    fn plc_payload_failure_names_condition() {
+        use std::error::Error;
+
+        let secret = neco_secp::SecretKey::from_bytes([19; 32]).expect("secret");
+        let bytes = secret.public_key().expect("public key").to_sec1_bytes();
+        let key = ParsedDidKey::new(KeyAlgorithm::Secp256k1, &bytes).expect("validated key");
+        let signer = Signer {
+            secret,
+            did_key: encode_did_key(&key),
+        };
+        let op = UnsignedPlcOperation {
+            raw: exact(serde_json::json!({"type": "plc_tombstone", "prev": null})),
+            bytes: vec![],
+            origin: "test".to_owned(),
+        };
+        let err = op.sign_genesis(&signer).unwrap_err();
+        assert_eq!(err.kind(), IdentityFailureKind::Plc);
+        assert_eq!(err.condition(), "current genesis operation required");
+        assert!(err.source().is_none());
     }
 }

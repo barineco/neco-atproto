@@ -2,12 +2,13 @@ use ipld_core::ipld::Ipld;
 use neco_atproto::car::{decode_car, CarLimits};
 use neco_atproto::drisl::decode_drisl;
 use neco_atproto_core::Cid;
+use neco_atproto_identity::KeyAlgorithm;
 use neco_atproto_repo::blockstore::{BlockStore, MemoryBlockStore};
 use neco_atproto_repo::{
     build_record_proof_car, export_repo, import_repo_bounded, sign_commit,
-    verify_mst_integrity_bounded, verify_record_proof_car, CommitData, CurrentHeadSnapshot,
-    DagCborMstDecoder, ImportRepoLimits, MstVerifyLimits, MstWriter, RecordProofLimits,
-    RecordProofOutcome, RepositoryPath, SecpCommitSigner, SigningKey,
+    verify_mst_integrity_bounded, verify_record_proof_car, CurrentHeadSnapshot, DagCborMstDecoder,
+    ImportRepoLimits, MstVerifyLimits, MstWriter, RecordProofLimits, RecordProofOutcome,
+    RepositoryPath, SecpCommitSigner, SigningKey, UnsignedCommitData,
 };
 use neco_cbor::{decode_dag, encode_dag, CborValue};
 use neco_cid::{Base, Codec};
@@ -215,7 +216,7 @@ proptest! {
         .unwrap();
 
         let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
-        let unsigned = CommitData::new(
+        let unsigned = UnsignedCommitData::new(
             did.to_owned(),
             "3jzfcijpj2z2a".to_owned(),
             mst_root,
@@ -254,7 +255,11 @@ proptest! {
             &snapshot,
             first_path.as_str(),
             RecordProofOutcome::Inclusion(first_cid.clone()),
-            &SigningKey::K256(signer.public_key().unwrap()),
+            &SigningKey::new(
+                KeyAlgorithm::Secp256k1,
+                &signer.public_key().unwrap().to_sec1_bytes(),
+            )
+            .unwrap(),
             limits,
         )
         .unwrap();

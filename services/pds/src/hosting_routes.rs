@@ -11,7 +11,6 @@ use neco_atproto_server_core::context::ServerFailure;
 use neco_atproto_server_core::json::JsonValueExt;
 use necoherence::exact_json::JsonValue;
 
-use crate::account::AccountAvailability;
 use crate::content_hash::ContentHashFailure;
 use crate::core::PdsCore;
 use crate::hosting::{
@@ -23,15 +22,23 @@ fn digest_hex(bytes: &[u8]) -> Result<String, ContentHashFailure> {
     crate::content_hash::sha256_hex(bytes)
 }
 
-fn probe_account(core: &PdsCore, did: &Did) -> Option<(String, u64)> {
-    let bytes = core.store.get_account_by_did(did.as_str()).ok()??;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let availability: AccountAvailability =
-        serde_json::from_value(value.get("availability")?.clone()).ok()?;
-    Some((
-        availability.receipt().identity().to_owned(),
-        availability.receipt().observation_revision(),
-    ))
+fn probe_account(core: &PdsCore, did: &Did) -> Result<Option<(String, u64)>, PdsContextError> {
+    let Some(bytes) = core
+        .store
+        .get_account_by_did(did.as_str())
+        .map_err(|error| {
+            PdsContextError::Internal(
+                ServerFailure::new("probe_account", "account loading failed").with_source(error),
+            )
+        })?
+    else {
+        return Ok(None);
+    };
+    let account = PdsCore::decode_account_bytes(&bytes)?;
+    Ok(Some((
+        account.declaration.receipt.identity().to_owned(),
+        account.declaration.receipt.observation_revision(),
+    )))
 }
 
 fn seed_state(nsid: HostingActionNsid, did: Option<&Did>) -> Result<String, ContentHashFailure> {
@@ -52,7 +59,11 @@ pub(crate) fn bind_route_receipt(
     observation_version_override: Option<u64>,
     outcome: HostingOutcome,
 ) -> Result<HostingActionReceipt, PdsContextError> {
-    let (prev_state_identity, probed_version) = match did.and_then(|did| probe_account(core, did)) {
+    let probed = match did {
+        Some(did) => probe_account(core, did)?,
+        None => None,
+    };
+    let (prev_state_identity, probed_version) = match probed {
         Some(probed) => probed,
         None => (
             seed_state(nsid, did)
@@ -73,7 +84,8 @@ pub(crate) fn bind_route_receipt(
     };
     let receipt = execute_hosting_action(&observation).map_err(|error| {
         PdsContextError::InvalidRequest(
-            ServerFailure::new("hosting receipt verification failed").with_source(error),
+            ServerFailure::new("bind_route_receipt", "hosting receipt verification failed")
+                .with_source(error),
         )
     })?;
     persist_receipt(core, &receipt)?;
@@ -84,18 +96,22 @@ fn persist_receipt(
     core: &mut PdsCore,
     receipt: &HostingActionReceipt,
 ) -> Result<(), PdsContextError> {
-    let persistent = core.repository_store.persistent().map_err(|error| {
-        PdsContextError::Internal(
-            ServerFailure::new("hosting state lock failed").with_source(error),
+    let _ = core
+        .store
+        .transact(
+            crate::write_transaction::Operation::HostingReceipt,
+            crate::write_transaction::TransactionTarget::HostingAction(
+                receipt.action_identity().to_owned(),
+            ),
+            |view| crate::write_transaction::repository::decide_hosting_receipt(view, receipt),
         )
-    })?;
-    persistent
-        .put_hosting_action_receipt(receipt.action_identity(), receipt)
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("hosting receipt persistence failed").with_source(error),
+                ServerFailure::new("persist_receipt", "hosting receipt persistence failed")
+                    .with_source(error),
             )
-        })
+        })?;
+    Ok(())
 }
 
 fn record_repository_action(
@@ -217,7 +233,7 @@ pub(crate) fn reserve_signing_key(
                     HostingOutcome::Failure(HostingFailure::InvalidRequest),
                 )?;
                 return Err(PdsContextError::InvalidRequest(
-                    ServerFailure::new("invalid did")
+                    ServerFailure::new("reserve_signing_key", "invalid did")
                         .with_subject(value.clone())
                         .with_source(cause),
                 ));
@@ -230,6 +246,8 @@ pub(crate) fn reserve_signing_key(
     match prepared {
         Ok(prepared) => {
             let signing_key = prepared.public_key().did_key();
+            core.reserved_signing_keys
+                .insert(signing_key.clone(), prepared);
             bind_route_receipt(
                 core,
                 HostingActionNsid::ReserveSigningKey,
@@ -259,7 +277,8 @@ pub(crate) fn reserve_signing_key(
                 HostingOutcome::Failure(HostingFailure::StorageFailure),
             )?;
             Err(PdsContextError::Internal(
-                ServerFailure::new("signing key reservation failed").with_source(error),
+                ServerFailure::new("reserve_signing_key", "signing key reservation failed")
+                    .with_source(error),
             ))
         }
     }
@@ -311,9 +330,7 @@ pub(crate) fn get_recommended_did_credentials(
             )]),
         ),
     ]);
-    let marker = digest_hex(&serde_json::to_vec(&output).unwrap_or_default()).map_err(
-        crate::content_hash::internal("hosting output digest failed"),
-    )?;
+    let marker = digest_output_with(&output, crate::contracts::encode_exact_json_bytes)?;
     bind_route_receipt(
         core,
         HostingActionNsid::GetRecommendedDidCredentials,
@@ -328,15 +345,34 @@ pub(crate) fn get_recommended_did_credentials(
     Ok(output)
 }
 
+pub(crate) fn digest_output_with<E, F>(
+    output: &JsonValue,
+    encode: F,
+) -> Result<String, PdsContextError>
+where
+    F: FnOnce(&JsonValue) -> Result<Vec<u8>, E>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let bytes = encode(output).map_err(|err| {
+        PdsContextError::Internal(
+            ServerFailure::new("digest_output_with", "hosting output digest failed")
+                .with_source(err),
+        )
+    })?;
+    digest_hex(&bytes).map_err(crate::content_hash::internal(
+        "hosting output digest failed",
+    ))
+}
+
 fn invalid(message: &'static str) -> PdsContextError {
-    PdsContextError::InvalidRequest(ServerFailure::new(message))
+    PdsContextError::InvalidRequest(ServerFailure::new("invalid", message))
 }
 
 fn plc_failure(
     message: &'static str,
     cause: impl std::error::Error + Send + Sync + 'static,
 ) -> PdsContextError {
-    PdsContextError::InvalidRequest(ServerFailure::new(message).with_source(cause))
+    PdsContextError::InvalidRequest(ServerFailure::new("plc_failure", message).with_source(cause))
 }
 
 fn record_plc_result(
@@ -351,7 +387,7 @@ fn record_plc_result(
             core,
             nsid,
             Some(did.as_str().to_owned()),
-            serde_json::to_vec(input)
+            crate::contracts::encode_exact_json_bytes(input)
                 .map_err(|cause| plc_failure("input encoding failed", cause))?,
             Some(did),
             None,
@@ -422,13 +458,12 @@ fn request_plc_operation_signature_inner(
         .ok_or_else(|| invalid("account not found"))?;
     let account: serde_json::Value = serde_json::from_slice(&account_bytes)
         .map_err(|cause| plc_failure("account decoding failed", cause))?;
-    let email = account["email"]
-        .as_str()
+    let email = account
+        .get("email")
+        .and_then(serde_json::Value::as_str)
         .filter(|email| !email.is_empty())
         .ok_or_else(|| invalid("account does not have an email address"))?;
-    let revision = core
-        .plc_tokens
-        .get(did)?
+    let revision = crate::plc_tokens::get(&core.store, did)?
         .map(|record| {
             record
                 .request_revision
@@ -437,7 +472,15 @@ fn request_plc_operation_signature_inner(
         })
         .transpose()?
         .unwrap_or(1);
-    let issued_at = crate::api::pds_current_timestamp();
+    let issued_at = crate::api::pds_current_timestamp().map_err(|err| {
+        PdsContextError::Internal(
+            ServerFailure::new(
+                "request_plc_operation_signature_inner",
+                "system clock before Unix epoch",
+            )
+            .with_source(err),
+        )
+    })?;
     let expires_at = issued_at
         .checked_add(900)
         .ok_or_else(|| invalid("token expiry overflow"))?;
@@ -446,7 +489,11 @@ fn request_plc_operation_signature_inner(
         .issue_plc_operation(did.as_str(), issued_at, revision)
         .map_err(|error| {
             PdsContextError::Internal(
-                ServerFailure::new("PLC operation token issuance failed").with_source(error),
+                ServerFailure::new(
+                    "request_plc_operation_signature_inner",
+                    "PLC operation token issuance failed",
+                )
+                .with_source(error),
             )
         })?;
     let record = crate::account::EmailTokenRecord {
@@ -458,7 +505,7 @@ fn request_plc_operation_signature_inner(
         expires_at,
         request_revision: revision,
     };
-    core.plc_tokens.put(record)?;
+    crate::plc_tokens::put(&core.store, record)?;
     delivery
         .deliver(
             crate::account::EmailTokenPurpose::PlcOperation,
@@ -469,7 +516,11 @@ fn request_plc_operation_signature_inner(
         )
         .map_err(|cause| {
             PdsContextError::InvalidRequest(
-                ServerFailure::new("PLC operation token delivery failed").with_source(cause),
+                ServerFailure::new(
+                    "request_plc_operation_signature_inner",
+                    "PLC operation token delivery failed",
+                )
+                .with_source(cause),
             )
         })?;
     bind_route_receipt(
@@ -506,25 +557,40 @@ fn update_builder(
     previous: &VerifiedPlcState,
     input: &JsonValue,
 ) -> Result<PlcOperationBuilder, PdsContextError> {
-    let mut raw = previous.operation().raw().clone();
-    if raw["type"] == "create" {
+    let mut raw = crate::contracts::encode_exact_to_serde_value(previous.operation().raw())
+        .map_err(|cause| plc_failure("Invalid operation", cause))?;
+    if raw.get("type").and_then(serde_json::Value::as_str) == Some("create") {
+        let handle = raw
+            .get("handle")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("Invalid operation"))?;
+        let signing_key = raw
+            .get("signingKey")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let service = raw
+            .get("service")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         raw = serde_json::json!({
             "rotationKeys":previous.rotation_keys(),
-            "alsoKnownAs":[format!("at://{}", raw["handle"].as_str().ok_or_else(|| invalid("Invalid operation"))?)],
-            "verificationMethods":{"atproto":raw["signingKey"]},
-            "services":{"atproto_pds":{"type":"AtprotoPersonalDataServer","endpoint":raw["service"]}}
+            "alsoKnownAs":[format!("at://{handle}")],
+            "verificationMethods":{"atproto":signing_key},
+            "services":{"atproto_pds":{"type":"AtprotoPersonalDataServer","endpoint":service}}
         });
     }
-    let input =
-        serde_json::to_value(input).map_err(|cause| plc_failure("Invalid operation", cause))?;
-    for name in [
-        "rotationKeys",
-        "alsoKnownAs",
-        "verificationMethods",
-        "services",
-    ] {
-        if let Some(value) = input.get(name).filter(|value| !value.is_null()) {
-            raw[name] = value.clone();
+    let input = crate::contracts::encode_exact_to_serde_value(input)
+        .map_err(|cause| plc_failure("Invalid operation", cause))?;
+    if let Some(raw_obj) = raw.as_object_mut() {
+        for name in [
+            "rotationKeys",
+            "alsoKnownAs",
+            "verificationMethods",
+            "services",
+        ] {
+            if let Some(value) = input.get(name).filter(|value| !value.is_null()) {
+                raw_obj.insert(name.to_owned(), value.clone());
+            }
         }
     }
     let fields: UpdateFields =
@@ -561,22 +627,15 @@ fn sign_plc_operation_inner(
         .and_then(JsonValue::as_str)
         .filter(|token| !token.is_empty())
         .ok_or_else(|| invalid("email confirmation token required to sign PLC operations"))?;
-    let mut record = core
-        .plc_tokens
-        .get(did)?
-        .ok_or_else(|| invalid("Token is invalid"))?;
-    if record.consumed
-        || record.token_identity
-            != crate::core::session_store_key(token)
-                .map_err(crate::content_hash::internal("token digest failed"))?
-    {
-        return Err(invalid("Token is invalid"));
-    }
-    if crate::api::pds_current_timestamp() >= record.expires_at {
-        return Err(invalid("Token has expired"));
-    }
-    record.consumed = true;
-    core.plc_tokens.put(record)?;
+    let token_identity = crate::core::session_store_key(token)
+        .map_err(crate::content_hash::internal("token digest failed"))?;
+    let now = crate::api::pds_current_timestamp().map_err(|err| {
+        PdsContextError::Internal(
+            ServerFailure::new("sign_plc_operation_inner", "system clock before Unix epoch")
+                .with_source(err),
+        )
+    })?;
+    crate::plc_tokens::consume(&core.store, did, &token_identity, now)?;
     let directory = core
         .plc_directory
         .clone()
@@ -595,7 +654,7 @@ fn sign_plc_operation_inner(
         .build_update(&previous)
         .and_then(|unsigned| unsigned.sign_update(signer.as_ref(), &previous))
         .map_err(|cause| plc_failure("Invalid operation", cause))?;
-    let output_text = serde_json::to_string(operation.raw())
+    let output_text = necoherence::semantic_codegen_runtime::encode_json(operation.raw())
         .map_err(|cause| plc_failure("operation encoding failed", cause))?;
     let output: JsonValue = crate::contracts::parse_exact_json_str(&output_text)
         .map_err(|cause| plc_failure("operation encoding failed", cause))?;
@@ -603,7 +662,8 @@ fn sign_plc_operation_inner(
         core,
         HostingActionNsid::SignPlcOperation,
         Some(did.as_str().to_owned()),
-        serde_json::to_vec(input).map_err(|cause| plc_failure("input encoding failed", cause))?,
+        crate::contracts::encode_exact_json_bytes(input)
+            .map_err(|cause| plc_failure("input encoding failed", cause))?,
         Some(did),
         None,
         Some(operation.canonical_bytes().to_vec()),
@@ -618,50 +678,72 @@ fn submit_plc_operation_inner(
     did: &Did,
     input: &JsonValue,
 ) -> Result<JsonValue, PdsContextError> {
-    let raw = input
+    let raw_exact = input
         .get("operation")
-        .ok_or_else(|| invalid("Invalid operation"))?;
-    let raw = serde_json::to_value(raw).map_err(|cause| plc_failure("Invalid operation", cause))?;
-    if raw["type"] != "plc_operation" || !raw["sig"].is_string() {
+        .ok_or_else(|| invalid("Invalid operation"))?
+        .clone();
+    let raw = crate::contracts::encode_exact_to_serde_value(&raw_exact)
+        .map_err(|cause| plc_failure("Invalid operation", cause))?;
+    if raw.get("type").and_then(serde_json::Value::as_str) != Some("plc_operation")
+        || !raw.get("sig").is_some_and(serde_json::Value::is_string)
+    {
         return Err(invalid("Invalid operation"));
     }
-    let mut unsigned = raw.clone();
-    unsigned
-        .as_object_mut()
-        .ok_or_else(|| invalid("Invalid operation"))?
-        .remove("sig");
-    neco_atproto_identity::plc::UnsignedPlcOperation::new(unsigned, did.as_str())
+    let mut unsigned_exact = raw_exact.clone();
+    let JsonValue::Obj(ref mut unsigned_members) = unsigned_exact else {
+        return Err(invalid("Invalid operation"));
+    };
+    unsigned_members.retain(|(k, _)| k != "sig");
+    neco_atproto_identity::plc::UnsignedPlcOperation::new(unsigned_exact, did.as_str())
         .map_err(|cause| plc_failure("Invalid operation", cause))?;
     let rotation = core
         .plc_signer
         .as_ref()
         .ok_or_else(|| invalid("PLC signer is unavailable"))?
         .did_key();
-    if !raw["rotationKeys"]
-        .as_array()
+    if !raw
+        .get("rotationKeys")
+        .and_then(serde_json::Value::as_array)
         .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(rotation)))
     {
         return Err(invalid(
             "Rotation keys do not include server's rotation key",
         ));
     }
-    if raw["services"]["atproto_pds"]["type"] != "AtprotoPersonalDataServer" {
+    let atproto_pds = raw
+        .get("services")
+        .and_then(|services| services.get("atproto_pds"));
+    if atproto_pds
+        .and_then(|service| service.get("type"))
+        .and_then(serde_json::Value::as_str)
+        != Some("AtprotoPersonalDataServer")
+    {
         return Err(invalid("Incorrect type on atproto_pds service"));
     }
-    if raw["services"]["atproto_pds"]["endpoint"].as_str() != Some(core.pds_endpoint.as_str()) {
+    if atproto_pds
+        .and_then(|service| service.get("endpoint"))
+        .and_then(serde_json::Value::as_str)
+        != Some(core.pds_endpoint.as_str())
+    {
         return Err(invalid("Incorrect endpoint on atproto_pds service"));
     }
     let signing_key = core
         .repository_signing
         .account_signing_key(did)
         .map_err(|cause| plc_failure("Incorrect signing key", cause))?;
-    if raw["verificationMethods"]["atproto"].as_str() != Some(signing_key.as_str()) {
+    if raw
+        .get("verificationMethods")
+        .and_then(|methods| methods.get("atproto"))
+        .and_then(serde_json::Value::as_str)
+        != Some(signing_key.as_str())
+    {
         return Err(invalid("Incorrect signing key"));
     }
     if let Some(account) = core.load_account(did.as_str())? {
         let alias = format!("at://{}", account.handle.as_str());
-        if raw["alsoKnownAs"]
-            .get(0)
+        if raw
+            .get("alsoKnownAs")
+            .and_then(|aliases| aliases.get(0))
             .and_then(serde_json::Value::as_str)
             != Some(alias.as_str())
         {
@@ -675,7 +757,7 @@ fn submit_plc_operation_inner(
     let previous = directory
         .current_state(did)
         .map_err(|cause| plc_failure("PLC state verification failed", cause))?;
-    let operation = SignedPlcOperation::decode_update(raw, &previous, did.as_str())
+    let operation = SignedPlcOperation::decode_update(raw_exact, &previous, did.as_str())
         .map_err(|cause| plc_failure("Invalid operation", cause))?;
     let next = previous
         .apply(&operation)
@@ -689,11 +771,12 @@ fn submit_plc_operation_inner(
         core,
         HostingActionNsid::SubmitPlcOperation,
         Some(did.as_str().to_owned()),
-        serde_json::to_vec(input).map_err(|cause| plc_failure("input encoding failed", cause))?,
+        crate::contracts::encode_exact_json_bytes(input)
+            .map_err(|cause| plc_failure("input encoding failed", cause))?,
         Some(did),
         Some(request_digest.into_bytes()),
         None,
-        Some(probe_account(core, did).map_or(1, |(_, revision)| revision + 1)),
+        Some(probe_account(core, did)?.map_or(1, |(_, revision)| revision + 1)),
         HostingOutcome::Result("submitted".to_owned()),
     )?;
     Ok(JsonValue::Obj(Vec::new()))
@@ -705,10 +788,7 @@ pub(crate) fn publish_plc_identity(
     state: &VerifiedPlcState,
     request_digest: &str,
 ) -> Result<(), PdsContextError> {
-    use neco_atproto_sync::{
-        PdsEventAuthScope, PdsEventCoverage, PdsEventCursor, PdsEventIdentity, PdsEventNamespace,
-        PdsEventProvenance, PdsSourceGeneration,
-    };
+    use neco_atproto_sync::PdsEventAuthScope;
     let account = core
         .load_account(did.as_str())?
         .ok_or_else(|| invalid("account not found"))?;
@@ -718,10 +798,6 @@ pub(crate) fn publish_plc_identity(
         .repository_signing
         .refresh_account_authority(state)
         .map_err(|cause| plc_failure("DID authority refresh failed", cause))?;
-    let persistent = core
-        .repository_store
-        .persistent()
-        .map_err(|cause| plc_failure("event state loading failed", cause))?;
     let capability = digest_hex(
         format!(
             "plc-identity-event-v1\u{1f}{}\u{1f}{}\u{1f}{request_digest}",
@@ -735,95 +811,57 @@ pub(crate) fn publish_plc_identity(
         capability_identity: capability.clone(),
         declaration_revision: 1,
     };
-    let seq = persistent
-        .last_event_seq()
-        .map_err(|cause| plc_failure("event sequence reading failed", cause))?
-        + 1;
-    let generation_identity = persistent
-        .event_generation_identity()
-        .map_err(|cause| plc_failure("event generation reading failed", cause))?;
-    let namespace = PdsEventNamespace::new(
-        core.server_did.as_str().to_owned(),
-        core.pds_endpoint.clone(),
-        "com.atproto.sync.subscribeRepos".to_owned(),
-    )
-    .map_err(|cause| plc_failure("identity event namespace failed", cause))?;
-    let source = format!("{}|{}", core.server_did.as_str(), core.pds_endpoint);
-    let generation = PdsSourceGeneration::new(
-        source.clone(),
-        generation_identity.clone(),
-        "persistent-store-open-v1".to_owned(),
-        1,
-    )
-    .map_err(|cause| plc_failure("identity event generation failed", cause))?;
-    let payload = neco_atproto_sync::encode_identity_event(seq, did, &time, Some(&account.handle))
-        .map_err(|cause| plc_failure("identity event encoding failed", cause))?;
-    let revision = authority.did_document_revision.clone();
-    let payload_cid = crate::content_hash::cid_multibase(neco_cid::Codec::Raw, &payload)
-        .map_err(|cause| plc_failure("identity event CID computation failed", cause))?;
-    let provenance = PdsEventProvenance::new(
-        generation_identity.clone(),
-        seq,
-        payload_cid,
-        "#identity".to_owned(),
-        revision.clone(),
-    )
-    .map_err(|cause| plc_failure("identity event provenance failed", cause))?;
-    let identity = PdsEventIdentity::new(namespace.clone(), provenance);
-    let cursor = PdsEventCursor::new(namespace, generation_identity.clone(), seq)
-        .map_err(|cause| plc_failure("identity event cursor failed", cause))?;
-    let coverage = PdsEventCoverage::new(
-        source,
-        generation_identity,
-        vec![did.as_str().to_owned()],
-        vec!["#identity".to_owned()],
-        scope.clone(),
-        1024,
-        seq,
-    )
-    .map_err(|cause| plc_failure("identity event coverage failed", cause))?;
-    let (proof, witness) =
-        neco_atproto_sync::verify_identity_event(&identity, did.as_str(), &revision, &payload)
-            .map_err(|cause| plc_failure("identity event verification failed", cause))?;
-    let event = crate::persistent_state::DurableEvent::new_identity(
-        identity, generation, cursor, time, revision, payload, proof, witness, coverage, scope,
-        capability,
-    )
-    .map_err(|cause| plc_failure("identity event construction failed", cause))?;
-    let pending = persistent
-        .get_pending_plc_update(did.as_str())
-        .map_err(|cause| plc_failure("pending PLC update reading failed", cause))?
-        .ok_or_else(|| invalid("pending PLC update is absent"))?;
-    if pending.cid != state.cid().as_str() || &pending.operation != state.operation().raw() {
-        return Err(invalid(
-            "pending PLC update differs from accepted operation",
-        ));
-    }
+    let document_revision = authority.did_document_revision.clone();
     let authority_bytes = authority
         .encode()
         .map_err(|cause| plc_failure("DID authority encoding failed", cause))?;
-    persistent
-        .append_event(&event)
+    let expected_operation = crate::contracts::encode_exact_to_serde_value(state.operation().raw())
+        .map_err(|cause| plc_failure("operation encoding failed", cause))?;
+    let intent = crate::write_transaction::repository::IdentityEventIntent {
+        did: did.clone(),
+        expected_cid: state.cid().as_str().to_owned(),
+        expected_operation,
+        authority_receipt: authority_bytes,
+        event_draft: crate::write_transaction::EventDraft {
+            server_did: core.server_did.clone(),
+            pds_endpoint: core.pds_endpoint.clone(),
+            sequenced_at: time,
+            auth_scope: scope,
+            capability_identity: capability,
+            creation_intent_id: None,
+            kind: crate::write_transaction::EventDraftKind::Identity {
+                did: did.clone(),
+                handle: Some(account.handle),
+                document_revision,
+            },
+        },
+    };
+    let outcome = core
+        .store
+        .transact(
+            crate::write_transaction::Operation::IdentityEvent,
+            crate::write_transaction::TransactionTarget::Account(did.clone()),
+            |view| crate::write_transaction::repository::decide_identity_event(view, &intent),
+        )
         .map_err(|cause| plc_failure("identity event persistence failed", cause))?;
-    persistent
-        .metadata()
-        .apply_batch(&[
-            crate::storage_ports::MetadataBatchOp::Delete {
-                table: crate::storage_ports::TABLE_PENDING_PLC_UPDATES,
-                key: did.as_str().to_owned(),
-            },
-            crate::storage_ports::MetadataBatchOp::Put {
-                table: crate::storage_ports::TABLE_DID_DOC_RECEIPTS,
-                key: did.as_str().to_owned(),
-                value: authority_bytes,
-            },
-        ])
-        .map_err(|cause| plc_failure("identity authority persistence failed", cause))?;
-    drop(persistent);
+    let events = match outcome {
+        crate::write_transaction::Outcome::Admit(events) => events,
+        crate::write_transaction::Outcome::Refuse(
+            crate::write_transaction::repository::IdentityEventRefusal::PendingMissing,
+        ) => return Err(invalid("pending PLC update is absent")),
+        crate::write_transaction::Outcome::Refuse(
+            crate::write_transaction::repository::IdentityEventRefusal::PendingMismatch,
+        ) => {
+            return Err(invalid(
+                "pending PLC update differs from accepted operation",
+            ))
+        }
+    };
     if let Some(bus) = &core.event_bus {
-        let frames = crate::firehose::durable_event_frames_since(&[event], 0).map_err(|cause| {
-            PdsContextError::InvalidRequest(
-                ServerFailure::new("identity event frame failed").with_subject(cause),
+        let frames = crate::firehose::durable_event_frames_since(&events, 0).map_err(|cause| {
+            PdsContextError::Internal(
+                ServerFailure::new("publish_plc_identity", "identity event frame failed")
+                    .with_source(cause),
             )
         })?;
         for frame in frames {
@@ -832,4 +870,53 @@ pub(crate) fn publish_plc_identity(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use neco_atproto_server_core::context::PdsContextError;
+    use necoherence::exact_json::JsonValue;
+
+    use super::digest_output_with;
+
+    #[test]
+    fn hosting_digest_failure_keeps_serde_source() {
+        let err = digest_output_with(&JsonValue::Null, |_output| {
+            serde_json::from_str::<Vec<u8>>("not-json")
+        })
+        .expect_err("injected encoder failure must fail");
+        let PdsContextError::Internal(failure) = err else {
+            panic!("expected internal server failure");
+        };
+        assert_eq!(failure.condition(), "hosting output digest failed");
+        assert!(failure
+            .source()
+            .and_then(|source| source.downcast_ref::<serde_json::Error>())
+            .is_some());
+    }
+
+    #[test]
+    fn probe_reports_corrupted_declaration() {
+        use neco_atproto_core::Did;
+
+        let did = Did::new("did:plc:corruptprobe000000000000").expect("did");
+        let app = crate::PdsBuilder::new(Did::new("did:web:localhost").expect("server did"))
+            .jwt_secret([0x31; 32])
+            .build_test_fixture();
+        let core = app.state.lock().expect("state");
+        core.store
+            .persistent_clone()
+            .expect("persistent")
+            .metadata_write()
+            .put_kv(
+                crate::storage_ports::TABLE_ACCOUNTS,
+                did.as_str(),
+                br#"{"did":"did:plc:corruptprobe000000000000","handle":"corrupt.test","passwordHash":"hash","indexedAt":"2026-07-17T00:00:00Z","stateDeclaration":{"corrupt":true}}"#,
+            )
+            .expect("seed corrupted account");
+        let err = super::probe_account(&core, &did).expect_err("corrupted declaration must fail");
+        assert!(matches!(err, PdsContextError::Internal(_)));
+    }
 }

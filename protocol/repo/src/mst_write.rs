@@ -50,8 +50,9 @@ impl<'a, S: BlockStore> MstWriter<'a, S> {
 
         match entries.binary_search_by(|entry| entry.key.as_str().cmp(key)) {
             Ok(index) => {
-                entries[index].value = value;
-                entries[index].depth = depth;
+                let entry = entries.get_mut(index).ok_or(MstError::InvalidStructure)?;
+                entry.value = value;
+                entry.depth = depth;
             }
             Err(index) => entries.insert(
                 index,
@@ -68,9 +69,9 @@ impl<'a, S: BlockStore> MstWriter<'a, S> {
 
     pub fn delete(&mut self, root: &Cid, key: &str) -> Result<Cid, MstError> {
         let mut entries = self.load_entries(root)?;
-        let index = entries
-            .binary_search_by(|entry| entry.key.as_str().cmp(key))
-            .map_err(|_| MstError::KeyNotFound(key.to_owned()))?;
+        let Ok(index) = entries.binary_search_by(|entry| entry.key.as_str().cmp(key)) else {
+            return Err(MstError::KeyNotFound(key.to_owned()));
+        };
         entries.remove(index);
 
         self.build_root(&entries)
@@ -124,7 +125,11 @@ impl<'a, S: BlockStore> MstWriter<'a, S> {
         let root = if entries.is_empty() {
             self.store_node(MstNode::new(None, Vec::new()))?
         } else {
-            let depth = entries.iter().map(|entry| entry.depth).max().unwrap_or(0);
+            let depth = entries
+                .iter()
+                .map(|entry| entry.depth)
+                .max()
+                .ok_or(MstError::InvalidStructure)?;
             self.build_node(entries, depth)?
         };
         crate::mst_verify::verify_mst_integrity_bounded(
@@ -146,7 +151,11 @@ impl<'a, S: BlockStore> MstWriter<'a, S> {
         }
 
         if root_indexes.is_empty() {
-            let next_depth = entries.iter().map(|entry| entry.depth).max().unwrap_or(0);
+            let next_depth = entries
+                .iter()
+                .map(|entry| entry.depth)
+                .max()
+                .ok_or(MstError::InvalidStructure)?;
             if next_depth == depth {
                 return Err(MstError::InvalidStructure);
             }
@@ -155,15 +164,25 @@ impl<'a, S: BlockStore> MstWriter<'a, S> {
 
         let left = match root_indexes.first().copied() {
             Some(0) | None => None,
-            Some(first_root) => Some(self.build_child(&entries[..first_root], depth)?),
+            Some(first_root) => {
+                let prefix = entries
+                    .get(..first_root)
+                    .ok_or(MstError::InvalidStructure)?;
+                Some(self.build_child(prefix, depth)?)
+            }
         };
 
         let mut node_entries = Vec::with_capacity(root_indexes.len());
         for (position, entry_index) in root_indexes.iter().copied().enumerate() {
-            let entry = &entries[entry_index];
+            let entry = entries.get(entry_index).ok_or(MstError::InvalidStructure)?;
+            let tail_start = entry_index + 1;
             let child_slice = match root_indexes.get(position + 1).copied() {
-                Some(next_index) => &entries[entry_index + 1..next_index],
-                None => &entries[entry_index + 1..],
+                Some(next_index) => entries
+                    .get(tail_start..next_index)
+                    .ok_or(MstError::InvalidStructure)?,
+                None => entries
+                    .get(tail_start..)
+                    .ok_or(MstError::InvalidStructure)?,
             };
             let tree = if child_slice.is_empty() {
                 None
@@ -185,7 +204,11 @@ impl<'a, S: BlockStore> MstWriter<'a, S> {
             return Err(MstError::InvalidStructure);
         }
 
-        let child_depth = entries.iter().map(|entry| entry.depth).max().unwrap_or(0);
+        let child_depth = entries
+            .iter()
+            .map(|entry| entry.depth)
+            .max()
+            .ok_or(MstError::InvalidStructure)?;
         if child_depth >= parent_depth {
             return Err(MstError::InvalidStructure);
         }

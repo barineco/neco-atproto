@@ -33,7 +33,7 @@ def sample_values(signature: dict) -> dict[str, object]:
             return int(result) if kind == 'Integer' else result
         if kind in ('Bytes', 'RawBody'):
             length = int(value.get('minimum') or 0)
-            return {'$bytes': base64.b64encode(bytes(length)).decode()}
+            return {'$bytes': base64.b64encode(bytes(length)).decode().rstrip('=')}
         if kind == 'CidLink':
             return {'$link': cid}
         if kind == 'Blob':
@@ -141,21 +141,21 @@ def rust_check(path) -> str:
     return 'let cases:serde_json::Value=serde_json::from_str(include_str!(' + json.dumps(str(path)) + '''))?;
 for case in cases.as_array().ok_or("cases")? {
  let id=case["type_id"].as_str().ok_or("TypeId")?;
- let descriptor=adapter::type_descriptor(id).ok_or("descriptor")?; let expected=&case["descriptor"];
+ let descriptor=adapter::type_descriptor(id)?.ok_or("descriptor")?; let expected=&case["descriptor"];
  assert_eq!(descriptor.kind,expected["kind"].as_str().ok_or("kind")?);
  assert_eq!(serde_json::to_value(descriptor.field_names)?,expected["field_names"]);
  assert_eq!(serde_json::to_value(descriptor.wire_tags)?,expected["wire_tags"]);
  assert_eq!(serde_json::to_value(descriptor.encoding)?,expected["encoding"]);
- let actual:Vec<_>=adapter::origins_for(id).into_iter().map(|origin|serde_json::json!({"source":{"repository":origin.source.repository,"revision":origin.source.revision,"path":origin.source.path,"content_digest":origin.source.content_digest},"locator":origin.locator})).collect();
+ let actual:Vec<_>=adapter::origins_for(id)?.into_iter().map(|origin|serde_json::json!({"source":{"repository":origin.source.repository,"revision":origin.source.revision,"path":origin.source.path,"content_digest":origin.source.content_digest},"locator":origin.locator})).collect();
  assert_eq!(serde_json::to_value(actual)?,case["origins"]);
- if case["non_codec"]==true {assert!(matches!(adapter::codec(id),adapter::CodecLookup::NonCodec(_)));continue;}
- let adapter::CodecLookup::Codec(codec)=adapter::codec(id) else {return Err("codec".into())};assert_eq!(codec.descriptor(),descriptor);assert_eq!(codec.field_names(),descriptor.field_names);
+ if case["non_codec"]==true {assert!(matches!(adapter::codec(id)?,adapter::CodecLookup::NonCodec(_)));continue;}
+ let adapter::CodecLookup::Codec(codec)=adapter::codec(id)? else {return Err("codec".into())};assert_eq!(codec.descriptor(),descriptor);assert_eq!(codec.field_names(),descriptor.field_names);
  let wire=case["normal_wire"].as_str().ok_or("wire")?;
  let native=codec.decode(&cx,wire)?;assert_eq!(format!("{native:?}"),format!("DecodedValue {{ type_id: {id:?} }}"));
  let normal:serde_json::Value=serde_json::from_str(&codec.encode(&cx,native)?)?;assert_eq!(normal,case["normal_expected"],"{id}");
  let native=codec.decode_with_defaults(&cx,wire)?;let defaulted:serde_json::Value=serde_json::from_str(&codec.encode(&cx,native)?)?;assert_eq!(defaulted,case["default_expected"],"{id}");
 }
-assert!(adapter::type_descriptor("missing").is_none());assert!(adapter::origins_for("missing").is_empty());
+assert!(adapter::type_descriptor("missing")?.is_none());assert!(adapter::origins_for("missing")?.is_empty());
 '''
 
 

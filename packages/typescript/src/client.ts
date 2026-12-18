@@ -1,8 +1,27 @@
+// SPDX-FileCopyrightText: 2026 barineco
+// SPDX-License-Identifier: MIT
+
 import { networkEffect, semanticValues as V } from "necoherence";
 import * as adapter from "./adapter.js";
 import * as goals from "./goals.js";
 import type * as lexicon from "./lexicon.js";
 import * as networkBinding from "./network-binding.js";
+import {
+  type ExchangeOperation,
+  type RefreshCredential,
+  type RefreshExchange,
+  credentialFromResponseToken,
+  exchangeDeleteSessionWithExecution,
+  exchangeRefreshSessionWithExecution,
+} from "./refresh-exchange.js";
+import {
+  type AccessSession,
+  type RefreshState,
+  SessionHolder,
+  availableRefresh,
+  consumedRefresh,
+  unavailableRefresh,
+} from "./session-state.js";
 import * as wire from "./wire.js";
 
 const GET_PROFILE_OUTPUT_TYPE = "app.bsky.actor.getProfile@/defs/main/output/schema" as const;
@@ -21,15 +40,35 @@ const NO_AUTH_OPERATIONS = new Set([
   "com.atproto.server.createSession",
   "com.atproto.server.createAccount",
 ]);
-const REFRESH_OPERATIONS = new Set(["com.atproto.server.refreshSession"]);
 
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+
+export const CLIENT_SESSION_FAILURE_KINDS = [
+  "missing_session",
+  "missing_refresh_token",
+  "refresh_consumed",
+  "session_superseded",
+  "refresh_via_recipe_only",
+  "status",
+  "schema",
+  "transport",
+] as const;
+
+export type ClientSessionFailureKind = (typeof CLIENT_SESSION_FAILURE_KINDS)[number];
+
+const SESSION_FAILURE_KIND_SET: ReadonlySet<string> = new Set(CLIENT_SESSION_FAILURE_KINDS);
 
 export interface Session {
   readonly did: string;
   readonly handle: string;
   readonly accessJwt: string;
-  readonly refreshJwt?: string | null;
+}
+
+export interface RestoreSessionInput {
+  readonly did: string;
+  readonly handle: string;
+  readonly accessJwt: string;
+  readonly refreshToken?: string | null;
 }
 
 function sessionToJson(this: Session): Record<string, unknown> {
@@ -37,20 +76,18 @@ function sessionToJson(this: Session): Record<string, unknown> {
     did: this.did,
     handle: this.handle,
     accessJwt: "<redacted>",
-    refreshJwt: this.refreshJwt ? "<redacted>" : null,
   };
 }
 
 function sessionInspect(this: Session): string {
-  return `Session { did: ${JSON.stringify(this.did)}, handle: ${JSON.stringify(this.handle)}, accessJwt: '<redacted>', refreshJwt: ${this.refreshJwt ? "'<redacted>'" : "null"} }`;
+  return `Session { did: ${JSON.stringify(this.did)}, handle: ${JSON.stringify(this.handle)}, accessJwt: '<redacted>' }`;
 }
 
-function makeRedactedSession(session: Session): Session {
+function makeRedactedSession(access: AccessSession): Session {
   const normalized: Session = {
-    did: session.did,
-    handle: session.handle,
-    accessJwt: session.accessJwt,
-    refreshJwt: session.refreshJwt ?? null,
+    did: access.did,
+    handle: access.handle,
+    accessJwt: access.accessJwt,
   };
   Object.defineProperty(normalized, "toJSON", { value: sessionToJson, enumerable: false });
   Object.defineProperty(normalized, INSPECT_CUSTOM, { value: sessionInspect, enumerable: false });
@@ -72,10 +109,22 @@ export class ClientError extends Error {
     super(message, options);
     this.name = "ClientError";
   }
+
+  public sessionKind(): ClientSessionFailureKind | null {
+    if (SESSION_FAILURE_KIND_SET.has(this.kind)) {
+      return this.kind as ClientSessionFailureKind;
+    }
+    if (this.kind === "xrpc_error") {
+      return "status";
+    }
+    if (this.kind === "response_shape") {
+      return "schema";
+    }
+    return null;
+  }
 }
 
 export interface AtprotoClientOptions {
-  readonly session?: Session | null;
   readonly executor?: networkBinding.OperationExecutor | null;
 }
 
@@ -93,31 +142,258 @@ function extractContentType(headers: readonly networkEffect.RawHeaderField[]): s
   return match === undefined ? "" : new TextDecoder().decode(match.value);
 }
 
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function mapUnknownCauseToSessionKind(causeTag: string): ClientSessionFailureKind {
+  if (causeTag === "ServerErrorStatus" || causeTag === "UnexpectedStatus") {
+    return "status";
+  }
+  if (causeTag === "MalformedResponseBody" || causeTag === "InvalidResponseSchema") {
+    return "schema";
+  }
+  return "transport";
+}
+
+function parseCreateSessionPayload(value: unknown): {
+  readonly access: AccessSession;
+  readonly refresh: RefreshState;
+} {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new ClientError("schema", "createSession response must be an object");
+  }
+  const rec = value as Record<string, unknown>;
+  const did = nonEmptyString(rec.did);
+  const handle = nonEmptyString(rec.handle);
+  const accessJwt = nonEmptyString(rec.accessJwt);
+  if (did === null || handle === null || accessJwt === null) {
+    throw new ClientError("schema", "createSession response missing session fields");
+  }
+  const cred = credentialFromResponseToken(rec.refreshJwt);
+  const refresh = cred !== null ? availableRefresh(cred) : unavailableRefresh();
+  return {
+    access: { did, handle, accessJwt },
+    refresh,
+  };
+}
+
+function redactSessionOutputValue(value: unknown): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return value;
+  }
+  const rec = value as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(rec, "refreshJwt")) {
+    return value;
+  }
+  const out: Record<string, unknown> = { ...rec };
+  out["refreshJwt"] = "<redacted>";
+  return out;
+}
+
+let pendingHolder: SessionHolder | null = null;
+
 export class AtprotoClient {
   public readonly endpoint: string;
-  public readonly session: Session | null;
+  readonly #holder: SessionHolder;
   readonly #executor: networkBinding.OperationExecutor | null;
 
   public constructor(endpoint: string, options: AtprotoClientOptions = {}) {
+    const initialHolder = pendingHolder ?? new SessionHolder();
+    pendingHolder = null;
     const normalized = endpoint.replace(/\/+$/, "");
     if (!normalized.startsWith("http://") && !normalized.startsWith("https://")) {
       throw new ClientError("invalid_endpoint", `invalid service endpoint: ${endpoint}`, endpoint);
     }
     this.endpoint = normalized;
-    this.session = options.session ? makeRedactedSession(options.session) : null;
+    this.#holder = initialHolder;
     this.#executor = options.executor ?? null;
   }
 
-  public withSession(session: Session): AtprotoClient {
-    return new AtprotoClient(this.endpoint, { session: makeRedactedSession(session), executor: this.#executor });
+  public get session(): Session | null {
+    const state = this.#holder.snapshot();
+    if (state.tag === "Absent") {
+      return null;
+    }
+    return makeRedactedSession(state.access);
+  }
+
+  #spawnWithHolder(holder: SessionHolder): AtprotoClient {
+    try {
+      pendingHolder = holder;
+      return new AtprotoClient(this.endpoint, { executor: this.#executor });
+    } finally {
+      pendingHolder = null;
+    }
+  }
+
+  public restoreSession(saved: RestoreSessionInput): AtprotoClient {
+    const did = nonEmptyString(saved.did);
+    const handle = nonEmptyString(saved.handle);
+    const accessJwt = nonEmptyString(saved.accessJwt);
+    if (did === null || handle === null || accessJwt === null) {
+      throw new ClientError("request_invalid", "restoreSession requires non-empty did, handle, and accessJwt");
+    }
+    let refresh: RefreshState;
+    if (saved.refreshToken === undefined || saved.refreshToken === null) {
+      refresh = unavailableRefresh();
+    } else {
+      const cred = credentialFromResponseToken(saved.refreshToken);
+      if (cred === null) {
+        throw new ClientError("request_invalid", "invalid refresh token in restoreSession");
+      }
+      refresh = availableRefresh(cred);
+    }
+    return this.#spawnWithHolder(
+      new SessionHolder({ did, handle, accessJwt }, refresh),
+    );
   }
 
   public withBearer(did: string, handle: string, accessJwt: string): AtprotoClient {
-    return this.withSession({ did, handle, accessJwt, refreshJwt: null });
+    return this.#spawnWithHolder(
+      new SessionHolder({ did, handle, accessJwt }, unavailableRefresh()),
+    );
   }
 
   public withoutSession(): AtprotoClient {
-    return new AtprotoClient(this.endpoint, { session: null, executor: this.#executor });
+    return this.#spawnWithHolder(new SessionHolder());
+  }
+
+  public async refreshSessionExchange(): Promise<RefreshExchange<LoginResult>> {
+    const operation: ExchangeOperation = "com.atproto.server.refreshSession";
+    const before = this.#holder.snapshot();
+    if (before.tag === "Absent" || before.refresh.tag === "Unavailable") {
+      return {
+        tag: "NotSent",
+        failure: { operation, cause: "MissingCredential" },
+      };
+    }
+    if (before.refresh.tag === "Consumed") {
+      return {
+        tag: "NotSent",
+        failure: { operation, cause: "RefreshConsumed" },
+      };
+    }
+    const credential = before.refresh.credential;
+    const prevAccess = before.access;
+    const consumeCas = this.#holder.compareAndSet(
+      before.revision,
+      prevAccess,
+      consumedRefresh(),
+    );
+    if (!consumeCas.ok) {
+      throw new ClientError(
+        "session_superseded",
+        `session superseded before ${operation}`,
+        { operation, completedResults: [] },
+      );
+    }
+    const consumedRevision = consumeCas.revision;
+    const result = await exchangeRefreshSessionWithExecution(credential, this.#getExecutor());
+    if (result.exchange.tag === "Accepted") {
+      const payload = result.exchange.value;
+      const nextAccess: AccessSession = {
+        did: payload.did,
+        handle: payload.handle,
+        accessJwt: payload.accessJwt,
+      };
+      const commitCas = this.#holder.compareAndSet(
+        consumedRevision,
+        nextAccess,
+        availableRefresh(payload.refreshCredential),
+      );
+      if (!commitCas.ok) {
+        throw new ClientError(
+          "session_superseded",
+          `session superseded during ${operation}`,
+          { operation, completedResults: [] },
+        );
+      }
+      return {
+        tag: "Accepted",
+        value: { client: this, session: makeRedactedSession(nextAccess) },
+      };
+    }
+    if (result.exchange.tag === "NotSent") {
+      const restoreCas = this.#holder.compareAndSet(
+        consumedRevision,
+        prevAccess,
+        availableRefresh(credential),
+      );
+      if (!restoreCas.ok) {
+        throw new ClientError(
+          "session_superseded",
+          `session superseded during ${operation} restore`,
+          { operation, completedResults: [] },
+        );
+      }
+      return result.exchange;
+    }
+    return result.exchange;
+  }
+
+  public async deleteSessionExchange(): Promise<RefreshExchange<void>> {
+    const operation: ExchangeOperation = "com.atproto.server.deleteSession";
+    const before = this.#holder.snapshot();
+    if (before.tag === "Absent" || before.refresh.tag === "Unavailable") {
+      return {
+        tag: "NotSent",
+        failure: { operation, cause: "MissingCredential" },
+      };
+    }
+    if (before.refresh.tag === "Consumed") {
+      return {
+        tag: "NotSent",
+        failure: { operation, cause: "RefreshConsumed" },
+      };
+    }
+    const credential = before.refresh.credential;
+    const prevAccess = before.access;
+    const consumeCas = this.#holder.compareAndSet(
+      before.revision,
+      prevAccess,
+      consumedRefresh(),
+    );
+    if (!consumeCas.ok) {
+      throw new ClientError(
+        "session_superseded",
+        `session superseded before ${operation}`,
+        { operation, completedResults: [] },
+      );
+    }
+    const consumedRevision = consumeCas.revision;
+    const result = await exchangeDeleteSessionWithExecution(credential, this.#getExecutor());
+    if (result.exchange.tag === "Accepted") {
+      const clearCas = this.#holder.compareAndSet(
+        consumedRevision,
+        null,
+        unavailableRefresh(),
+      );
+      if (!clearCas.ok) {
+        throw new ClientError(
+          "session_superseded",
+          `session superseded during ${operation}`,
+          { operation, completedResults: [] },
+        );
+      }
+      return result.exchange;
+    }
+    if (result.exchange.tag === "NotSent") {
+      const restoreCas = this.#holder.compareAndSet(
+        consumedRevision,
+        prevAccess,
+        availableRefresh(credential),
+      );
+      if (!restoreCas.ok) {
+        throw new ClientError(
+          "session_superseded",
+          `session superseded during ${operation} restore`,
+          { operation, completedResults: [] },
+        );
+      }
+      return result.exchange;
+    }
+    return result.exchange;
   }
 
   #getExecutor(): networkBinding.OperationExecutor {
@@ -129,13 +405,22 @@ export class AtprotoClient {
     );
   }
 
-  #authFor(operationId: string, sessionOverride: Session | null): networkBinding.DirectAuth {
+  #currentAccess(): AccessSession | null {
+    const state = this.#holder.snapshot();
+    return state.tag === "Present" ? state.access : null;
+  }
+
+  #authFor(operationId: string, accessOverride: AccessSession | null): networkBinding.DirectAuth {
     if (NO_AUTH_OPERATIONS.has(operationId)) return networkBinding.DirectAuth.none();
-    const active = sessionOverride ?? this.session;
-    if (active === null) return networkBinding.DirectAuth.none();
-    if (REFRESH_OPERATIONS.has(operationId) && active.refreshJwt) {
-      return networkBinding.DirectAuth.bearer(active.refreshJwt);
+    if (adapter.refreshAuthOperations.has(operationId)) {
+      throw new ClientError(
+        "refresh_via_recipe_only",
+        `refresh operation ${operationId} must be executed via recipe or exchange method`,
+        operationId,
+      );
     }
+    const active = accessOverride ?? this.#currentAccess();
+    if (active === null) return networkBinding.DirectAuth.none();
     return networkBinding.DirectAuth.bearer(active.accessJwt);
   }
 
@@ -157,16 +442,44 @@ export class AtprotoClient {
       readonly body?: unknown;
       readonly contentType?: string | null;
     },
-    sessionOverride: Session | null,
+    accessOverride: AccessSession | null,
+  ): Promise<unknown>;
+  async #callWithSession<K extends keyof lexicon.TypeMap>(
+    operationId: string,
+    options: {
+      readonly params?: unknown;
+      readonly body?: unknown;
+      readonly contentType?: string | null;
+    },
+    accessOverride: AccessSession | null,
+    outputTypeId: K,
+  ): Promise<lexicon.TypeMap[K]>;
+  async #callWithSession<K extends keyof lexicon.TypeMap>(
+    operationId: string,
+    options: {
+      readonly params?: unknown;
+      readonly body?: unknown;
+      readonly contentType?: string | null;
+    },
+    accessOverride: AccessSession | null,
+    outputTypeId?: K,
   ): Promise<unknown> {
+    if (adapter.refreshAuthOperations.has(operationId)) {
+      throw new ClientError(
+        "refresh_via_recipe_only",
+        `refresh operation ${operationId} must be executed via recipe or exchange method`,
+        operationId,
+      );
+    }
     const descriptor = networkBinding.operationDescriptor(operationId);
     if (descriptor === undefined) {
       throw new ClientError("unknown_operation", `unknown AT Protocol operation: ${operationId}`, operationId);
     }
-    const auth = this.#authFor(operationId, sessionOverride);
+    const auth = this.#authFor(operationId, accessOverride);
     const executor = this.#getExecutor();
+    let result: networkBinding.NetworkOperationResult;
     try {
-      const result = await networkBinding.executeNetworkOperation(
+      result = await networkBinding.executeNetworkOperation(
         descriptor,
         options.params === undefined ? {} : options.params,
         auth,
@@ -174,7 +487,6 @@ export class AtprotoClient {
         options.body,
         options.contentType ?? null,
       );
-      return result.value;
     } catch (error) {
       if (error instanceof networkBinding.NetworkOperationFailure) {
         if (error.phase === "status" && error.execution.terminal.outcome.tag === "Response") {
@@ -209,34 +521,223 @@ export class AtprotoClient {
       }
       throw error;
     }
+    const decoded =
+      outputTypeId === undefined
+        ? wire.decodeOutput(operationId, result.contentType, result.body)
+        : wire.decodeOutput(operationId, result.contentType, result.body, outputTypeId);
+    if (decoded.kind !== "output") {
+      throw new ClientError(
+        "response_shape",
+        `invalid response for ${operationId}: ${decoded.kind}`,
+        decoded,
+        { cause: decoded.source },
+      );
+    }
+    return decoded.value;
+  }
+
+  async #executeCreateSession(options: {
+    readonly params?: unknown;
+    readonly body?: unknown;
+    readonly contentType?: string | null;
+  }): Promise<unknown> {
+    try {
+      return await this.#callWithSession("com.atproto.server.createSession", options, null);
+    } catch (error) {
+      if (error instanceof ClientError) {
+        if (error.kind === "xrpc_error") {
+          const detailKind =
+            error.detail !== null && typeof error.detail === "object"
+              ? (error.detail as { kind?: unknown }).kind
+              : undefined;
+          if (detailKind === "declared_error" || detailKind === "unknown_error") {
+            throw error;
+          }
+          throw new ClientError(
+            "status",
+            "request failed for com.atproto.server.createSession: status",
+            error.detail,
+            { cause: error },
+          );
+        }
+      }
+      throw error;
+    }
   }
 
   public httpDispatcher(): goals.AsyncSiteDispatcher {
-    let activeSession: Session | null = this.session;
+    const initial = this.#holder.snapshot();
+    let workingRevision = initial.revision;
+    let workingAccess: AccessSession | null = initial.tag === "Present" ? initial.access : null;
+    let workingRefresh: RefreshState = initial.tag === "Present" ? initial.refresh : unavailableRefresh();
+
     return async (call: goals.SiteCall): Promise<goals.SiteOutcome> => {
       const params = call.params !== null && call.params.tag !== "Null" ? V.fromExact(call.params) : undefined;
       const body = call.body !== null && call.body.tag !== "Null" ? V.fromExact(call.body) : undefined;
       try {
-        const value = await this.#callWithSession(call.operation, { params, body }, activeSession);
-        if (
-          call.operation === "com.atproto.server.createSession"
-          && value !== null
-          && typeof value === "object"
-        ) {
-          const rec = value as Record<string, unknown>;
-          if (
-            typeof rec.did === "string"
-            && typeof rec.handle === "string"
-            && typeof rec.accessJwt === "string"
-          ) {
-            activeSession = {
-              did: rec.did,
-              handle: rec.handle,
-              accessJwt: rec.accessJwt,
-              refreshJwt: typeof rec.refreshJwt === "string" ? rec.refreshJwt : null,
-            };
+        if (call.operation === "com.atproto.server.createSession") {
+          const value = await this.#executeCreateSession({ params, body });
+          const parsed = parseCreateSessionPayload(value);
+          const cas = this.#holder.compareAndSet(workingRevision, parsed.access, parsed.refresh);
+          if (!cas.ok) {
+            throw new ClientError(
+              "session_superseded",
+              `session superseded during ${call.operation}`,
+              { operation: call.operation, completedResults: [] },
+            );
           }
+          workingRevision = cas.revision;
+          workingAccess = parsed.access;
+          workingRefresh = parsed.refresh;
+          return goals.siteSuccess(redactSessionOutputValue(value));
         }
+
+        if (call.operation === "com.atproto.server.refreshSession") {
+          if (workingAccess === null) {
+            throw new ClientError("missing_session", `authenticated session required for ${call.operation}`);
+          }
+          if (workingRefresh.tag === "Unavailable") {
+            throw new ClientError("missing_refresh_token", `refresh token required for ${call.operation}`);
+          }
+          if (workingRefresh.tag === "Consumed") {
+            throw new ClientError("refresh_consumed", `refresh token already consumed for ${call.operation}`);
+          }
+          const credential = workingRefresh.credential;
+          const prevAccess = workingAccess;
+          const consumeCas = this.#holder.compareAndSet(workingRevision, prevAccess, consumedRefresh());
+          if (!consumeCas.ok) {
+            throw new ClientError(
+              "session_superseded",
+              `session superseded before ${call.operation}`,
+              { operation: call.operation, completedResults: [] },
+            );
+          }
+          const consumedRevision = consumeCas.revision;
+          workingRevision = consumedRevision;
+          workingRefresh = consumedRefresh();
+          const result = await exchangeRefreshSessionWithExecution(credential, this.#getExecutor(), { params, body });
+          if (result.exchange.tag === "Accepted") {
+            const payload = result.exchange.value;
+            const nextAccess: AccessSession = {
+              did: payload.did,
+              handle: payload.handle,
+              accessJwt: payload.accessJwt,
+            };
+            const nextRefresh = availableRefresh(payload.refreshCredential);
+            const commitCas = this.#holder.compareAndSet(consumedRevision, nextAccess, nextRefresh);
+            if (!commitCas.ok) {
+              throw new ClientError(
+                "session_superseded",
+                `session superseded during ${call.operation}`,
+                { operation: call.operation, completedResults: [] },
+              );
+            }
+            workingRevision = commitCas.revision;
+            workingAccess = nextAccess;
+            workingRefresh = nextRefresh;
+            const sitePayload: Record<string, unknown> = {
+              did: payload.did,
+              handle: payload.handle,
+              accessJwt: payload.accessJwt,
+            };
+            sitePayload["refreshJwt"] = "<redacted>";
+            return goals.siteSuccess(sitePayload);
+          }
+          if (result.exchange.tag === "NotSent") {
+            const restoreCas = this.#holder.compareAndSet(
+              consumedRevision,
+              prevAccess,
+              availableRefresh(credential),
+            );
+            if (!restoreCas.ok) {
+              throw new ClientError(
+                "session_superseded",
+                `session superseded during ${call.operation} restore`,
+                { operation: call.operation, completedResults: [] },
+              );
+            }
+            workingRevision = restoreCas.revision;
+            workingRefresh = availableRefresh(credential);
+            throw new ClientError("transport", `request failed for ${call.operation}: transport`, result.exchange.failure);
+          }
+          if (result.exchange.tag === "Rejected") {
+            throw new ClientError(
+              "status",
+              `request failed for ${call.operation}: HTTP ${String(result.exchange.rejection.status)}`,
+              result.exchange.rejection,
+            );
+          }
+          const kind = mapUnknownCauseToSessionKind(result.exchange.failure.cause.tag);
+          throw new ClientError(kind, `request failed for ${call.operation}: ${kind}`, result.exchange.failure);
+        }
+
+        if (call.operation === "com.atproto.server.deleteSession") {
+          if (workingAccess === null) {
+            throw new ClientError("missing_session", `authenticated session required for ${call.operation}`);
+          }
+          if (workingRefresh.tag === "Unavailable") {
+            throw new ClientError("missing_refresh_token", `refresh token required for ${call.operation}`);
+          }
+          if (workingRefresh.tag === "Consumed") {
+            throw new ClientError("refresh_consumed", `refresh token already consumed for ${call.operation}`);
+          }
+          const credential = workingRefresh.credential;
+          const prevAccess = workingAccess;
+          const consumeCas = this.#holder.compareAndSet(workingRevision, prevAccess, consumedRefresh());
+          if (!consumeCas.ok) {
+            throw new ClientError(
+              "session_superseded",
+              `session superseded before ${call.operation}`,
+              { operation: call.operation, completedResults: [] },
+            );
+          }
+          const consumedRevision = consumeCas.revision;
+          workingRevision = consumedRevision;
+          workingRefresh = consumedRefresh();
+          const result = await exchangeDeleteSessionWithExecution(credential, this.#getExecutor(), { params, body });
+          if (result.exchange.tag === "Accepted") {
+            const clearCas = this.#holder.compareAndSet(consumedRevision, null, unavailableRefresh());
+            if (!clearCas.ok) {
+              throw new ClientError(
+                "session_superseded",
+                `session superseded during ${call.operation}`,
+                { operation: call.operation, completedResults: [] },
+              );
+            }
+            workingRevision = clearCas.revision;
+            workingAccess = null;
+            workingRefresh = unavailableRefresh();
+            return goals.siteSuccess(null);
+          }
+          if (result.exchange.tag === "NotSent") {
+            const restoreCas = this.#holder.compareAndSet(
+              consumedRevision,
+              prevAccess,
+              availableRefresh(credential),
+            );
+            if (!restoreCas.ok) {
+              throw new ClientError(
+                "session_superseded",
+                `session superseded during ${call.operation} restore`,
+                { operation: call.operation, completedResults: [] },
+              );
+            }
+            workingRevision = restoreCas.revision;
+            workingRefresh = availableRefresh(credential);
+            throw new ClientError("transport", `request failed for ${call.operation}: transport`, result.exchange.failure);
+          }
+          if (result.exchange.tag === "Rejected") {
+            throw new ClientError(
+              "status",
+              `request failed for ${call.operation}: HTTP ${String(result.exchange.rejection.status)}`,
+              result.exchange.rejection,
+            );
+          }
+          const kind = mapUnknownCauseToSessionKind(result.exchange.failure.cause.tag);
+          throw new ClientError(kind, `request failed for ${call.operation}: ${kind}`, result.exchange.failure);
+        }
+
+        const value = await this.#callWithSession(call.operation, { params, body }, workingAccess);
         return goals.siteSuccess(value);
       } catch (error) {
         if (
@@ -264,146 +765,29 @@ export class AtprotoClient {
   }
 
   public async login(identifier: string, password: string): Promise<LoginResult> {
-    const value = await this.call("com.atproto.server.createSession", {
+    const before = this.#holder.snapshot();
+    const value = await this.#executeCreateSession({
       body: { identifier, password },
     });
-    if (value === null || typeof value !== "object") {
-      throw new ClientError("response_shape", "createSession response must be an object", value);
-    }
-    const rec = value as Record<string, unknown>;
-    if (
-      typeof rec.did !== "string"
-      || typeof rec.handle !== "string"
-      || typeof rec.accessJwt !== "string"
-    ) {
-      throw new ClientError("response_shape", "createSession response missing session fields", value);
-    }
-    const session = makeRedactedSession({
-      did: rec.did,
-      handle: rec.handle,
-      accessJwt: rec.accessJwt,
-      refreshJwt: typeof rec.refreshJwt === "string" ? rec.refreshJwt : null,
-    });
-    return { client: this.withSession(session), session };
-  }
-
-  async #callTyped<K extends keyof lexicon.TypeMap>(
-    operationId: string,
-    typeId: K,
-    options: {
-      readonly params?: unknown;
-      readonly body?: unknown;
-      readonly contentType?: string | null;
-    } = {},
-  ): Promise<lexicon.TypeMap[K]> {
-    const descriptor = networkBinding.operationDescriptor(operationId);
-    if (descriptor === undefined) {
-      throw new ClientError("unknown_operation", `unknown AT Protocol operation: ${operationId}`, operationId);
-    }
-    const encoded = wire.encodeRequest(
-      descriptor.descriptor_id,
-      options.params === undefined ? {} : options.params,
-      options.body,
-      options.contentType ?? null,
-    );
-    if (encoded.kind === "failure") {
-      throw new ClientError("request_invalid", `invalid request for ${operationId}: InvalidRequest`, encoded);
-    }
-    const encoder = new TextEncoder();
-    const path = encoded.query.length > 0 ? `${encoded.path}?${encoded.query}` : encoded.path;
-    const auth = this.#authFor(operationId, null);
-    const headers: networkEffect.RawHeaderField[] = [...auth.headers()];
-    if (encoded.content_type !== null) {
-      headers.push({ name: "Content-Type", value: encoder.encode(encoded.content_type) });
-    }
-    if (descriptor.output.encoding !== null) {
-      headers.push({ name: "Accept", value: encoder.encode(descriptor.output.encoding) });
-    }
-    const executor = this.#getExecutor();
-    const instruction: networkEffect.HttpWireInstruction = {
-      method: encoded.method,
-      target: networkBinding.absoluteTarget(executor.endpoint, path),
-      headers,
-      body: encoded.body,
-    };
-    let execution: networkBinding.OperationExecution;
-    try {
-      execution = await executor.execute(descriptor.descriptor_id, instruction);
-    } catch (error) {
-      if (error instanceof networkBinding.NetworkBindingError) {
-        throw new ClientError(
-          "request_invalid",
-          `invalid request for ${operationId}: ${error.kind}`,
-          error.detail,
-          { cause: error },
-        );
-      }
-      throw error;
-    }
-    const outcome = execution.terminal.outcome;
-    if (outcome.tag !== "Response") {
+    const parsed = parseCreateSessionPayload(value);
+    const cas = this.#holder.compareAndSet(before.revision, parsed.access, parsed.refresh);
+    if (!cas.ok) {
       throw new ClientError(
-        "transport",
-        `request failed for ${operationId}: transport`,
-        outcome,
-        { cause: outcome },
+        "session_superseded",
+        "session superseded during com.atproto.server.createSession",
+        { operation: "com.atproto.server.createSession", completedResults: [] },
       );
     }
-    const response = outcome.response;
-    const responseBody = new Uint8Array(response.body);
-    if (response.status < 200n || response.status >= 300n) {
-      const decoded = wire.decodeError(
-        operationId,
-        Number(response.status),
-        extractContentType(response.headers),
-        responseBody,
-      );
-      throw new ClientError(
-        "xrpc_error",
-        `XRPC error for ${operationId} (HTTP ${String(response.status)})`,
-        decoded,
-        { cause: decoded },
-      );
-    }
-    let text: string;
-    try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(responseBody);
-    } catch (error) {
-      throw new ClientError(
-        "response_shape",
-        `response body for ${operationId} is not valid UTF-8`,
-        error,
-        { cause: error },
-      );
-    }
-    try {
-      return adapter.lexiconRuntime.decodeWithDefaults(typeId, text);
-    } catch (error) {
-      if (
-        error instanceof V.SemanticValueError
-        || error instanceof V.SemanticEvidenceError
-        || error instanceof SyntaxError
-      ) {
-        throw new ClientError(
-          "response_shape",
-          `invalid typed response for ${operationId}: ${error.message}`,
-          error,
-          { cause: error },
-        );
-      }
-      throw new ClientError(
-        "response_shape",
-        `invalid typed response for ${operationId}`,
-        error,
-        { cause: error },
-      );
-    }
+    return { client: this, session: makeRedactedSession(parsed.access) };
   }
 
   public async getProfile(actor: string): Promise<GetProfileOutput> {
-    return this.#callTyped("app.bsky.actor.getProfile", GET_PROFILE_OUTPUT_TYPE, {
-      params: { actor },
-    });
+    return this.#callWithSession(
+      "app.bsky.actor.getProfile",
+      { params: { actor } },
+      null,
+      GET_PROFILE_OUTPUT_TYPE,
+    );
   }
 
   public async getTimeline(
@@ -412,28 +796,39 @@ export class AtprotoClient {
     const params: Record<string, unknown> = {};
     if (options.limit !== undefined) params.limit = options.limit;
     if (options.cursor !== undefined) params.cursor = options.cursor;
-    return this.#callTyped("app.bsky.feed.getTimeline", GET_TIMELINE_OUTPUT_TYPE, { params });
+    return this.#callWithSession(
+      "app.bsky.feed.getTimeline",
+      { params },
+      null,
+      GET_TIMELINE_OUTPUT_TYPE,
+    );
   }
 
   public async createPost(
     text: string,
     options: { readonly createdAt?: string } = {},
   ): Promise<CreatePostOutput> {
-    if (this.session === null) {
+    const active = this.session;
+    if (active === null) {
       throw new ClientError("missing_session", "authenticated session required for createPost");
     }
     const createdAt = options.createdAt ?? new Date().toISOString();
-    return this.#callTyped("com.atproto.repo.createRecord", CREATE_POST_OUTPUT_TYPE, {
-      body: {
-        repo: this.session.did,
-        collection: "app.bsky.feed.post",
-        record: {
-          $type: "app.bsky.feed.post",
-          text,
-          createdAt,
+    return this.#callWithSession(
+      "com.atproto.repo.createRecord",
+      {
+        body: {
+          repo: active.did,
+          collection: "app.bsky.feed.post",
+          record: {
+            $type: "app.bsky.feed.post",
+            text,
+            createdAt,
+          },
         },
       },
-    });
+      null,
+      CREATE_POST_OUTPUT_TYPE,
+    );
   }
 
   public async getPostThread(
@@ -442,6 +837,11 @@ export class AtprotoClient {
   ): Promise<GetPostThreadOutput> {
     const params: Record<string, unknown> = { uri };
     if (options.depth !== undefined) params.depth = options.depth;
-    return this.#callTyped("app.bsky.feed.getPostThread", GET_POST_THREAD_OUTPUT_TYPE, { params });
+    return this.#callWithSession(
+      "app.bsky.feed.getPostThread",
+      { params },
+      null,
+      GET_POST_THREAD_OUTPUT_TYPE,
+    );
   }
 }

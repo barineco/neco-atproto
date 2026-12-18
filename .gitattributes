@@ -1,0 +1,3 @@
+services/pds/tests/legacy/**/repository-blocks/** binary
+services/pds/tests/legacy/**/blobs/** binary
+services/pds/tests/legacy/**/*.redb binary

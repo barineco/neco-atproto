@@ -5,7 +5,10 @@ use neco_atproto_identity::HandleStatus;
 pub fn execute(verbose: bool) -> Result<String, CliFailure> {
     let mut store = FileSessionStore::from_environment()?;
     let network = environment::configured()?.1;
-    let session = store.active_session("whoami", network)?;
+    let record = store
+        .active_session("whoami", network)
+        .map_err(CliFailure::Session)?;
+    let session = record.value;
     let did = session.binding().did().as_str().to_owned();
     let endpoint = session.binding().resource().as_str().to_owned();
     let auth = match session.credential() {
@@ -25,8 +28,10 @@ fn stored_did(
     store: &mut FileSessionStore,
     network: neco_atproto::oauth::OAuthNetwork,
 ) -> Result<String, CliFailure> {
-    let session = store.active_session("whoami", network)?;
-    Ok(session.binding().did().as_str().to_owned())
+    let record = store
+        .active_session("whoami", network)
+        .map_err(CliFailure::Session)?;
+    Ok(record.value.binding().did().as_str().to_owned())
 }
 
 fn format_identity(did: &str, status: &HandleStatus) -> String {
@@ -61,13 +66,16 @@ mod tests {
         let mut store = FileSessionStore::new(directory.path().to_owned());
         let session = StoredSession::bearer(
             neco_atproto_core::Did::new("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
-            url::Url::parse("http://127.0.0.1:2583").unwrap(),
+            neco_atproto::HttpUrl::parse("http://127.0.0.1:2583").unwrap(),
             "access".into(),
             Some("refresh".into()),
         )
         .unwrap();
         store
-            .save(&session.store_key(), &session.encode().unwrap())
+            .replace_active(
+                neco_atproto::oauth::slot::SessionRevision::ABSENT,
+                neco_atproto::oauth::slot::Occupant::Session(session),
+            )
             .unwrap();
 
         assert_eq!(

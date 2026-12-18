@@ -4,7 +4,18 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
 
 from . import adapter
-from necoherence.signature_values import ABSENT, ValueFailure, decode_wire_json
+from necoherence.signature_values import (
+    BytesCodecFailure,
+    FieldStep,
+    NullValue,
+    PresentValue,
+    ValueCondition,
+    ValueConditionTag,
+    ValueFailure,
+    base64_decode,
+    base64_encode,
+    exact_from_json,
+)
 
 from .drisl import CidLink, DecodeFailure, DrislValue, decode_drisl, decode_prefix, failure, normalize_drisl, normalize_failure
 
@@ -18,6 +29,28 @@ else:
 
 _OPERATION = "com.atproto.sync.subscribeRepos"
 _PAYLOAD = TypeVar("_PAYLOAD")
+_ATPROTO_BYTES_POLICY: dict[str, Any] = {
+    "reference": {
+        "identity": "atproto-data-model",
+        "revision": "1",
+        "content_digest": "fd9932c6520dec75975131d25ad0d5624c4f8979e035ee15eee9381008c95af2",
+    },
+    "padding_optional": True,
+    "alphabet": {"tag": "Standard"},
+    "strict_pad_bits": True,
+    "wrapper": "binary",
+}
+
+
+class _NormalizedBytesError(Exception):
+    def __init__(self, path: str, cause: BytesCodecFailure) -> None:
+        super().__init__(str(cause))
+        self.path = path
+        self.cause = cause
+
+
+def _escape_pointer_part(part: object) -> str:
+    return str(part).replace("~", "~0").replace("/", "~1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +99,7 @@ class RawStreamFrame:
 class SubscribeReposMessage(Generic[_PAYLOAD]):
     variant: str
     value: _PAYLOAD
-    discriminator: object = ABSENT
+    original_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,12 +121,14 @@ def decode_frame(data: bytes) -> RawStreamFrame | DecodeFailure:
     value, payload_start = header
     if not isinstance(value, dict):
         return failure(_OPERATION, "frame_header", "invalid_frame_header", None)
-    if type(value.get("op")) is not int:
+    op_raw = value.get("op")
+    if type(op_raw) is not int:
         return failure(_OPERATION, "frame_header", "invalid_frame_header", None)
-    op = value["op"]
+    op: int = op_raw
     if "t" in value and not isinstance(value["t"], str):
         return failure(_OPERATION, "frame_header", "invalid_frame_header", None)
-    t = value.get("t")
+    t_raw = value.get("t")
+    t: str | None = t_raw if isinstance(t_raw, str) else None
     if op == 1 and t is None:
         return failure(_OPERATION, "frame_header", "missing_type", None)
     payload = decode_prefix(data, payload_start, len(data), _OPERATION, "frame_payload")
@@ -129,13 +164,16 @@ def decode_message(frame: RawStreamFrame) -> SubscribeReposMessage[SubscribeRepo
         return MessageStructuralFailure(payload)
     if frame.op not in (1, -1):
         return IgnoredFrame(frame.op, frame.t)
-    selected = None
+    selected: adapter.ValueCodec | None = None
     if frame.op == 1:
         declaration = adapter.subscription(_OPERATION)
-        selected = adapter.codec(declaration["message"]["type_id"])
-        if not isinstance(selected, adapter.ValueCodec):
-            return MessageCodecFailure(selected)
-        if _OPERATION + (frame.t or "") not in selected.descriptor.wire_tags:
+        if declaration is None:
+            return MessageCodecFailure(adapter.UnknownType(_OPERATION))
+        codec_result = adapter.codec(declaration["message"]["type_id"])
+        if not isinstance(codec_result, adapter.ValueCodec):
+            return MessageCodecFailure(codec_result)
+        selected = codec_result
+        if frame.t is None or _OPERATION + frame.t not in selected.descriptor.wire_tags:
             return IgnoredFrame(frame.op, frame.t)
     invalid = _data_model(payload)
     if invalid is not None:
@@ -143,15 +181,34 @@ def decode_message(frame: RawStreamFrame) -> SubscribeReposMessage[SubscribeRepo
     if not isinstance(payload, dict):
         return MessageStructuralFailure(failure(_OPERATION, "message", "invalid_payload", None))
     if frame.op == -1:
-        if not isinstance(payload.get("error"), str):
+        error_val = payload.get("error")
+        if not isinstance(error_val, str):
             return MessageStructuralFailure(failure(_OPERATION, "message", "invalid_error", None))
         if "message" in payload and not isinstance(payload["message"], str):
             return MessageStructuralFailure(failure(_OPERATION, "message", "invalid_error", None))
-        return ErrorFrame(payload["error"], payload.get("message"))
-    wire = normalize_drisl(payload)
-    wire["$type"] = _OPERATION + frame.t
+        message_val = payload.get("message")
+        return ErrorFrame(error_val, message_val if isinstance(message_val, str) else None)
+    if selected is None or frame.t is None:
+        return IgnoredFrame(frame.op, frame.t)
+    wire_obj = normalize_drisl(payload)
+    if not isinstance(wire_obj, dict):
+        return MessageStructuralFailure(failure(_OPERATION, "message", "invalid_payload", None))
+    original_type: str | None = None
+    if "$type" in payload:
+        raw_type = payload["$type"]
+        if not isinstance(raw_type, str):
+            condition = (
+                ValueCondition(ValueConditionTag.NULL_NOT_ALLOWED)
+                if raw_type is None
+                else ValueCondition(ValueConditionTag.WRONG_VALUE_KIND, "string")
+            )
+            observed = NullValue() if raw_type is None else PresentValue(wire_obj["$type"])
+            cause = ValueFailure(None, (FieldStep("$type"),), condition, observed)
+            return MessageSchemaFailure("/$type", cause, selected.type_id)
+        original_type = raw_type
+    wire_obj["$type"] = _OPERATION + frame.t
     try:
-        typed = selected.decoder(wire)
+        typed: SubscribeReposPayload = selected.decoder(exact_from_json(wire_obj))
     except ValueFailure as cause:
         value_path = cause.value_path
         if value_path and getattr(value_path[0], "value", value_path[0]) == _OPERATION + frame.t:
@@ -161,7 +218,7 @@ def decode_message(frame: RawStreamFrame) -> SubscribeReposMessage[SubscribeRepo
             for part in value_path
         )
         return MessageSchemaFailure(path, cause, selected.type_id)
-    return SubscribeReposMessage(frame.t, typed, payload.get("$type", ABSENT))
+    return SubscribeReposMessage(frame.t, typed, original_type)
 
 
 def normalize_frame(value: RawStreamFrame | DecodeFailure) -> dict[str, object]:
@@ -170,17 +227,27 @@ def normalize_frame(value: RawStreamFrame | DecodeFailure) -> dict[str, object]:
     return {"kind": "frame", "op": value.op, "t": value.t, "payload": value.payload.hex()}
 
 
-def _strip_bytes_padding(value: object) -> object:
+def _normalize_bytes_wire(value: object, path: str = "") -> object:
     if isinstance(value, dict):
         if len(value) == 1 and "$bytes" in value and isinstance(value["$bytes"], str):
-            return {"$bytes": value["$bytes"].rstrip("=")}
-        return {k: _strip_bytes_padding(v) for k, v in value.items()}
+            try:
+                decoded = base64_decode(_ATPROTO_BYTES_POLICY, value["$bytes"])
+            except BytesCodecFailure as exc:
+                raise _NormalizedBytesError(f"{path}/$bytes", exc) from exc
+            return {"$bytes": base64_encode(_ATPROTO_BYTES_POLICY, decoded)}
+        return {
+            k: _normalize_bytes_wire(v, f"{path}/{_escape_pointer_part(k)}")
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [_strip_bytes_padding(item) for item in value]
+        return [
+            _normalize_bytes_wire(item, f"{path}/{index}")
+            for index, item in enumerate(value)
+        ]
     return value
 
 
-def normalize_message(value: SubscribeReposMessage | ErrorFrame | IgnoredFrame | MessageFailure) -> dict[str, object]:
+def normalize_message(value: SubscribeReposMessage[Any] | ErrorFrame | IgnoredFrame | MessageFailure) -> dict[str, object]:
     if isinstance(value, MessageCodecFailure):
         return {"kind": "failure", "operation": value.operation, "phase": value.phase,
                 "condition": type(value.cause).__name__, "offset": None, "path": ""}
@@ -193,12 +260,32 @@ def normalize_message(value: SubscribeReposMessage | ErrorFrame | IgnoredFrame |
         return {"kind": "error", "error": value.error, "message": value.message}
     if isinstance(value, IgnoredFrame):
         return {"kind": "ignored", "op": value.op, "t": value.t}
-    selected = adapter.codec(adapter.subscription(_OPERATION)["message"]["type_id"])
+    declaration = adapter.subscription(_OPERATION)
+    if declaration is None:
+        return normalize_message(MessageCodecFailure(adapter.UnknownType(_OPERATION)))
+    selected = adapter.codec(declaration["message"]["type_id"])
     if not isinstance(selected, adapter.ValueCodec):
         return normalize_message(MessageCodecFailure(selected))
-    wire = _strip_bytes_padding(decode_wire_json(selected.encode(value.value)))
-    if value.discriminator is ABSENT:
+    try:
+        wire = _normalize_bytes_wire(selected.encoder(value.value))
+    except ValueFailure as cause:
+        value_path = cause.value_path
+        if value_path and getattr(value_path[0], "value", value_path[0]) == _OPERATION + value.variant:
+            value_path = value_path[1:]
+        path = "".join("/" + _escape_pointer_part(getattr(part, "value", part)) for part in value_path)
+        return {"kind": "failure", "operation": _OPERATION, "phase": "message",
+                "condition": "schema_violation", "offset": None, "path": path}
+    except _NormalizedBytesError as exc:
+        return {"kind": "failure", "operation": _OPERATION, "phase": "message",
+                "condition": exc.cause.condition.value, "offset": None, "path": exc.path}
+    except BytesCodecFailure as exc:
+        return {"kind": "failure", "operation": _OPERATION, "phase": "message",
+                "condition": exc.condition.value, "offset": None, "path": ""}
+    if not isinstance(wire, dict):
+        return {"kind": "failure", "operation": _OPERATION, "phase": "message",
+                "condition": "schema_violation", "offset": None, "path": ""}
+    if value.original_type is None:
         wire.pop("$type", None)
     else:
-        wire["$type"] = value.discriminator
+        wire["$type"] = value.original_type
     return {"kind": "message", "variant": value.variant, "value": wire}

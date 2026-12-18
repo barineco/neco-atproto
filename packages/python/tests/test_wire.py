@@ -147,10 +147,37 @@ def test_json_output_restores_generated_type_and_rejects_invalid_schema_with_ori
 def test_absent_output_accepts_empty_body_and_rejects_unexpected_bytes():
     operation = _operation("com.atproto.server.deleteSession")
     decoded = decode_output(operation, None, b"")
-    assert isinstance(decoded, DecodedOutput) and decoded.value is UNIT
+    assert isinstance(decoded, DecodedOutput) and decoded.value is UNIT and decoded.json_value is None
     invalid = decode_output(operation, None, b"unexpected")
     assert isinstance(invalid, WireFailure)
     assert invalid.phase == "output" and invalid.raw_body == b"unexpected"
+    assert invalid.response_kind == "schema"
+
+
+def test_decode_output_projections_and_response_kinds():
+    operation = _operation("app.bsky.actor.getProfile")
+    raw = b'{"did":"did:plc:alice","handle":"alice.test","followersCount":9007199254740993}'
+    ok_out = decode_output(operation, "Application/JSON; Charset=UTF-8", raw)
+    assert isinstance(ok_out, DecodedOutput)
+    assert ok_out.value.followersCount == 9007199254740993
+    assert ok_out.json_value == {"did": "did:plc:alice", "handle": "alice.test", "followersCount": 9007199254740993}
+
+    ct_err = decode_output(operation, "text/html", raw)
+    assert isinstance(ct_err, WireFailure) and ct_err.response_kind == "content_type"
+    latin1_err = decode_output(operation, "application/json; charset=latin1", raw)
+    assert isinstance(latin1_err, WireFailure) and latin1_err.response_kind == "content_type"
+    utf8_err = decode_output(operation, "application/json", b"\xff\xfe")
+    assert isinstance(utf8_err, WireFailure) and utf8_err.response_kind == "utf8"
+    empty_err = decode_output(operation, "application/json", b"")
+    assert isinstance(empty_err, WireFailure) and empty_err.response_kind == "syntax"
+    dup_err = decode_output(operation, "application/json", b'{"did":"a","did":"b"}')
+    assert isinstance(dup_err, WireFailure) and dup_err.response_kind == "syntax"
+    schema_err = decode_output(operation, "application/json", b"{}")
+    assert isinstance(schema_err, WireFailure) and schema_err.response_kind == "schema"
+
+    repo_op = _operation("com.atproto.sync.getRepo")
+    repo_mismatch = decode_output(repo_op, "text/plain", b"\x01\x02")
+    assert isinstance(repo_mismatch, WireFailure) and repo_mismatch.response_kind == "content_type"
 
 
 @pytest.mark.parametrize("message", [None, "failure é"])

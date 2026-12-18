@@ -16,7 +16,6 @@ use necoherence_composition_solver::{
     enumeration::{admissible_sites, candidate_values},
     search_state::{effective_projection, SearchState},
 };
-use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
@@ -164,6 +163,14 @@ fn slot(type_id: &str) -> Value {
 fn missing(identity: &str, category: &str) -> Failure {
     Failure::new(identity, Condition::MissingIdentity, category, "absent")
 }
+fn field<'a>(value: &'a Value, identity: &str, key: &str) -> Result<&'a Value> {
+    value
+        .get(key)
+        .ok_or_else(|| Failure::new(identity, Condition::MissingField, key, "absent"))
+}
+fn definition_schema<'a>(encoded: &'a Value, id: &str) -> Result<&'a Value> {
+    field(field(encoded, id, "shape")?, id, "value")
+}
 fn type_id<'a>(declaration: &'a Declaration, name: &str) -> Result<&'a str> {
     declaration
         .types
@@ -232,12 +239,16 @@ fn composition(
                 "other shape",
             ));
         };
-        let encoded = signatures["definitions"]
+        let encoded = field(&signatures, "library", "definitions")?
             .as_array()
-            .and_then(|defs| defs.iter().find(|d| d["id"] == definition.id))
+            .and_then(|defs| {
+                defs.iter()
+                    .find(|d| d.get("id").and_then(Value::as_str) == Some(definition.id.as_str()))
+            })
             .ok_or_else(|| missing(&definition.id, "wire definition"))?;
-        let schema = &encoded["shape"]["value"];
-        let reference = json!({"identity":definition.wire_identity,"revision":library.revision,"content_digest":basis["graph_sha256"]});
+        let schema = definition_schema(encoded, &definition.id)?;
+        let graph_sha256 = field(&basis, "composition basis", "graph_sha256")?;
+        let reference = json!({"identity":definition.wire_identity,"revision":library.revision,"content_digest":graph_sha256});
         let mut ports = Vec::new();
         for port in &contract.inputs {
             let binding = if library
@@ -267,22 +278,30 @@ fn composition(
                     port.contract.type_id.clone(),
                 ));
             };
-            let encoded_port = schema["inputs"]
-                .as_array()
-                .and_then(|ps| ps.iter().find(|p| p["id"] == port.id))
+            let encoded_port = schema
+                .get("inputs")
+                .and_then(Value::as_array)
+                .and_then(|ps| {
+                    ps.iter()
+                        .find(|p| p.get("id").and_then(Value::as_str) == Some(port.id.as_str()))
+                })
                 .ok_or_else(|| missing(&port.id, "operation port"))?;
-            ports.push(json!({"id":port.id,"contract":encoded_port["contract"],"source_constraint":binding,"resource_requirement":null}));
+            ports.push(json!({"id":port.id,"contract":encoded_port.get("contract"),"source_constraint":binding,"resource_requirement":null}));
         }
-        let mut outcomes = schema["outcomes"]
-            .as_array()
+        let mut outcomes = schema
+            .get("outcomes")
+            .and_then(Value::as_array)
             .ok_or_else(|| missing(&definition.id, "outcomes"))?
             .clone();
         for outcome in &mut outcomes {
-            for port in outcome["value_ports"]
-                .as_array_mut()
+            for port in outcome
+                .get_mut("value_ports")
+                .and_then(Value::as_array_mut)
                 .ok_or_else(|| missing(&definition.id, "outcome ports"))?
             {
-                port["resource_production"] = Value::Null;
+                port.as_object_mut()
+                    .ok_or_else(|| missing(&definition.id, "outcome port object"))?
+                    .insert("resource_production".into(), Value::Null);
             }
         }
         for outcome in &contract.outcomes {
@@ -290,18 +309,29 @@ fn composition(
                 && matches!(outcome.cause, OutcomeCause::ValueContract { .. })
             {
                 for port in &outcome.value_ports {
-                    let contract = schema["outcomes"]
-                        .as_array()
-                        .and_then(|os| os.iter().find(|o| o["id"] == outcome.id))
-                        .and_then(|o| o["value_ports"].as_array())
-                        .and_then(|ps| ps.iter().find(|p| p["id"] == port.id))
-                        .ok_or_else(|| missing(&port.id, "failure port"))?["contract"]
+                    let contract = schema
+                        .get("outcomes")
+                        .and_then(Value::as_array)
+                        .and_then(|os| {
+                            os.iter().find(|o| {
+                                o.get("id").and_then(Value::as_str) == Some(outcome.id.as_str())
+                            })
+                        })
+                        .and_then(|o| o.get("value_ports"))
+                        .and_then(Value::as_array)
+                        .and_then(|ps| {
+                            ps.iter().find(|p| {
+                                p.get("id").and_then(Value::as_str) == Some(port.id.as_str())
+                            })
+                        })
+                        .and_then(|p| p.get("contract"))
+                        .ok_or_else(|| missing(&port.id, "failure port"))?
                         .clone();
                     failures.push(json!({"id":format!("{}:{}:{}",definition.id,outcome.id,port.id),"origin":{"tag":"Function","fields":{"function":reference,"outcome":outcome.id}},"contract":contract,"final_resources":[]}));
                 }
             }
         }
-        functions.push(json!({"reference":reference,"form":{"tag":"Operation","value":definition.id},"effect":schema["effect"],"inputs":ports,"outcomes":outcomes,"resource_inputs":[],"assumption_ref":format!("{}#{}",declaration.identity,operation.site),"handles_failure":null}));
+        functions.push(json!({"reference":reference,"form":{"tag":"Operation","value":definition.id},"effect":schema.get("effect"),"inputs":ports,"outcomes":outcomes,"resource_inputs":[],"assumption_ref":format!("{}#{}",declaration.identity,operation.site),"handles_failure":null}));
         sites.push(json!({"id":operation.site,"function":reference}));
     }
     let projections = declaration
@@ -329,9 +359,9 @@ fn composition(
     let bounds = c::SearchBounds {
         max_expanded_states: problem
             .max_expanded_states
-            .map(BigUint::from)
+            .map(necoherence::Natural::from)
             .unwrap_or(c::SearchBounds::default().max_expanded_states),
-        max_sample_length: BigUint::from(59u32),
+        max_sample_length: necoherence::Natural::from(59u32),
         ..c::SearchBounds::default()
     };
     Ok(
@@ -340,14 +370,18 @@ fn composition(
 }
 
 fn cause(value: &Value) -> Result<OutcomeCause> {
-    let origin = match value["tag"].as_str() {
-        Some("ValueContract") => &value["fields"]["origin"],
-        Some("ExternalCondition") => &value["fields"]["specification"],
+    let tag = field(value, "outcome cause", "tag")?
+        .as_str()
+        .ok_or_else(|| failed("outcome cause"))?;
+    let fields = field(value, "outcome cause", "fields")?;
+    let origin = match tag {
+        "ValueContract" => field(fields, "outcome cause", "origin")?,
+        "ExternalCondition" => field(fields, "outcome cause", "specification")?,
         _ => return Err(failed("outcome cause")),
     };
-    let source = &origin["source"];
+    let source = field(origin, "outcome cause", "source")?;
     let text = |value: &Value, key: &str| {
-        value[key]
+        field(value, "outcome cause", key)?
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| missing(key, "origin string"))
@@ -360,11 +394,11 @@ fn cause(value: &Value) -> Result<OutcomeCause> {
             content_digest: text(source, "content_digest")?,
         },
         locator: input::parse(
-            &serde_json::to_vec(&origin["locator"]).map_err(failed)?,
+            &serde_json::to_vec(field(origin, "outcome cause", "locator")?).map_err(failed)?,
             "origin locator",
         )?,
     };
-    Ok(if value["tag"] == "ValueContract" {
+    Ok(if tag == "ValueContract" {
         OutcomeCause::ValueContract { origin }
     } else {
         OutcomeCause::ExternalCondition {
@@ -393,7 +427,7 @@ fn connection(library: &TypeSignatureLibrary, failure: &ConnectionFailure) -> Va
     let target = failure.destination.type_ref.definition_name.as_ref();
     let source_format = format_type(library, source);
     let target_format = format_type(library, target);
-    json!({"kind":"ConnectionFailure","source_type_id":source,"target_type_id":target,"source_type":source_format["type"],"source_format":source_format["format"],"target_type":target_format["type"],"target_format":target_format["format"],"counterexample":format!("{:?}",failure.counterexample.value),"destination_failure":format!("{:?}",failure.counterexample.destination_failure.condition)})
+    json!({"kind":"ConnectionFailure","source_type_id":source,"target_type_id":target,"source_type":source_format.get("type"),"source_format":source_format.get("format"),"target_type":target_format.get("type"),"target_format":target_format.get("format"),"counterexample":format!("{:?}",failure.counterexample.value),"destination_failure":format!("{:?}",failure.counterexample.destination_failure.condition)})
 }
 
 fn collect_rejected_connections(
@@ -488,19 +522,29 @@ impl PreparedLibrary {
                 .as_bytes(),
             "base signature basis",
         )?;
-        let nodes_by_id = encoded["nodes"]
-            .as_array()
+        let nodes_by_id = encoded
+            .get("nodes")
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .enumerate()
-            .filter_map(|(idx, node)| node["id"].as_str().map(|id| (id.to_owned(), idx)))
+            .filter_map(|(idx, node)| {
+                node.get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| (id.to_owned(), idx))
+            })
             .collect();
-        let defs_by_id = encoded["definitions"]
-            .as_array()
+        let defs_by_id = encoded
+            .get("definitions")
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .enumerate()
-            .filter_map(|(idx, def)| def["id"].as_str().map(|id| (id.to_owned(), idx)))
+            .filter_map(|(idx, def)| {
+                def.get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| (id.to_owned(), idx))
+            })
             .collect();
         Ok(Self {
             encoded,
@@ -513,15 +557,21 @@ impl PreparedLibrary {
     }
 
     pub fn node(&self, id: &str) -> Option<&Value> {
-        self.nodes_by_id
-            .get(id)
-            .and_then(|&idx| self.encoded["nodes"].as_array()?.get(idx))
+        self.nodes_by_id.get(id).and_then(|&idx| {
+            self.encoded
+                .get("nodes")
+                .and_then(Value::as_array)?
+                .get(idx)
+        })
     }
 
     pub fn definition(&self, id: &str) -> Option<&Value> {
-        self.defs_by_id
-            .get(id)
-            .and_then(|&idx| self.encoded["definitions"].as_array()?.get(idx))
+        self.defs_by_id.get(id).and_then(|&idx| {
+            self.encoded
+                .get("definitions")
+                .and_then(Value::as_array)?
+                .get(idx)
+        })
     }
 }
 
@@ -549,15 +599,17 @@ fn check_contracts(
     prepared_lib: &PreparedLibrary,
     problem: &Value,
 ) -> Result<()> {
-    let functions = problem["signatures"]
+    let functions = field(problem, "problem", "signatures")?
         .as_array()
         .ok_or_else(|| missing("signatures", "function signatures"))?;
     for function in functions {
-        if function["form"]["tag"] != "Operation" {
+        let form = function.get("form").unwrap_or(&Value::Null);
+        if form.get("tag").and_then(Value::as_str) != Some("Operation") {
             continue;
         }
-        let id = function["form"]["value"]
-            .as_str()
+        let id = form
+            .get("value")
+            .and_then(Value::as_str)
             .ok_or_else(|| missing("form", "operation DefinitionId"))?;
         let definition = library
             .definitions
@@ -567,22 +619,28 @@ fn check_contracts(
         let SignatureDefinitionShape::Operation(base) = &definition.shape else {
             return Err(failed("operation definition shape"));
         };
-        let inputs = function["inputs"]
-            .as_array()
+        let inputs = function
+            .get("inputs")
+            .and_then(Value::as_array)
             .ok_or_else(|| missing(id, "operation inputs"))?
             .iter()
-            .map(|p| json!({"id":p["id"],"contract":p["contract"]}))
+            .map(|p| json!({"id":p.get("id"),"contract":p.get("contract")}))
             .collect::<Vec<_>>();
-        let mut outcomes = function["outcomes"]
-            .as_array()
+        let mut outcomes = function
+            .get("outcomes")
+            .and_then(Value::as_array)
             .ok_or_else(|| missing(id, "cause-aware outcomes"))?
             .clone();
         for outcome in &mut outcomes {
-            for port in outcome["value_ports"]
-                .as_array_mut()
+            for port in outcome
+                .get_mut("value_ports")
+                .and_then(Value::as_array_mut)
                 .ok_or_else(|| missing(id, "outcome ports"))?
             {
-                if port["resource_production"] != Value::Null {
+                if port
+                    .get("resource_production")
+                    .is_some_and(|value| *value != Value::Null)
+                {
                     return Err(failed("unassociated operation value port"));
                 }
                 port.as_object_mut()
@@ -591,11 +649,11 @@ fn check_contracts(
             }
         }
         let candidate_shape = json!({"tag":"Operation","value":{
-            "effect":function["effect"],"inputs":inputs,"outcomes":outcomes
+            "effect":function.get("effect"),"inputs":inputs,"outcomes":outcomes
         }});
         if prepared_lib
             .definition(id)
-            .is_some_and(|encoded_def| encoded_def["shape"] == candidate_shape)
+            .is_some_and(|encoded_def| encoded_def.get("shape") == Some(&candidate_shape))
         {
             if !operation_extension_valid(base, base, library) {
                 return Err(failed(
@@ -605,11 +663,19 @@ fn check_contracts(
             continue;
         }
         let mut supplied_library = prepared_lib.encoded.clone();
-        let supplied_definition = supplied_library["definitions"]
-            .as_array_mut()
-            .and_then(|definitions| definitions.iter_mut().find(|value| value["id"] == id))
+        let supplied_definition = supplied_library
+            .get_mut("definitions")
+            .and_then(Value::as_array_mut)
+            .and_then(|definitions| {
+                definitions
+                    .iter_mut()
+                    .find(|value| value.get("id").and_then(Value::as_str) == Some(id))
+            })
             .ok_or_else(|| missing(id, "encoded operation definition"))?;
-        supplied_definition["shape"] = candidate_shape;
+        supplied_definition
+            .as_object_mut()
+            .ok_or_else(|| missing(id, "encoded operation definition object"))?
+            .insert("shape".into(), candidate_shape);
         let supplied =
             wire::decode_type_signatures(&supplied_library.to_string()).map_err(failed)?;
         let Some(DefinitionInput {
@@ -646,19 +712,26 @@ fn evaluate_with(
     check_contracts(library, prepared_lib, &problem)?;
     let graph = &prepared_lib.graph;
     let graph_digest = &prepared_lib.graph_digest;
-    let native = wire::decode_signature_problem(library, &problem).map_err(failed)?;
+    let problem_json =
+        necoherence::exact_json::parse_json_text(&problem.to_string()).map_err(failed)?;
+    let native = wire::decode_signature_problem(library, &problem_json).map_err(failed)?;
     let mut causes = Vec::new();
     let mut cause_bindings = Vec::new();
     for (index, function) in native.signatures.iter().enumerate() {
-        let outcomes = problem["signatures"][index]["outcomes"]
-            .as_array()
+        let outcomes = problem
+            .get("signatures")
+            .and_then(Value::as_array)
+            .and_then(|signatures| signatures.get(index))
+            .and_then(|signature| signature.get("outcomes"))
+            .and_then(Value::as_array)
             .ok_or_else(|| missing("outcomes", "cause-aware outcomes"))?
             .iter()
             .map(|outcome| {
-                let id = outcome["id"]
-                    .as_str()
+                let id = outcome
+                    .get("id")
+                    .and_then(Value::as_str)
                     .ok_or_else(|| missing("id", "outcome identity"))?;
-                let parsed = cause(&outcome["cause"])?;
+                let parsed = cause(outcome.get("cause").unwrap_or(&Value::Null))?;
                 cause_bindings.push(wire::CauseBinding {
                     function: function.reference.clone(),
                     outcome: c::OutcomeId(id.to_owned()),
@@ -680,18 +753,25 @@ fn evaluate_with(
     let connection = |failure: &ConnectionFailure| {
         let mut result = connection(library, failure);
         if let Some(declaration) = declaration {
-            result["source"] = json!(failure.value.as_ref().and_then(|value| declaration
-                .supplies
-                .iter()
-                .find(|(_, s)| s.matches(value))
-                .map(|(name, _)| name)));
-            result["target"] =
-                json!(declaration
-                    .types
-                    .iter()
-                    .find(|(_, id)| id.as_str()
-                        == failure.destination.type_ref.definition_name.as_ref())
-                    .map(|(name, _)| name));
+            if let Some(object) = result.as_object_mut() {
+                object.insert(
+                    "source".into(),
+                    json!(failure.value.as_ref().and_then(|value| declaration
+                        .supplies
+                        .iter()
+                        .find(|(_, s)| s.matches(value))
+                        .map(|(name, _)| name))),
+                );
+                object.insert(
+                    "target".into(),
+                    json!(declaration
+                        .types
+                        .iter()
+                        .find(|(_, id)| id.as_str()
+                            == failure.destination.type_ref.definition_name.as_ref())
+                        .map(|(name, _)| name)),
+                );
+            }
         }
         result
     };
@@ -721,11 +801,22 @@ fn evaluate_with(
                 SelectionEvidence::Unique { closure, .. } => Some(closure.nodes.len()),
                 SelectionEvidence::AnyFeasible => None,
             };
+            let composition_value: Value = input::parse(
+                necoherence::semantic_codegen_runtime::encode_json(&composition)
+                    .map_err(failed)?
+                    .as_bytes(),
+                "composition",
+            )?;
             let plan_sha256 = input::digest(
-                &crate::signature_exchange::canonical_bytes(&composition["derivation"]["plan"]),
+                &crate::signature_exchange::canonical_bytes(
+                    composition_value
+                        .get("derivation")
+                        .and_then(|derivation| derivation.get("plan"))
+                        .unwrap_or(&Value::Null),
+                ),
                 false,
             );
-            json!({"admission":"accepted","classification":"Solved","connection_failures":[],"witness":{"kind":"checked_composition","plan_sha256":plan_sha256,"initial_membership":checked.witness().initial_membership.len(),"resource_traces":checked.witness().resource_traces.len(),"selection_states":states},"composition":composition,"basis":input::parse::<Value>(wire::encode_signature_basis(&basis).map_err(failed)?.as_bytes(),"composition basis")?,"expected_basis":input::parse::<Value>(wire::encode_expected_signature_basis(&expected_basis).map_err(failed)?.as_bytes(),"expected composition basis")?})
+            json!({"admission":"accepted","classification":"Solved","connection_failures":[],"witness":{"kind":"checked_composition","plan_sha256":plan_sha256,"initial_membership":checked.witness().initial_membership.len(),"resource_traces":checked.witness().resource_traces.len(),"selection_states":states},"composition":composition_value,"basis":input::parse::<Value>(wire::encode_signature_basis(&basis).map_err(failed)?.as_bytes(),"composition basis")?,"expected_basis":input::parse::<Value>(wire::encode_expected_signature_basis(&expected_basis).map_err(failed)?.as_bytes(),"expected composition basis")?})
         }
         CompositionDecision::Unreachable(checked) => {
             let witness = checked.witness();
@@ -793,8 +884,10 @@ fn evaluate_with(
             json!({"admission":"accepted","classification":"Ambiguous","connection_failures":[],"witness":{"candidate_count":candidates.len(),"canonical_plan_count":canonical_plans.len(),"plan_sha256":plan_digests}})
         }
     };
-    result["problem"] = problem;
-    result["remote_success"] = json!("not_asserted");
+    if let Some(object) = result.as_object_mut() {
+        object.insert("problem".into(), problem);
+        object.insert("remote_success".into(), json!("not_asserted"));
+    }
     Ok((result, admitted_pair))
 }
 
@@ -821,15 +914,15 @@ pub fn solve(product: &ProductSignature, declaration_path: &Path) -> Result<Valu
         let composition =
             composition(&product.signature_library, &declaration, problem, &revision)?;
         let mapping = json!({
-            "signatures": composition["signatures"].as_array().map(Vec::len),
-            "sites": composition["invocation_domain"]["sites"].as_array().map(Vec::len),
+            "signatures": composition.get("signatures").and_then(Value::as_array).map(Vec::len),
+            "sites": composition.get("invocation_domain").and_then(|domain| domain.get("sites")).and_then(Value::as_array).map(Vec::len),
             "initials": problem.initials,
             "bindings": problem.bindings,
             "projections": declaration.projections.len(),
             "constructions": declaration.constructions.len(),
-            "failure_embeddings": composition["goal"]["failures"].as_array().map(Vec::len),
+            "failure_embeddings": composition.get("goal").and_then(|goal| goal.get("failures")).and_then(Value::as_array).map(Vec::len),
             "selection_policy": problem.selection_policy,
-            "max_expanded_states": composition["bounds"]["max_expanded_states"],
+            "max_expanded_states": composition.get("bounds").and_then(|bounds| bounds.get("max_expanded_states")),
             "problem_input_sha256": input::digest(&crate::signature_exchange::canonical_bytes(&composition), false)
         });
         let (mut result, _) = evaluate_with(
@@ -838,7 +931,9 @@ pub fn solve(product: &ProductSignature, declaration_path: &Path) -> Result<Valu
             composition,
             Some(&declaration),
         )?;
-        result["mapping"] = mapping;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("mapping".into(), mapping);
+        }
         observed.insert(problem.identity.clone(), result);
     }
     Ok(
@@ -913,7 +1008,8 @@ mod tests {
         let result = evaluate_problem(&library, problem.clone()).unwrap();
         assert_eq!(result["classification"], "Solved");
         assert_eq!(result["admission"], "accepted");
-        let composition = result["composition"].clone();
+        let composition =
+            necoherence::exact_json::parse_json_text(&result["composition"].to_string()).unwrap();
         let entrypoints = vec![];
         let basis = admission::signature_basis(&library, Some(&composition), &entrypoints).unwrap();
         let saved = wire::decode_signature_basis(&result["basis"].to_string()).unwrap();
@@ -931,7 +1027,9 @@ mod tests {
         other_problem["bounds"]["max_expanded_states"] = json!("17");
         let other_result = evaluate_problem(&library, other_problem).unwrap();
         assert_eq!(other_result["classification"], "Solved");
-        let different = other_result["composition"].clone();
+        let different =
+            necoherence::exact_json::parse_json_text(&other_result["composition"].to_string())
+                .unwrap();
         let other_basis =
             admission::signature_basis(&library, Some(&different), &entrypoints).unwrap();
         assert_ne!(basis.problem_sha256, other_basis.problem_sha256);
@@ -940,5 +1038,27 @@ mod tests {
         let other_expected = ExpectedSignatureBasis::of_input(&other);
         admission::admit_signature_generation(&other_expected, other.clone()).unwrap();
         assert!(admission::admit_signature_generation(&expected, other).is_err());
+    }
+
+    #[test]
+    fn generator_index_failure_names_condition() {
+        use std::error::Error;
+
+        let schema_failure = definition_schema(
+            &json!({"id": "com.example.contracts"}),
+            "com.example.contracts",
+        )
+        .unwrap_err();
+        assert!(matches!(schema_failure.condition, Condition::MissingField));
+        assert_eq!(schema_failure.expected, "shape");
+        assert!(schema_failure.source().is_none());
+        assert!(schema_failure.to_string().contains("MissingField"));
+
+        let (library, mut problem) = fixture();
+        problem.as_object_mut().unwrap().remove("signatures");
+        let failure = evaluate_problem(&library, problem).unwrap_err();
+        assert!(matches!(failure.condition, Condition::MissingField));
+        assert_eq!(failure.expected, "signatures");
+        assert!(failure.source().is_none());
     }
 }

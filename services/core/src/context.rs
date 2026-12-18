@@ -153,22 +153,40 @@ pub struct SessionPair {
 
 #[derive(Debug)]
 pub struct ServerFailure {
-    pub condition: &'static str,
-    pub subject: Option<String>,
-    pub source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    operation: &'static str,
+    condition: &'static str,
+    subject: Option<String>,
+    operand_path: Box<[String]>,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    witness: Option<String>,
 }
 
 impl ServerFailure {
-    pub fn new(condition: &'static str) -> Self {
+    pub fn new(operation: &'static str, condition: &'static str) -> Self {
         Self {
+            operation,
             condition,
             subject: None,
+            operand_path: Box::new([]),
             source: None,
+            witness: None,
         }
     }
 
     pub fn with_subject(mut self, subject: impl Into<String>) -> Self {
         self.subject = Some(subject.into());
+        self
+    }
+
+    pub fn with_operand_path(
+        mut self,
+        operand_path: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.operand_path = operand_path
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         self
     }
 
@@ -179,13 +197,41 @@ impl ServerFailure {
         self.source = Some(source.into());
         self
     }
+
+    pub fn with_witness(mut self, witness: impl Into<String>) -> Self {
+        self.witness = Some(witness.into());
+        self
+    }
+
+    pub fn operation(&self) -> &'static str {
+        self.operation
+    }
+
+    pub fn condition(&self) -> &'static str {
+        self.condition
+    }
+
+    pub fn subject(&self) -> Option<&str> {
+        self.subject.as_deref()
+    }
+
+    pub fn operand_path(&self) -> &[String] {
+        &self.operand_path
+    }
+
+    pub fn witness(&self) -> Option<&str> {
+        self.witness.as_deref()
+    }
 }
 
 impl std::fmt::Display for ServerFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.condition)?;
+        write!(f, "{}: {}", self.operation, self.condition)?;
         if let Some(subject) = &self.subject {
             write!(f, ": {subject}")?;
+        }
+        if let Some(witness) = &self.witness {
+            write!(f, " ({witness})")?;
         }
         if let Some(source) = &self.source {
             write!(f, ": {source}")?;
@@ -200,6 +246,32 @@ impl std::error::Error for ServerFailure {
     }
 }
 
+/// 招待コードの拒否理由と対象。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteCodeRejection {
+    Missing { did: String },
+    NotFound { code: String },
+    Disabled { code: String },
+    Exhausted { code: String },
+}
+
+impl InviteCodeRejection {
+    pub fn client_message(&self) -> &'static str {
+        match self {
+            Self::Missing { .. } => "invite code is required",
+            Self::NotFound { .. } => "invite code not found",
+            Self::Disabled { .. } => "invite code is disabled",
+            Self::Exhausted { .. } => "invite code has no remaining uses",
+        }
+    }
+}
+
+impl core::fmt::Display for InviteCodeRejection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.client_message())
+    }
+}
+
 /// `PdsContext` trait のエラー。`xrpc::XrpcErrorResponse` への変換は
 /// consumer 側の責務 (xrpc 依存をこの crate に持たせないため)。
 #[derive(Debug)]
@@ -208,12 +280,14 @@ pub enum PdsContextError {
     NotFound,
     /// 認証はあるが操作権限がない。
     Forbidden,
+    ForbiddenWithSource(ServerFailure),
     /// 認証情報が不正、または未提供。
     Unauthorized,
+    UnauthorizedWithSource(ServerFailure),
     /// 入力 JSON / パラメータが lexicon に違反、または validation 失敗。
     InvalidRequest(ServerFailure),
     /// 招待コードが未指定・不存在・無効化済み・使用回数枯渇のいずれか。
-    InvalidInviteCode(String),
+    InvalidInviteCode(InviteCodeRejection),
     /// 一時的な障害 (DB / 外部サービス)。retry 可能性あり。
     Unavailable(ServerFailure),
     /// 内部不変条件違反。retry しても直らない。
@@ -225,7 +299,9 @@ impl core::fmt::Display for PdsContextError {
         match self {
             Self::NotFound => write!(f, "not found"),
             Self::Forbidden => write!(f, "forbidden"),
+            Self::ForbiddenWithSource(msg) => write!(f, "forbidden: {msg}"),
             Self::Unauthorized => write!(f, "unauthorized"),
+            Self::UnauthorizedWithSource(msg) => write!(f, "unauthorized: {msg}"),
             Self::InvalidRequest(msg) => write!(f, "invalid request: {msg}"),
             Self::InvalidInviteCode(msg) => write!(f, "{msg}"),
             Self::Unavailable(msg) => write!(f, "service unavailable: {msg}"),
@@ -237,7 +313,9 @@ impl core::fmt::Display for PdsContextError {
 impl std::error::Error for PdsContextError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::InvalidRequest(failure)
+            Self::ForbiddenWithSource(failure)
+            | Self::UnauthorizedWithSource(failure)
+            | Self::InvalidRequest(failure)
             | Self::Unavailable(failure)
             | Self::Internal(failure) => Some(failure),
             _ => None,
@@ -324,6 +402,7 @@ pub trait PdsContext: Send + Sync {
     /// ローカル PDS が保持する repository DID を列挙する。
     fn list_repository_dids(&self) -> Result<Vec<Did>, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "list_repository_dids",
             "repository enumeration is unavailable",
         )))
     }
@@ -336,6 +415,7 @@ pub trait PdsContext: Send + Sync {
         _cursor: Option<&str>,
     ) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "list_notifications",
             "notification listing is unavailable",
         )))
     }
@@ -359,6 +439,7 @@ pub trait PdsContext: Send + Sync {
         _params: CreateAccountParams<'_>,
     ) -> Result<CreateAccountOpOutput, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "create_account_op",
             "replaced by synth chain",
         )))
     }
@@ -369,6 +450,7 @@ pub trait PdsContext: Send + Sync {
         _identifier: SessionIdentifier<'_>,
     ) -> Result<SessionPair, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "issue_session_pair_typed",
             "replaced by synth chain",
         )))
     }
@@ -379,18 +461,21 @@ pub trait PdsContext: Send + Sync {
         _refresh_token: &str,
     ) -> Result<SessionPair, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "refresh_session_pair",
             "replaced by synth chain",
         )))
     }
 
     fn delete_session(&mut self, _refresh_token: &str) -> Result<(), PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "delete_session",
             "replaced by synth chain",
         )))
     }
 
     fn get_session(&self, _access_token: &str) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "get_session",
             "replaced by synth chain",
         )))
     }
@@ -398,6 +483,7 @@ pub trait PdsContext: Send + Sync {
     /// `validate_handle` bridge。
     fn validate_handle(&mut self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "validate_handle",
             "not implemented",
         )))
     }
@@ -405,6 +491,7 @@ pub trait PdsContext: Send + Sync {
     /// `check_handle_uniqueness` bridge。
     fn check_handle_uniqueness(&mut self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "check_handle_uniqueness",
             "not implemented",
         )))
     }
@@ -412,6 +499,7 @@ pub trait PdsContext: Send + Sync {
     /// `generate_did` bridge。
     fn generate_did(&mut self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "generate_did",
             "not implemented",
         )))
     }
@@ -419,6 +507,7 @@ pub trait PdsContext: Send + Sync {
     /// `hash` bridge。
     fn hash(&mut self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "hash",
             "not implemented",
         )))
     }
@@ -426,6 +515,7 @@ pub trait PdsContext: Send + Sync {
     /// `create_account` bridge。
     fn create_account(&mut self, _input: &JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "create_account",
             "not implemented",
         )))
     }
@@ -433,18 +523,18 @@ pub trait PdsContext: Send + Sync {
     /// `store_account` bridge。
     fn store_account(&mut self, _input: &JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "store_account",
             "not implemented",
         )))
     }
 
-    /// 招待コードの事前検証を行う。既定実装は常に許可する。
-    fn verify_invite_code(&self, _code: Option<&str>) -> Result<(), PdsContextError> {
-        Ok(())
-    }
+    /// 招待コードの事前検証を行う。
+    fn verify_invite_code(&self, code: Option<&str>) -> Result<(), PdsContextError>;
 
     /// `validate_credentials` bridge。
     fn validate_credentials(&mut self, _input: &JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "validate_credentials",
             "not implemented",
         )))
     }
@@ -452,6 +542,7 @@ pub trait PdsContext: Send + Sync {
     /// `get_session_info` bridge。query (read-only) のため `&self`。
     fn get_session_info(&self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "get_session_info",
             "not implemented",
         )))
     }
@@ -459,6 +550,7 @@ pub trait PdsContext: Send + Sync {
     /// `issue_session_pair` bridge。
     fn issue_session_pair(&mut self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "issue_session_pair",
             "not implemented",
         )))
     }
@@ -469,6 +561,7 @@ pub trait PdsContext: Send + Sync {
         _input: &JsonValue,
     ) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "issue_session_pair_for_did",
             "not implemented",
         )))
     }
@@ -479,6 +572,7 @@ pub trait PdsContext: Send + Sync {
         _input: &JsonValue,
     ) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "delete_sessions_for_did",
             "not implemented",
         )))
     }
@@ -489,6 +583,7 @@ pub trait PdsContext: Send + Sync {
         _input: &JsonValue,
     ) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "get_session_account_json",
             "not implemented",
         )))
     }
@@ -496,6 +591,7 @@ pub trait PdsContext: Send + Sync {
     /// `get_account` bridge。
     fn get_account(&mut self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "get_account",
             "not implemented",
         )))
     }
@@ -506,6 +602,7 @@ pub trait PdsContext: Send + Sync {
     /// `describe_server` bridge。query (read-only) のため `&self` で受ける。
     fn describe_server(&self, _input: &JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "describe_server",
             "not implemented",
         )))
     }
@@ -528,6 +625,7 @@ pub trait PdsContext: Send + Sync {
     /// `resolve_handle` bridge。query (read-only) のため `&self`。
     fn resolve_handle(&self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "resolve_handle",
             "not implemented",
         )))
     }
@@ -535,6 +633,7 @@ pub trait PdsContext: Send + Sync {
     /// `get_blob` bridge。query (read-only) のため `&self`。
     fn get_blob(&self, _input: &JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "get_blob",
             "not implemented",
         )))
     }
@@ -542,6 +641,7 @@ pub trait PdsContext: Send + Sync {
     /// `get_repo` bridge。query (read-only) のため `&self`。
     fn get_repo(&self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "get_repo",
             "not implemented",
         )))
     }
@@ -549,6 +649,7 @@ pub trait PdsContext: Send + Sync {
     /// `upload_blob` bridge。
     fn upload_blob(&mut self, _input: JsonValue) -> Result<JsonValue, PdsContextError> {
         Err(PdsContextError::Internal(ServerFailure::new(
+            "upload_blob",
             "not implemented",
         )))
     }
@@ -630,7 +731,9 @@ mod tests {
             _validate_mode: ValidateMode,
             _validator: Option<&dyn RecordSchemaValidator>,
         ) -> Result<CreateRecordOutput, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn get_record(
@@ -639,7 +742,9 @@ mod tests {
             _collection: &str,
             _rkey: &str,
         ) -> Result<JsonValue, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn put_record(
@@ -651,7 +756,9 @@ mod tests {
             _validate_mode: ValidateMode,
             _validator: Option<&dyn RecordSchemaValidator>,
         ) -> Result<CreateRecordOutput, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn delete_record(
@@ -660,7 +767,9 @@ mod tests {
             _collection: &str,
             _rkey: &str,
         ) -> Result<(), PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn list_records(
@@ -671,7 +780,9 @@ mod tests {
             _cursor: Option<&str>,
             _reverse: bool,
         ) -> Result<JsonValue, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn upload_blob_typed(
@@ -679,48 +790,66 @@ mod tests {
             _data: &[u8],
             _mime: &str,
         ) -> Result<UploadBlobOutput, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn get_blob_typed(&self, _cid: &Cid) -> Result<Vec<u8>, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn resolve_handle_typed(&self, _handle: &Handle) -> Result<Did, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn create_account_op(
             &mut self,
             _params: CreateAccountParams<'_>,
         ) -> Result<CreateAccountOpOutput, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn issue_session_pair_typed(
             &mut self,
             _identifier: SessionIdentifier<'_>,
         ) -> Result<SessionPair, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn refresh_session_pair(
             &mut self,
             _refresh_token: &str,
         ) -> Result<SessionPair, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn delete_session(&mut self, _refresh_token: &str) -> Result<(), PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn get_session(&self, _access_token: &str) -> Result<JsonValue, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn describe_repo_typed(&self, _repo: &str) -> Result<JsonValue, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
         }
 
         fn apply_writes_typed(
@@ -738,7 +867,13 @@ mod tests {
         }
 
         fn get_repo_typed(&self, _did: &Did) -> Result<Vec<u8>, PdsContextError> {
-            Err(PdsContextError::Internal(ServerFailure::new("stub")))
+            Err(PdsContextError::Internal(ServerFailure::new(
+                "stub", "stub",
+            )))
+        }
+
+        fn verify_invite_code(&self, _code: Option<&str>) -> Result<(), PdsContextError> {
+            Ok(())
         }
 
         fn extension(&self, _type_id: TypeId) -> Option<&(dyn Any + Send + Sync)> {
@@ -755,49 +890,69 @@ mod tests {
         let mut ctx = DummyContext;
 
         assert!(
-            matches!(ctx.validate_handle(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
+            matches!(ctx.validate_handle(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
         );
         assert!(matches!(
-            ctx.check_handle_uniqueness(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
+            ctx.check_handle_uniqueness(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
         assert!(
-            matches!(ctx.generate_did(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
-        );
-        assert!(
-            matches!(ctx.hash(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
+            matches!(ctx.generate_did(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
         );
         assert!(
-            matches!(ctx.create_account(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
+            matches!(ctx.hash(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
         );
         assert!(
-            matches!(ctx.store_account(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
+            matches!(ctx.create_account(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
         );
         assert!(
-            matches!(ctx.validate_credentials(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
+            matches!(ctx.store_account(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
         );
         assert!(
-            matches!(ctx.get_session_info(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
+            matches!(ctx.validate_credentials(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
         );
-        assert!(matches!(
-            PdsContext::issue_session_pair(&mut ctx, JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
-        assert!(matches!(
-            ctx.issue_session_pair_for_did(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
-        assert!(matches!(
-            ctx.delete_sessions_for_did(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
-        assert!(matches!(
-            ctx.get_session_account_json(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
         assert!(
-            matches!(ctx.get_account(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
+            matches!(ctx.get_session_info(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
         );
         assert!(matches!(
-            PdsContext::describe_server(&ctx, &JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
+            PdsContext::issue_session_pair(&mut ctx, JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
         assert!(matches!(
-            PdsContext::resolve_handle(&ctx, JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
+            ctx.issue_session_pair_for_did(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
         assert!(matches!(
-            PdsContext::get_blob(&ctx, &JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
+            ctx.delete_sessions_for_did(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
         assert!(matches!(
-            PdsContext::get_repo(&ctx, JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented"));
+            ctx.get_session_account_json(&JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
         assert!(
-            matches!(PdsContext::upload_blob(&mut ctx, JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition == "not implemented")
+            matches!(ctx.get_account(JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
         );
+        assert!(matches!(
+            PdsContext::describe_server(&ctx, &JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
+        assert!(matches!(
+            PdsContext::resolve_handle(&ctx, JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
+        assert!(matches!(
+            PdsContext::get_blob(&ctx, &JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
+        assert!(matches!(
+            PdsContext::get_repo(&ctx, JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented"));
+        assert!(
+            matches!(PdsContext::upload_blob(&mut ctx, JsonValue::Null), Err(PdsContextError::Internal(failure)) if failure.condition() == "not implemented")
+        );
+    }
+
+    #[test]
+    fn server_failure_keeps_io_source() {
+        use std::error::Error;
+        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing file");
+        let failure = ServerFailure::new("read_blob", "blob missing")
+            .with_subject("bafy123")
+            .with_source(io_err);
+        assert_eq!(failure.operation(), "read_blob");
+        assert_eq!(failure.condition(), "blob missing");
+        assert_eq!(failure.subject(), Some("bafy123"));
+        let source = failure
+            .source()
+            .and_then(|err| err.downcast_ref::<std::io::Error>())
+            .expect("std::io::Error source");
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        let rendered = failure.to_string();
+        assert!(rendered.contains("read_blob"));
+        assert!(rendered.contains("blob missing"));
     }
 }

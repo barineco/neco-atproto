@@ -64,6 +64,16 @@ impl Runtime {
     fn failure(kind: OAuthFailureKind) -> OAuthFailure {
         OAuthFailure::new(OAuthOperation::Decode, OAuthStage::Runtime, kind)
     }
+    fn failure_with_source(
+        kind: OAuthFailureKind,
+        field: &'static str,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> OAuthFailure {
+        let mut f = Self::failure(kind);
+        f.cause.field = Some(field);
+        f.cause.source = Some(Arc::new(source));
+        f
+    }
     pub fn monotonic(&mut self) -> Result<Duration, OAuthFailure> {
         #[cfg(test)]
         if let Some(f) = &mut self.finite {
@@ -85,7 +95,7 @@ impl Runtime {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
-            .map_err(|_| Self::failure(OAuthFailureKind::Clock))
+            .map_err(|cause| Self::failure_with_source(OAuthFailureKind::Clock, "utc", cause))
     }
     pub fn random(&mut self, n: usize) -> Result<Vec<u8>, OAuthFailure> {
         #[cfg(test)]
@@ -97,9 +107,10 @@ impl Runtime {
                 .ok_or_else(|| Self::failure(OAuthFailureKind::Entropy));
         }
         let mut b = vec![0; n];
-        SystemRandom::new()
-            .fill(&mut b)
-            .map_err(|_| Self::failure(OAuthFailureKind::Entropy))?;
+        if let Err(err) = SystemRandom::new().fill(&mut b) {
+            let _err = err;
+            return Err(Self::failure(OAuthFailureKind::Entropy));
+        }
         Ok(b)
     }
     pub fn identity(&mut self) -> Result<OAuthDispatchId, OAuthFailure> {
@@ -123,22 +134,48 @@ impl Runtime {
             Self::restore_key(&bytes)?;
             return Ok(bytes);
         }
-        EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
-            .map(|d| d.as_ref().to_vec())
-            .map_err(|_| Self::failure(OAuthFailureKind::Entropy))
+        match EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new()) {
+            Ok(d) => Ok(d.as_ref().to_vec()),
+            Err(err) => {
+                let _err = err;
+                Err(Self::failure(OAuthFailureKind::Entropy))
+            }
+        }
     }
     pub fn restore_key(bytes: &[u8]) -> Result<EcdsaKeyPair, OAuthFailure> {
-        EcdsaKeyPair::from_pkcs8(
+        match EcdsaKeyPair::from_pkcs8(
             &ECDSA_P256_SHA256_FIXED_SIGNING,
             bytes,
             &SystemRandom::new(),
-        )
-        .map_err(|_| Self::failure(OAuthFailureKind::Crypto))
+        ) {
+            Ok(pair) => Ok(pair),
+            Err(err) => {
+                let _err = err;
+                Err(Self::failure(OAuthFailureKind::Crypto))
+            }
+        }
     }
-    pub fn sign(&mut self, key: &EcdsaKeyPair, input: &[u8]) -> Result<Vec<u8>, OAuthFailure> {
-        key.sign(&SystemRandom::new(), input)
-            .map(|s| s.as_ref().to_vec())
-            .map_err(|_| Self::failure(OAuthFailureKind::Crypto))
+    pub fn sign(
+        &mut self,
+        key: &EcdsaKeyPair,
+        input: &[u8],
+    ) -> Result<neco_atproto_identity::EcdsaSignature, OAuthFailure> {
+        let sig = match key.sign(&SystemRandom::new(), input) {
+            Ok(sig) => sig,
+            Err(err) => {
+                let _err = err;
+                return Err(Self::failure(OAuthFailureKind::Crypto));
+            }
+        };
+        neco_atproto_identity::EcdsaSignature::from_bytes(sig.as_ref()).map_err(|cause| {
+            let mut failure = OAuthFailure::new(
+                OAuthOperation::Decode,
+                OAuthStage::Crypto,
+                OAuthFailureKind::Crypto,
+            );
+            failure.cause.source = Some(Arc::new(cause));
+            failure
+        })
     }
     pub fn enter(
         &mut self,

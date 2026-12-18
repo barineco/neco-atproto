@@ -11,7 +11,7 @@ use std::{
 
 fn main() -> ExitCode {
     let result = arguments()
-        .map_err(CliFailure::from)
+        .map_err(CliFailure::Usage)
         .and_then(|arguments| run(&arguments))
         .and_then(|text| output::stdout(&text));
     match result {
@@ -32,12 +32,14 @@ fn main() -> ExitCode {
 fn arguments() -> Result<Vec<String>, UsageFailure> {
     let mut arguments = Vec::new();
     for (position, argument) in std::env::args_os().enumerate().skip(1) {
-        let argument = argument.into_string().map_err(|argument| UsageFailure {
-            command: arguments.first().cloned().unwrap_or_else(|| "help".into()),
-            detail: format!(
-                "argument {position} is not valid UTF-8: {}",
-                argument.to_string_lossy()
-            ),
+        let argument = argument.into_string().map_err(|argument| {
+            UsageFailure::new(
+                arguments.first().cloned().unwrap_or_else(|| "help".into()),
+                format!(
+                    "argument {position} is not valid UTF-8: {}",
+                    argument.to_string_lossy()
+                ),
+            )
         })?;
         arguments.push(argument);
     }

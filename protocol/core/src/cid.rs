@@ -9,20 +9,24 @@ impl Cid {
         let input = value.clone();
         (|| {
             if !value.starts_with('b') {
-                return Err(CidCondition::MissingMultibasePrefix);
+                return Err((CidCondition::MissingMultibasePrefix, None));
             }
             if value.len() < 2
                 || !value
                     .chars()
                     .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
             {
-                return Err(CidCondition::InvalidCharacter);
+                return Err((CidCondition::InvalidCharacter, None));
             }
             neco_cid::Cid::from_multibase(&value)
-                .map_err(|cause| CidCondition::InvalidCid(cause.to_string()))?;
+                .map_err(|cause| (CidCondition::InvalidCid(cause.to_string()), Some(cause)))?;
             Ok(Self(value))
         })()
-        .map_err(|condition| CidError { input, condition })
+        .map_err(|(condition, source)| CidError {
+            input,
+            condition,
+            source,
+        })
     }
 
     pub fn as_str(&self) -> &str {
@@ -42,6 +46,7 @@ pub enum CidCondition {
 pub struct CidError {
     input: String,
     condition: CidCondition,
+    source: Option<neco_cid::CidError>,
 }
 
 impl CidError {
@@ -65,4 +70,10 @@ impl std::fmt::Display for CidError {
     }
 }
 
-impl std::error::Error for CidError {}
+impl std::error::Error for CidError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}

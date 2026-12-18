@@ -173,7 +173,7 @@ impl TranslationPolicy {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         parse(bytes)?;
         let wire: PolicyWire = serde_json::from_slice(bytes)
-            .map_err(|e| failure("", Condition::InvalidPolicy, e.to_string()))?;
+            .map_err(|e| failure("", Condition::InvalidPolicy, e.to_string()).with_source(e))?;
         if wire.schema != "atproto-document-policy@1" {
             return Err(failure(
                 "/schema",
@@ -222,7 +222,7 @@ impl TranslationPolicy {
             schema: "atproto-document-policy@1".to_owned(),
             entries: self.entries.clone(),
         })
-        .map_err(|e| failure("", Condition::InvalidPolicy, e.to_string()))
+        .map_err(|e| failure("", Condition::InvalidPolicy, e.to_string()).with_source(e))
     }
     pub fn entries(&self) -> &[PolicyEntry] {
         &self.entries
@@ -423,18 +423,24 @@ fn validate_evidence(evidence: &PolicyEvidence, bytes: &[u8]) -> Result<()> {
             }
         }
         [tag, heading, lines, start, end] if tag == "section" && lines == "lines" => {
-            let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+            let text = std::str::from_utf8(bytes).map_err(|err| invalid().with_source(err))?;
             let source_lines: Vec<_> = text.lines().collect();
-            let start: usize = start.parse().map_err(|_| invalid())?;
-            let end: usize = end.parse().map_err(|_| invalid())?;
-            if start == 0
-                || end < start
-                || end > source_lines.len()
-                || !source_lines[..start].iter().any(|line| {
-                    line.starts_with('#')
-                        && line.trim_start_matches('#').trim().trim_matches('`') == heading
-                })
-            {
+            let start = start
+                .parse::<usize>()
+                .map_err(|err| invalid().with_source(err))?;
+            let end = end
+                .parse::<usize>()
+                .map_err(|err| invalid().with_source(err))?;
+            if start == 0 || end < start || end > source_lines.len() {
+                return Err(invalid());
+            }
+            let Some(prefix_lines) = source_lines.get(..start) else {
+                return Err(invalid());
+            };
+            if !prefix_lines.iter().any(|line| {
+                line.starts_with('#')
+                    && line.trim_start_matches('#').trim().trim_matches('`') == heading
+            }) {
                 return Err(invalid());
             }
         }
@@ -473,4 +479,27 @@ pub(crate) fn resolve_pointer<'a>(json: &'a ExactJson, pointer: &str) -> Option<
         return None;
     }
     Some(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_evidence, PolicyEvidence, PolicySource};
+    use crate::failure::Condition;
+    use std::error::Error;
+
+    #[test]
+    fn policy_evidence_failure_names_condition() {
+        let evidence = PolicyEvidence {
+            source: PolicySource {
+                repository: "example/repo".to_owned(),
+                revision: "rev1".to_owned(),
+                path: "doc.json".to_owned(),
+                content_digest: "0".repeat(64),
+            },
+            locator: vec!["pointer".to_owned(), "/missing".to_owned()],
+        };
+        let error = validate_evidence(&evidence, b"{}").unwrap_err();
+        assert!(error.source().is_none());
+        assert_eq!(error.condition, Condition::InvalidPolicy);
+    }
 }

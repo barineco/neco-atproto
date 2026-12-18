@@ -626,7 +626,7 @@ impl Builder<'_> {
                         leaf: SealedLeaf::Integer(IntegerSpec {
                             domain: None,
                             minimum: None,
-                            maximum: Some(num_bigint::BigInt::from(maximum)),
+                            maximum: Some(necoherence::Integer::from(maximum)),
                             const_value: None,
                             enum_values: None,
                             default_value: None,

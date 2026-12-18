@@ -2,7 +2,7 @@
 
 [English](README.md) | [プロジェクトの概要](../../README-ja.md)
 
-AT Protocol 向けのライブラリ専用 Rust SDK です。薄い HTTP クライアント入口と生成済み型・コーデックに加え、経路ポリシー検証付きクライアント、型付き操作ファサード、認可フロー、ライブ購読、および複数手順実行エンジンを備えています。対応環境は Rust 1.88 以降で、`necoherence` 0.4.0 を基盤としています。
+AT Protocol 向けのライブラリ専用 Rust SDK です。薄い HTTP クライアント入口と生成済み型・コーデックに加え、経路ポリシー検証付きクライアント、型付き操作ファサード、認可フロー、ライブ購読、および複数手順実行エンジンを備えています。対応環境は Rust 1.88 以降で、`necoherence` 0.5.0 を基盤としています。
 
 ## 導入
 
@@ -18,23 +18,34 @@ neco-atproto = "0.3"
 ```rust
 use neco_atproto::AtprotoClient;
 
-let client = AtprotoClient::new("https://bsky.social")?;
-let (authed, _session) = client.login("alice.bsky.social", "app-password")?;
-let profile = authed.get_profile("alice.bsky.social")?;
-let post = authed.create_post("Hello from neco-atproto", None)?;
+let mut client = AtprotoClient::new("https://bsky.social")?;
+let _session = client.login("alice.bsky.social", "app-password")?;
+let profile = client.get_profile("alice.bsky.social")?;
+let post = client.create_post("Hello from neco-atproto", None)?;
 ```
 
-任意の XRPC 操作には `call` を、複数手順の計画実行には `run_recipe` を使えます。セッションは不変値として扱い、`login` や `with_session` は認証済みの新しいクライアントを返します。
+任意の XRPC 操作には `call` を、複数手順の計画実行には `run_recipe` を使えます。クライアントは現在のセッション状態を保持し、更新操作は可変参照で状態を遷移させます。
+
+- `restore_session`: 保存済みセッションから新しいクライアントを生成
+- `with_bearer`: ベアラー資格情報で新しいクライアントを生成
+- `without_session`: 未認証の新しいクライアントを生成
+- `login`: 認証を実行して保持セッションを更新
+- `refresh_session_exchange`: 一回限りの更新交換でセッションを更新
+- `delete_session_exchange`: 一回限りの削除交換でセッションを消去
+- `run_recipe`: 複数手順を実行してセッションを更新
 
 ## 主なモジュール
 
 | モジュール | 役割 |
 |---|---|
-| `atproto_client` | 薄い HTTP クライアント入口 ( 不変セッション・汎用呼び出し・レシピ実行、クレートルートへ再エクスポート ) |
+| `atproto_client` | 薄い HTTP クライアント入口 ( セッション状態・汎用呼び出し・レシピ実行、クレートルートへ再エクスポート ) |
 | `client` | 経路ロール・認証方式を検証しながら XRPC 操作を実行する統一クライアント |
 | `sdk` | Lexicon 操作ファサードと動画アップロード関数 ( クレートルートへ再エクスポート ) |
 | `execution_policy` | 経路ロール・権限モード・プロキシ・保護ヘッダーの検査規則 |
 | `credentials` | ベアラーと DPoP 資格情報を保存形式で扱う `StoredSession` |
+| `refresh_exchange` | 一回限りのセッション更新・削除交換を行う状態機械 |
+| `http_url` | 検証済みの通信先 URL 型と解析エラー |
+| `json_failure` | 構文および文字復号のエラー型 |
 | `oauth` | 認可コードフロー ( PKCE・PAR・DPoP ) クライアント |
 | `subscription` | firehose 購読とカーソル順序検証クライアント |
 | `goals` | ゴール・レシピの静的型付き実行エンジン |
@@ -43,6 +54,7 @@ let post = authed.create_post("Hello from neco-atproto", None)?;
 | `wire`, `stream` | XRPC ワイヤー符号化と購読フレームの純粋復号 |
 | `car`, `drisl` | 上限付き CAR v1 と決定論的 CBOR の純粋復号 |
 | `permission` | 権限集合文書の受理・解釈・認可評価 |
+| `service_auth` | サービス間 JWT の解析、クレーム検証、DID 鍵解決、署名検証 |
 
 他四言語との機能対照は [docs/languages.md](../../docs/languages.md)、用語定義は [docs/terminology.md](../../docs/terminology.md) を参照してください。
 

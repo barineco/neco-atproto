@@ -31,7 +31,7 @@ jobs:
         run: cargo fmt --all --check
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: python3 -I verification/clippy_gate.py
 
       - name: cargo test
         run: cargo test --workspace

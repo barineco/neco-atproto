@@ -39,11 +39,12 @@ loop(Listener, Remaining, Acc) ->
     [ReqLine | HeaderLines] = Lines,
     [_Method, Path, _Proto] = binary:split(ReqLine, <<" ">>, [global]),
     Auth = find_auth(HeaderLines),
-    {Status, RespBody} = route(Path, Body),
+    {Status, ContentType, RespBody} = route(Path, Body, Auth),
     RespSize = integer_to_binary(byte_size(RespBody)),
     Response = <<
         "HTTP/1.1 ", Status/binary,
-        "\r\nContent-Type: application/json\r\nContent-Length: ", RespSize/binary,
+        "\r\nContent-Type: ", ContentType/binary,
+        "\r\nContent-Length: ", RespSize/binary,
         "\r\nConnection: close\r\n\r\n", RespBody/binary
     >>,
     gen_tcp:send(Socket, Response),
@@ -99,33 +100,183 @@ find_auth([Line | Rest]) ->
             find_auth(Rest)
     end.
 
-route(<<"/xrpc/com.atproto.server.createSession">>, Body) ->
-    case binary:match(Body, <<"bad-password">>) of
-        nomatch ->
-            {<<"200 OK">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"accessJwt\":\"access-tok\",\"refreshJwt\":\"refresh-tok\"}">>};
+route(<<"/xrpc/com.atproto.server.createSession">>, Body, _Auth) ->
+    case {binary:match(Body, <<"bad-password">>), binary:match(Body, <<"bad-ct">>)} of
+        {nomatch, nomatch} ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"accessJwt\":\"access-tok\",\"refreshJwt\":\"refresh-tok\"}">>};
+        {_, nomatch} ->
+            {<<"400 Bad Request">>, <<"application/json">>, <<"{\"error\":\"AccountTakedown\",\"message\":\"taken down\"}">>};
         _ ->
-            {<<"400 Bad Request">>, <<"{\"error\":\"AccountTakedown\",\"message\":\"taken down\"}">>}
+            {<<"200 OK">>, <<"text/html">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"accessJwt\":\"access-tok\",\"refreshJwt\":\"refresh-tok\"}">>}
     end;
-route(<<"/xrpc/com.atproto.repo.createRecord">>, _Body) ->
-    {<<"200 OK">>, <<"{\"uri\":\"at://did:plc:alice/app.bsky.feed.post/3k2post\",\"cid\":\"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}">>};
-route(Path, _Body) ->
+route(<<"/xrpc/com.atproto.repo.createRecord">>, Body, _Auth) ->
+    case {binary:match(Body, <<"__missing__">>),
+          binary:match(Body, <<"__malformed__">>),
+          binary:match(Body, <<"__empty__">>),
+          binary:match(Body, <<"__utf8__">>),
+          binary:match(Body, <<"__html__">>),
+          binary:match(Body, <<"__charset__">>),
+          binary:match(Body, <<"__dup__">>)} of
+        {nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch} ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"uri\":\"at://did:plc:alice/app.bsky.feed.post/3k2post\",\"cid\":\"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}">>};
+        {{_, _}, _, _, _, _, _, _} ->
+            {<<"200 OK">>, <<"application/json">>, <<"{}">>};
+        {_, {_, _}, _, _, _, _, _} ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"uri\":">>};
+        {_, _, {_, _}, _, _, _, _} ->
+            {<<"200 OK">>, <<"application/json">>, <<>>};
+        {_, _, _, {_, _}, _, _, _} ->
+            {<<"200 OK">>, <<"application/json">>, <<255, 254, 0>>};
+        {_, _, _, _, {_, _}, _, _} ->
+            {<<"200 OK">>, <<"text/html">>, <<"<html>bad</html>">>};
+        {_, _, _, _, _, {_, _}, _} ->
+            {<<"200 OK">>, <<"application/json; charset=utf-8">>, <<"{\"uri\":\"at://did:plc:alice/app.bsky.feed.post/3k2post\",\"cid\":\"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}">>};
+        {_, _, _, _, _, _, {_, _}} ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"uri\":\"at://did:plc:alice/app.bsky.feed.post/1\",\"uri\":\"at://did:plc:alice/app.bsky.feed.post/2\",\"cid\":\"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}">>}
+    end;
+route(<<"/xrpc/app.bsky.actor.getPreferences">>, _Body, Auth) ->
+    case Auth of
+        <<"Bearer pref-missing-adult">> ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#adultContentPref\"}]}">>};
+        <<"Bearer pref-missing-nux">> ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#nuxs\",\"id\":\"n1\"}]}">>};
+        <<"Bearer pref-missing-nux-item">> ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#bskyAppStatePref\",\"nuxs\":[{\"id\":\"n1\"}]}]}">>};
+        <<"Bearer pref-optional-absent">> ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"preferences\":[{\"$type\":\"app.bsky.actor.defs#feedViewPref\",\"feed\":\"home\"},{\"$type\":\"app.bsky.actor.defs#mutedWordsPref\",\"items\":[{\"id\":\"mw1\",\"value\":\"spoiler\",\"targets\":[\"content\"]}]},{\"$type\":\"app.bsky.actor.defs#verificationPrefs\"},{\"$type\":\"app.bsky.actor.defs#liveEventPreferences\"}]}">>};
+        _ ->
+            {<<"200 OK">>, <<"application/json">>, <<"{\"preferences\":[]}">>}
+    end;
+route(<<"/xrpc/app.bsky.actor.putPreferences">>, Body, _Auth) ->
+    case binary:match(Body, <<"personalDetailsPref">>) of
+        nomatch -> {<<"200 OK">>, <<"application/json">>, <<>>};
+        _ -> {<<"200 OK">>, <<"application/json">>, <<"{}">>}
+    end;
+route(Path, _Body, _Auth) ->
     case {binary:match(Path, <<"/xrpc/app.bsky.actor.getProfile?">>),
           binary:match(Path, <<"/xrpc/app.bsky.feed.getTimeline">>),
           binary:match(Path, <<"/xrpc/app.bsky.feed.getPostThread?">>),
-          binary:match(Path, <<"/xrpc/com.atproto.identity.resolveHandle?">>)} of
-        {{0, _}, _, _, _} ->
-            case binary:match(Path, <<"actor=invalid-profile.test">>) of
-                nomatch ->
-                    {<<"200 OK">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}">>};
-                _ ->
-                    {<<"200 OK">>, <<"{\"handle\":\"alice.test\"}">>}
+          binary:match(Path, <<"/xrpc/com.atproto.identity.resolveHandle?">>),
+          binary:match(Path, <<"/xrpc/com.atproto.sync.getRepo?">>)} of
+        {{0, _}, _, _, _, _} ->
+            case {binary:match(Path, <<"actor=invalid-profile.test">>),
+                  binary:match(Path, <<"actor=malformed-json.test">>),
+                  binary:match(Path, <<"actor=empty-body.test">>),
+                  binary:match(Path, <<"actor=invalid-utf8.test">>),
+                  binary:match(Path, <<"actor=html-ct.test">>),
+                  binary:match(Path, <<"actor=charset-utf8.test">>),
+                  binary:match(Path, <<"actor=charset-latin1.test">>),
+                  binary:match(Path, <<"actor=dup-key.test">>),
+                  binary:match(Path, <<"actor=large-int.test">>)} of
+                {nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}">>};
+                {{_, _}, _, _, _, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"handle\":\"alice.test\"}">>};
+                {_, {_, _}, _, _, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"did\":">>};
+                {_, _, {_, _}, _, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<>>};
+                {_, _, _, {_, _}, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<255, 254, 0>>};
+                {_, _, _, _, {_, _}, _, _, _, _} ->
+                    {<<"200 OK">>, <<"text/html">>, <<"<html>bad</html>">>};
+                {_, _, _, _, _, {_, _}, _, _, _} ->
+                    {<<"200 OK">>, <<"Application/JSON; Charset=\"UTF-8\"">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}">>};
+                {_, _, _, _, _, _, {_, _}, _, _} ->
+                    {<<"200 OK">>, <<"application/json; charset=latin1">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\"}">>};
+                {_, _, _, _, _, _, _, {_, _}, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"did\":\"did:plc:alice\",\"did\":\"did:plc:bob\",\"handle\":\"alice.test\"}">>};
+                {_, _, _, _, _, _, _, _, {_, _}} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\",\"displayName\":\"Alice\",\"followersCount\":9007199254740993}">>}
             end;
-        {_, {0, _}, _, _} ->
-            {<<"200 OK">>, <<"{\"feed\":[]}">>};
-        {_, _, {0, _}, _} ->
-            {<<"200 OK">>, <<"{\"thread\":{\"$type\":\"app.bsky.feed.defs#notFoundPost\",\"uri\":\"at://did:plc:alice/app.bsky.feed.post/3k2post\",\"notFound\":true}}">>};
-        {_, _, _, {0, _}} ->
-            {<<"200 OK">>, <<"{\"did\":\"did:plc:alice\"}">>};
+        {_, {0, _}, _, _, _} ->
+            case {binary:match(Path, <<"cursor=missing">>),
+                  binary:match(Path, <<"cursor=malformed">>),
+                  binary:match(Path, <<"cursor=empty">>),
+                  binary:match(Path, <<"cursor=utf8">>),
+                  binary:match(Path, <<"cursor=html">>),
+                  binary:match(Path, <<"cursor=charset">>),
+                  binary:match(Path, <<"cursor=dup">>),
+                  binary:match(Path, <<"cursor=large-int">>)} of
+                {nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"feed\":[]}">>};
+                {{_, _}, _, _, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{}">>};
+                {_, {_, _}, _, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"feed\":">>};
+                {_, _, {_, _}, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<>>};
+                {_, _, _, {_, _}, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<255, 254, 0>>};
+                {_, _, _, _, {_, _}, _, _, _} ->
+                    {<<"200 OK">>, <<"text/html">>, <<"<html>bad</html>">>};
+                {_, _, _, _, _, {_, _}, _, _} ->
+                    {<<"200 OK">>, <<"application/json; charset=utf-8">>, <<"{\"feed\":[]}">>};
+                {_, _, _, _, _, _, {_, _}, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"feed\":[],\"feed\":[]}">>};
+                {_, _, _, _, _, _, _, {_, _}} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"feed\":[{\"post\":{\"uri\":\"at://did:plc:alice/app.bsky.feed.post/3k2post\",\"cid\":\"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"author\":{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\"},\"record\":{\"$type\":\"app.bsky.feed.post\",\"text\":\"hi\",\"createdAt\":\"2026-12-04T00:00:00Z\"},\"indexedAt\":\"2026-12-04T00:00:00Z\",\"likeCount\":9007199254740993}}]}">>}
+            end;
+        {_, _, {0, _}, _, _} ->
+            case {binary:match(Path, <<"%2Fmissing">>),
+                  binary:match(Path, <<"%2Fmalformed">>),
+                  binary:match(Path, <<"%2Fempty">>),
+                  binary:match(Path, <<"%2Futf8">>),
+                  binary:match(Path, <<"%2Fhtml">>),
+                  binary:match(Path, <<"%2Fcharset">>),
+                  binary:match(Path, <<"%2Fdup">>),
+                  binary:match(Path, <<"%2Flargeint">>)} of
+                {nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"thread\":{\"$type\":\"app.bsky.feed.defs#notFoundPost\",\"uri\":\"at://did:plc:alice/app.bsky.feed.post/3k2post\",\"notFound\":true}}">>};
+                {{_, _}, _, _, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{}">>};
+                {_, {_, _}, _, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"thread\":">>};
+                {_, _, {_, _}, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<>>};
+                {_, _, _, {_, _}, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<255, 254, 0>>};
+                {_, _, _, _, {_, _}, _, _, _} ->
+                    {<<"200 OK">>, <<"text/html">>, <<"<html>bad</html>">>};
+                {_, _, _, _, _, {_, _}, _, _} ->
+                    {<<"200 OK">>, <<"application/json; charset=utf-8">>, <<"{\"thread\":{\"$type\":\"app.bsky.feed.defs#notFoundPost\",\"uri\":\"at://did:plc:alice/app.bsky.feed.post/3k2post\",\"notFound\":true}}">>};
+                {_, _, _, _, _, _, {_, _}, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"thread\":{\"$type\":\"app.bsky.feed.defs#notFoundPost\",\"uri\":\"at://did:plc:alice/app.bsky.feed.post/1\",\"notFound\":true},\"thread\":{\"$type\":\"app.bsky.feed.defs#notFoundPost\",\"uri\":\"at://did:plc:alice/app.bsky.feed.post/2\",\"notFound\":true}}">>};
+                {_, _, _, _, _, _, _, {_, _}} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"thread\":{\"$type\":\"app.bsky.feed.defs#threadViewPost\",\"post\":{\"uri\":\"at://did:plc:alice/app.bsky.feed.post/3k2post\",\"cid\":\"bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"author\":{\"did\":\"did:plc:alice\",\"handle\":\"alice.test\"},\"record\":{\"$type\":\"app.bsky.feed.post\",\"text\":\"hi\",\"createdAt\":\"2026-12-04T00:00:00Z\"},\"indexedAt\":\"2026-12-04T00:00:00Z\",\"likeCount\":9007199254740993}}}">>}
+            end;
+        {_, _, _, {0, _}, _} ->
+            case {binary:match(Path, <<"handle=missing.test">>),
+                  binary:match(Path, <<"handle=malformed.test">>),
+                  binary:match(Path, <<"handle=empty.test">>),
+                  binary:match(Path, <<"handle=utf8.test">>),
+                  binary:match(Path, <<"handle=html.test">>),
+                  binary:match(Path, <<"handle=charset.test">>),
+                  binary:match(Path, <<"handle=dup.test">>)} of
+                {nomatch, nomatch, nomatch, nomatch, nomatch, nomatch, nomatch} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"did\":\"did:plc:alice\"}">>};
+                {{_, _}, _, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{}">>};
+                {_, {_, _}, _, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"did\":">>};
+                {_, _, {_, _}, _, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<>>};
+                {_, _, _, {_, _}, _, _, _} ->
+                    {<<"200 OK">>, <<"application/json">>, <<255, 254, 0>>};
+                {_, _, _, _, {_, _}, _, _} ->
+                    {<<"200 OK">>, <<"text/html">>, <<"<html>bad</html>">>};
+                {_, _, _, _, _, {_, _}, _} ->
+                    {<<"200 OK">>, <<"application/json; charset=utf-8">>, <<"{\"did\":\"did:plc:alice\"}">>};
+                {_, _, _, _, _, _, {_, _}} ->
+                    {<<"200 OK">>, <<"application/json">>, <<"{\"did\":\"did:plc:alice\",\"did\":\"did:plc:bob\"}">>}
+            end;
+        {_, _, _, _, {0, _}} ->
+            case binary:match(Path, <<"did=did%3Aplc%3Abadct">>) of
+                nomatch ->
+                    {<<"200 OK">>, <<"application/vnd.ipld.car">>, <<1, 2, 3, 4>>};
+                _ ->
+                    {<<"200 OK">>, <<"text/plain">>, <<1, 2, 3, 4>>}
+            end;
         _ ->
-            {<<"404 Not Found">>, <<"{\"error\":\"NotFound\",\"message\":\"unknown\"}">>}
+            {<<"404 Not Found">>, <<"application/json">>, <<"{\"error\":\"NotFound\",\"message\":\"unknown\"}">>}
     end.

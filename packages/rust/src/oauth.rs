@@ -1,9 +1,12 @@
 mod dpop;
 mod http;
 pub(crate) mod metadata;
+pub mod nonce;
+mod nonce_retry;
 mod protocol;
 mod runtime;
-mod store;
+pub mod slot;
+pub mod store;
 pub(crate) mod values;
 
 pub use http::{OAuthHttpClient, OAuthResourceRequest, OAuthResponse};
@@ -16,9 +19,10 @@ pub(crate) use protocol::{resource_checked, resource_entry};
 pub use runtime::{OAuthCancellationSignal, OAuthExecutionControl};
 use std::fmt;
 pub use store::{
-    OAuthSessionStore, OAuthStoreFailure, OAuthStoreKey, OAuthStoreOperation, OAuthStoreSlot,
-    OAuthStoredBytes,
+    ActiveRecord, NonceKey, OAuthSessionStore, OAuthStoreFailure, OAuthStoreOperation,
+    OAuthStoredBytes, PendingKey,
 };
+pub use values::{DpopNonce, DpopNonceNamespace};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OAuthNetwork {
@@ -88,12 +92,13 @@ pub enum OAuthPredicate {
     BodyLimit,
     Schema,
     Duplicate,
-    Generation,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OAuthFailureKind {
     Predicate(OAuthPredicate),
     Store,
+    Superseded,
+    LockTimedOut,
     MissingSession,
     Consumed,
     Clock,
@@ -126,16 +131,41 @@ pub enum OAuthDispatchState {
 pub enum OAuthTlsStage {
     Handshake,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SafeOAuthCause {
     pub io_kind: Option<std::io::ErrorKind>,
     pub tls_stage: Option<OAuthTlsStage>,
     pub store_operation: Option<OAuthStoreOperation>,
     pub metadata_condition: Option<OAuthMetadataCondition>,
     pub hash: Option<neco_sha2::Sha256Error>,
+    pub field: Option<&'static str>,
+    pub expected: Option<slot::SessionRevision>,
+    pub found: Option<slot::SessionRevision>,
+    pub lock_path: Option<std::path::PathBuf>,
+    pub lock_limit: Option<std::time::Duration>,
+    pub source: Option<std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>>,
+}
+impl fmt::Debug for SafeOAuthCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SafeOAuthCause")
+            .field("io_kind", &self.io_kind)
+            .field("tls_stage", &self.tls_stage)
+            .field("store_operation", &self.store_operation)
+            .field("metadata_condition", &self.metadata_condition)
+            .field("hash", &self.hash)
+            .field("field", &self.field)
+            .field("expected", &self.expected)
+            .field("found", &self.found)
+            .field("lock_path", &self.lock_path)
+            .field("lock_limit", &self.lock_limit)
+            .finish()
+    }
 }
 impl fmt::Display for SafeOAuthCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(field) = self.field {
+            return write!(f, "OAuth cause {field}");
+        }
         write!(f, "OAuth cause {:?}", self)
     }
 }
@@ -144,6 +174,11 @@ impl std::error::Error for SafeOAuthCause {
         self.hash
             .as_ref()
             .map(|error| error as &(dyn std::error::Error + 'static))
+            .or_else(|| {
+                self.source
+                    .as_deref()
+                    .map(|error| error as &(dyn std::error::Error + 'static))
+            })
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +234,12 @@ impl OAuthFailure {
                 store_operation: None,
                 metadata_condition: None,
                 hash: None,
+                field: None,
+                expected: None,
+                found: None,
+                lock_path: None,
+                lock_limit: None,
+                source: None,
             },
         }
     }
@@ -225,10 +266,45 @@ impl OAuthFailure {
         stage: OAuthStage,
         cause: OAuthStoreFailure,
     ) -> Self {
-        let mut f = Self::new(operation, stage, OAuthFailureKind::Store);
-        f.cause.io_kind = cause.io_kind;
-        f.cause.store_operation = Some(cause.operation);
-        f
+        match cause {
+            OAuthStoreFailure::Io {
+                operation: store_op,
+                source,
+            } => {
+                let mut f = Self::new(operation, stage, OAuthFailureKind::Store);
+                f.cause.io_kind = Some(source.kind());
+                f.cause.store_operation = Some(store_op);
+                f.cause.source = Some(source);
+                f
+            }
+            OAuthStoreFailure::InvalidBytes => {
+                let mut f = Self::new(operation, stage, OAuthFailureKind::Store);
+                f.cause.store_operation = Some(OAuthStoreOperation::Decode);
+                f
+            }
+            OAuthStoreFailure::LockTimedOut { path, limit } => {
+                let mut f = Self::new(operation, stage, OAuthFailureKind::LockTimedOut);
+                f.cause.store_operation = Some(OAuthStoreOperation::LockRefresh);
+                f.cause.lock_path = Some(path.clone());
+                f.cause.lock_limit = Some(limit);
+                f.cause.source = Some(std::sync::Arc::new(OAuthStoreFailure::LockTimedOut {
+                    path,
+                    limit,
+                }));
+                f
+            }
+            OAuthStoreFailure::Superseded { expected, found } => {
+                let mut f = Self::new(operation, stage, OAuthFailureKind::Superseded);
+                f.cause.store_operation = Some(OAuthStoreOperation::ReplaceActive);
+                f.cause.expected = Some(expected);
+                f.cause.found = Some(found);
+                f.cause.source = Some(std::sync::Arc::new(OAuthStoreFailure::Superseded {
+                    expected,
+                    found,
+                }));
+                f
+            }
+        }
     }
 }
 impl fmt::Display for OAuthFailure {

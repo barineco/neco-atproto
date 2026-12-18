@@ -78,19 +78,29 @@ trait ServeApp {
 
 impl ServeApp for BgsApp {
     fn serve(self, addr: std::net::SocketAddr) -> Result<(), String> {
-        BgsApp::serve(self, addr)
+        BgsApp::serve(
+            self,
+            addr,
+            neco_atproto_relay::stderr_connection_failure_sink(),
+        )
     }
 }
 
 impl ServeApp for PdsApp {
     fn serve(self, addr: std::net::SocketAddr) -> Result<(), String> {
-        PdsApp::serve(self, addr).map_err(|error| format!("{error:?}"))
+        PdsApp::serve(
+            self,
+            addr,
+            neco_atproto_pds::stderr_connection_failure_sink(),
+        )
+        .map_err(|error| format!("{error:?}"))
     }
 }
 
 async fn body_json(resp: reqwest::Response) -> JsonValue {
     let bytes = resp.bytes().await.expect("response bytes");
-    serde_json::from_slice::<necoherence::exact_json::JsonValue>(&bytes).expect("json body")
+    let text = std::str::from_utf8(&bytes).expect("utf8 body");
+    necoherence::exact_json::parse_json_text(text).expect("json body")
 }
 
 async fn create_account(
@@ -109,7 +119,11 @@ async fn create_account(
             server.base_url
         ))
         .header("content-type", "application/json")
-        .body(serde_json::to_vec(&body).expect("encode createAccount"))
+        .body(
+            necoherence::semantic_codegen_runtime::encode_json(&body)
+                .expect("encode createAccount")
+                .into_bytes(),
+        )
         .send()
         .await
         .expect("createAccount response");
@@ -146,7 +160,11 @@ async fn create_session(server: &TestServer, identifier: &str, password: &str) -
             server.base_url
         ))
         .header("content-type", "application/json")
-        .body(serde_json::to_vec(&body).expect("encode createSession"))
+        .body(
+            necoherence::semantic_codegen_runtime::encode_json(&body)
+                .expect("encode createSession")
+                .into_bytes(),
+        )
         .send()
         .await
         .expect("createSession response");
@@ -202,7 +220,11 @@ async fn create_repo_record(
         ))
         .bearer_auth(access)
         .header("content-type", "application/json")
-        .body(serde_json::to_vec(&body).expect("encode createRecord"))
+        .body(
+            necoherence::semantic_codegen_runtime::encode_json(&body)
+                .expect("encode createRecord")
+                .into_bytes(),
+        )
         .send()
         .await
         .expect("createRecord response")

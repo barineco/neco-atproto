@@ -452,7 +452,7 @@ impl<S: BlockStore> CommitManager<S> {
         for (path, prev_cid, next_cid) in previous_records {
             match (prev_cid, next_cid) {
                 (None, Some(cid)) => {
-                    let receipt = validation.next().expect("write validation receipt");
+                    let receipt = next_receipt(&mut validation)?;
                     results.push(RepoWriteResult::Create {
                         uri: format!("at://{}/{}", self.did, path),
                         cid: cid.clone(),
@@ -460,7 +460,7 @@ impl<S: BlockStore> CommitManager<S> {
                     });
                 }
                 (Some(_), Some(cid)) => {
-                    let receipt = validation.next().expect("write validation receipt");
+                    let receipt = next_receipt(&mut validation)?;
                     results.push(RepoWriteResult::Update {
                         uri: format!("at://{}/{}", self.did, path),
                         cid: cid.clone(),
@@ -539,15 +539,24 @@ impl<S: BlockStore> CommitManager<S> {
                     cid: cid.clone(),
                     cause: Box::new(cause),
                 })?
-                .ok_or(MutationError::PublishFailed)?;
+                .ok_or(MutationError::PublishFailed {
+                    condition: "missing base commit block",
+                    source: None,
+                })?;
             if stored != expected {
-                return Err(MutationError::PublishFailed);
+                return Err(MutationError::PublishFailed {
+                    condition: "base commit mismatch",
+                    source: None,
+                });
             }
         }
         if publication.signed_commit().did().as_str() != self.did
             || publication.signed_commit().prev() != publication.base_head()
         {
-            return Err(MutationError::PublishFailed);
+            return Err(MutationError::PublishFailed {
+                condition: "signed commit identity mismatch",
+                source: None,
+            });
         }
         let signed_bytes = encode_signed_commit(publication.signed_commit()).map_err(|cause| {
             MutationError::SignFailed(crate::commit_sign::CommitSignError::Encode(cause))
@@ -567,13 +576,20 @@ impl<S: BlockStore> CommitManager<S> {
                     cid: cid.clone(),
                     cause: Box::new(cause),
                 })?
-                .ok_or(MutationError::PublishFailed)?;
+                .ok_or(MutationError::PublishFailed {
+                    condition: "missing staged block",
+                    source: None,
+                })?;
             if stored != *bytes {
-                return Err(MutationError::PublishFailed);
+                return Err(MutationError::PublishFailed {
+                    condition: "staged block mismatch",
+                    source: None,
+                });
             }
         }
         let records = MstWalker::new(&self.store, &DagCborMstDecoder)
-            .verified_map(publication.signed_commit().data())?;
+            .verified_map(publication.signed_commit().data())
+            .map_err(MutationError::MstFailed)?;
         for cid in records.values() {
             let bytes = self
                 .store
@@ -610,22 +626,35 @@ fn verify_publication_block(
         .iter()
         .find(|(cid, _)| cid == signed_commit_cid)
     else {
-        return Err(MutationError::PublishFailed);
+        return Err(MutationError::PublishFailed {
+            condition: "missing staged commit block",
+            source: None,
+        });
     };
     if staged_bytes != signed_bytes {
-        return Err(MutationError::PublishFailed);
+        return Err(MutationError::PublishFailed {
+            condition: "staged commit block mismatch",
+            source: None,
+        });
     }
     verify_content_address(signed_commit_cid, signed_bytes)
 }
 
 fn verify_content_address(cid: &Cid, bytes: &[u8]) -> Result<(), MutationError> {
-    let parsed =
-        neco_cid::Cid::from_multibase(cid.as_str()).map_err(|_| MutationError::PublishFailed)?;
+    let parsed = neco_cid::Cid::from_multibase(cid.as_str()).map_err(|cause| {
+        MutationError::PublishFailed {
+            condition: "invalid content-addressed CID",
+            source: Some(Box::new(cause)),
+        }
+    })?;
     let actual = crate::cid_bridge::compute_cid(parsed.codec(), bytes)
         .map_err(MutationError::CidComputeFailed)?
         .to_multibase(Base::Base32Lower);
     if actual != cid.as_str() {
-        return Err(MutationError::PublishFailed);
+        return Err(MutationError::PublishFailed {
+            condition: "content address mismatch",
+            source: None,
+        });
     }
     Ok(())
 }
@@ -640,7 +669,18 @@ fn lookup_record<S: BlockStore>(
     };
 
     let walker = MstWalker::new(store, &DagCborMstDecoder);
-    walker.find(commit.data(), key).map_err(Into::into)
+    walker
+        .find(commit.data(), key)
+        .map_err(MutationError::MstFailed)
+}
+
+fn next_receipt<'a>(
+    validation: &mut core::slice::Iter<'a, VerifiedRecordValidation>,
+) -> Result<&'a VerifiedRecordValidation, MutationError> {
+    validation.next().ok_or(MutationError::PublishFailed {
+        condition: "write validation receipt",
+        source: None,
+    })
 }
 
 fn verify_record_validations<S: BlockStore>(
@@ -687,24 +727,27 @@ fn verify_record_validations<S: BlockStore>(
             continue;
         }
 
-        let schema = validator.and_then(|registry| registry.schema_for(&collection));
-        let Some(schema) = schema else {
-            if mode == ValidateMode::Required {
-                return Err(MutationError::UnknownRecordSchema(collection));
-            }
-            verified.push(VerifiedRecordValidation {
-                record_cid: record_cid.clone(),
-                collection,
-                schema: None,
-                validator_identity: validator
-                    .map(RecordSchemaValidator::identity)
-                    .unwrap_or("unconfigured")
-                    .to_owned(),
-                status: RecordValidationStatus::Unknown,
-            });
-            continue;
-        };
-        let registry = validator.expect("schema originates from configured validator");
+        let (registry, schema) =
+            match validator.map(|registry| (registry, registry.schema_for(&collection))) {
+                Some((registry, Some(schema))) => (registry, schema),
+                other => {
+                    if mode == ValidateMode::Required {
+                        return Err(MutationError::UnknownRecordSchema(collection));
+                    }
+                    let validator_identity = match other {
+                        Some((registry, None)) => registry.identity().to_owned(),
+                        _ => "unconfigured".to_owned(),
+                    };
+                    verified.push(VerifiedRecordValidation {
+                        record_cid: record_cid.clone(),
+                        collection,
+                        schema: None,
+                        validator_identity,
+                        status: RecordValidationStatus::Unknown,
+                    });
+                    continue;
+                }
+            };
         registry.validate(&schema, &record).map_err(|reason| {
             MutationError::RecordValidationRejected {
                 collection: collection.clone(),
@@ -891,5 +934,27 @@ impl<S: BlockStore> CommitManager<S> {
             results,
             hooks,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_receipt;
+    use crate::mutation::MutationError;
+    use std::error::Error;
+
+    #[test]
+    fn commit_receipt_failure_names_condition() {
+        let empty = [];
+        let mut iter = empty.iter();
+        let err = next_receipt(&mut iter).expect_err("empty receipts must fail");
+        assert!(err.source().is_none());
+        assert!(matches!(
+            err,
+            MutationError::PublishFailed {
+                condition: "write validation receipt",
+                source: None,
+            }
+        ));
     }
 }

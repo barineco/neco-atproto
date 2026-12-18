@@ -14,9 +14,9 @@ impl BgsApp {
         Self { router }
     }
 
-    pub fn serve(self, addr: SocketAddr) -> Result<(), String> {
+    pub fn serve(self, addr: SocketAddr, sink: crate::ConnectionFailureSink) -> Result<(), String> {
         let listener = bind_listener(addr).map_err(|e| format!("bind {addr}: {e}"))?;
-        serve(listener, self.router).map_err(|e| format!("serve {addr}: {e}"))?;
+        serve(listener, self.router, sink).map_err(|e| format!("serve {addr}: {e}"))?;
         Ok(())
     }
 }
